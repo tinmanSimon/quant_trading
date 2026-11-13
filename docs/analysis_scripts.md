@@ -245,6 +245,34 @@ not the average of their individual percentages. Missing values and failures
 remain distinct from zero. Free-form prose is shown without guessing numeric
 totals. Sorting, filtering, and changing summary rules do not execute analyses.
 
+An analysis can also return a `Ticker classifications` table to enable a second
+filtering stage. The batch runner copies this small table into each ticker's
+compact summary, so the dashboard never scans full ticker reports to discover
+patterns. Each row declares a stable
+`pattern` identifier, a display `label`, a boolean or null `matched` value, and
+a text `reason`. The current contract requires exactly one row for each of
+`newly_observed`, `constant_price`, `extremely_low`, `relatively_low`, and
+`remaining_price`. Null means insufficient data, not a negative classification.
+These are ordinary saved result tables, independent of the analysis's numeric
+summary. The dashboard displays each pattern's matching tickers and aggregate
+summary, followed by optional **Ignore**, **Keep matching tickers**, and
+**Exclude matching tickers** controls. **Apply filters** intersects all active
+conditions and recalculates the aggregate summary over the retained tickers.
+Unknown values do not pass an active keep or exclude condition. With no active
+conditions, all successfully classified tickers remain. Applied selections are
+stored per analysis instance with the run's summary preferences; changing them
+does not execute the analysis again. Older runs without this table retain their
+existing results view. Runs saved before compact classifications were introduced
+need to be recalculated to enable pattern filters. Analysis parameters define the patterns; result filters
+only select among saved classifications.
+
+New-run settings render independently from saved results and reuse source catalog
+metadata until the catalog changes. Run preparation happens in a background
+worker with a visible preparation status and cancellation control. While a run
+is active, polling displays that run rather than repeatedly rendering historical
+results. Data reads within a batch queue behind one another because the local
+store uses an exclusive lock; analysis calculations can still run concurrently.
+
 Each run pins its source revision IDs, analysis settings, and code fingerprints.
 Earlier available bars supply indicator initialization history just as in Market
 data; the chosen date range bounds the reported analysis. There are no automatic

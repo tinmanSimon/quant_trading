@@ -10,6 +10,7 @@ import streamlit as st
 from research.analysis.batch.aggregation import (
     AGGREGATIONS, REDUCERS, MetricSpec, aggregate_metrics, extract_metrics, merge_summaries, rank_metrics,
 )
+from .filters import render_pattern_filters
 
 
 def inferred_specs(manifest, instance_id):
@@ -213,6 +214,7 @@ def _summary_settings(store, manifest, instance_id, specs, memory, prefix):
         settings = deepcopy(manifest.get("aggregation", {}))
         settings.setdefault("instances", {})[instance_id] = [spec.to_dict() for spec in edited]
         store.save_aggregation(manifest["run_id"], settings)
+        manifest["aggregation"] = settings
     if reset:
         memory.save()
         st.rerun()
@@ -395,5 +397,6 @@ def render_run_results(store, manifest, memory, *, active=False):
         st.dataframe(pl.DataFrame(rows, infer_schema_length=None), hide_index=True, width="stretch")
     else:
         st.info("No tickers match the current filters.")
+    render_pattern_filters(store, manifest, instance_id, values, specs, memory, prefix)
     _details(store, manifest, instance_id, specifications[instance_id], tickers, prefix)
     memory.save()

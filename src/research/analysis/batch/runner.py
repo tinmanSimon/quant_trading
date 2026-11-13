@@ -8,6 +8,7 @@ from hashlib import sha256
 import inspect
 import json
 from pathlib import Path
+from threading import Lock
 
 import polars as pl
 
@@ -68,6 +69,10 @@ class BatchRunner:
     def __init__(self, pipeline, registry, store):
         self.pipeline = pipeline
         self.store = store
+        # Store reads already require an exclusive filesystem lock. Queue this
+        # runner's reads rather than spending their lock timeout competing with
+        # one another; calculation still runs concurrently after materialization.
+        self._read_lock = Lock()
         # Retain the loaded function/class identities when a caller subsequently
         # reloads private scripts or changes a registry's registrations.
         self.registry = copy(registry)
@@ -132,7 +137,8 @@ class BatchRunner:
             frames = []
             stamp = pl.col("timestamp").cast(pl.Datetime("us", "UTC"))
             for item in sources:
-                frame = self.pipeline.read_dataset(item["dataset_id"])
+                with self._read_lock:
+                    frame = self.pipeline.read_dataset(item["dataset_id"])
                 if request.end is not None:
                     frame = frame.filter(stamp < pl.lit(request.end, dtype=pl.Datetime("us", "UTC")))
                 frames.append(frame)
@@ -156,9 +162,11 @@ class BatchRunner:
             identity = (str(self.pipeline.store.data_dir), ticker, request.provider,
                         request.timeframe, request.layer, request.pipeline_id,
                         request.start, request.end, tuple(item["dataset_id"] for item in sources))
+            with self._read_lock:
+                metadata = omission_metadata(sources, pipeline=self.pipeline)
             context = LogicContext(selected, request.timeframe, identity, cutoff,
                                    session_timezone=request.session_timezone, support_frame=support,
-                                   metadata=omission_metadata(sources, pipeline=self.pipeline))
+                                   metadata=metadata)
             integrity = omission_report(context, start=request.start, end=request.end)
             if support is not None and not support.is_empty():
                 initialization = omission_report(replace(context, frame=support, support_frame=None,
@@ -172,7 +180,8 @@ class BatchRunner:
             if request.strict_validation:
                 from .validation import validate_batch_data
                 integrity["validation"] = {"status": "failed"}
-                integrity["validation"] = validate_batch_data(self.pipeline, request, sources, context)
+                with self._read_lock:
+                    integrity["validation"] = validate_batch_data(self.pipeline, request, sources, context)
                 # The strict gate checked every supplied input and its pinned
                 # source support. Historical omissions outside that scope must
                 # not block flat analysis or imply these inputs remain broken.
@@ -246,6 +255,13 @@ class BatchRunner:
                                 metrics = infer_metrics(result["tables"])
                                 summaries[identifier] = {"metrics": [item.to_dict() for item in metrics],
                                                          "values": extract_metrics(result["tables"], metrics)}
+                                classifications = [table for table in result["tables"]
+                                                   if table["name"] == "Ticker classifications"]
+                                if len(classifications) == 1:
+                                    # The dashboard needs these small rows for every ticker.
+                                    # Keep full bar reports lazy instead of opening all of them
+                                    # (and their manifests) just to discover this table.
+                                    summaries[identifier]["classification_table"] = classifications[0]
                                 screen = result.get("data", {}).get("analysis", {}).get("screening_table")
                                 if screen is not None:
                                     tables = [table for table in result["tables"] if table["name"] == screen]

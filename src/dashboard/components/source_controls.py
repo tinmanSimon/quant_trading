@@ -31,7 +31,15 @@ def _date_fields(prefix: str, *, first: date | None = None, last: date | None = 
     left, right = st.columns(2)
     first = first or date.today() - timedelta(days=30)
     last = last or date.today()
-    bounds = {}
+    # Streamlit otherwise caps each picker ten years after its own initial
+    # value, so a dataset starting in 1961 cannot select a recent start date.
+    latest = max(first, last, date.today())
+    if memory:
+        for name in ("start", "end"):
+            saved = memory.values["widgets"].get(f"{prefix}-{name}")
+            if type(saved) is date:
+                latest = max(latest, saved)
+    bounds = {"max_value": date.fromordinal(min(date.max.toordinal(), latest.toordinal() + 3650))}
     if history_years is not None:
         today = date.today()
         year = max(1, today.year - history_years)

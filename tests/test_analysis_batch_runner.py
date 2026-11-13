@@ -67,6 +67,65 @@ def request(tickers=("AAPL",), **kwargs):
     return BatchRequest(tickers, timeframe="1h", **kwargs)
 
 
+def test_concurrent_workers_queue_store_reads_without_lock_contention(batch, monkeypatch):
+    pipeline, _, _, runner = batch
+    for ticker in ("AAA", "BBB", "CCC"):
+        save(pipeline, ticker)
+    entered, release, all_started = Event(), Event(), Event()
+    guard, bookkeeping = Lock(), Lock()
+    started = 0
+    original_read, original_ticker = pipeline.read_dataset, runner._ticker
+
+    def ticker(*args):
+        nonlocal started
+        with bookkeeping:
+            started += 1
+            if started == 3:
+                all_started.set()
+        return original_ticker(*args)
+
+    def read(identifier):
+        assert guard.acquire(blocking=False), "Batch workers must not compete for the store lock"
+        try:
+            entered.set()
+            assert release.wait(timeout=10)
+            return original_read(identifier)
+        finally:
+            guard.release()
+
+    monkeypatch.setattr(runner, "_ticker", ticker)
+    monkeypatch.setattr(pipeline, "read_dataset", read)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(runner.execute, request(("AAA", "BBB", "CCC"), workers=3), [specification()])
+        try:
+            assert entered.wait(timeout=5) and all_started.wait(timeout=5)
+        finally:
+            release.set()
+        manifest = future.result(timeout=10)
+    assert manifest["counts"]["completed"] == 3
+    assert manifest["counts"]["failed"] == 0
+
+
+def test_classifications_are_saved_in_compact_summary_and_full_report(batch):
+    pipeline, registry, store, runner = batch
+    save(pipeline)
+
+    @analysis("classified")
+    def classified(ctx):
+        return ctx.result().table("Ticker classifications", pl.DataFrame({
+            "pattern": ["newly_observed"], "label": ["Newly observed"],
+            "matched": [False], "reason": ["Historical evidence"],
+        }))
+
+    registry.register_class(script_class(classified))
+    runner = BatchRunner(pipeline, registry, store)
+    manifest = runner.execute(request(), [LogicSpec("patterns", "classified", "1", {})])
+    compact = manifest["tickers"]["AAPL"]["summaries"]["patterns"]["classification_table"]
+    detail = store.load_ticker(manifest["run_id"], "AAPL")
+    assert compact == detail["results"]["patterns"]["tables"][0]
+    assert compact["rows"][0]["matched"] is False
+
+
 def test_frozen_revisions_and_lazy_saved_history(batch):
     pipeline, registry, store, runner = batch
     original = save(pipeline)

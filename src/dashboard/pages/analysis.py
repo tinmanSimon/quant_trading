@@ -19,7 +19,17 @@ from research.analysis.scripting.discovery import load_registry
 def _source_selection(research, memory):
     layer = memory.widget(st.radio, "Layer", options=["raw", "processed"],
                           horizontal=True, key="batch-layer")
-    items = research.pipeline.list_datasets(DataQuery(layer=layer))
+    # Metadata changes invalidate the session cache; settings edits need no
+    # catalog connection or store lock. Run preparation still pins fresh data.
+    catalog = research.pipeline.store.catalog_path
+    revision = tuple((path.stat().st_mtime_ns, path.stat().st_size) if path.exists() else None
+                     for path in (catalog, catalog.with_suffix(".duckdb.wal")))
+    cache_key = (str(catalog), layer, revision)
+    cached = st.session_state.get("_batch_source_catalog")
+    if cached is None or cached[0] != cache_key:
+        cached = (cache_key, research.pipeline.list_datasets(DataQuery(layer=layer)))
+        st.session_state["_batch_source_catalog"] = cached
+    items = cached[1]
     if not items:
         st.info("No matching active local datasets. Fetch or process data before starting a new run.")
         return None
@@ -87,7 +97,10 @@ def _saved_results(store, memory, job):
             job.cancel.set()
         if job.cancel.is_set():
             st.info("Stopping: running tickers will finish; further tickers will not start.")
-    if job and not job.saved:
+    if job and job.run_id is None and job.running:
+        st.info("Preparing analysis: selecting local data and freezing run settings…")
+        return
+    if job and job.run_id is not None and not job.saved:
         st.subheader("Current analysis")
         st.caption("Temporary results. Save this analysis to keep it after this session or a new run.")
         if st.button("Save analysis", key="batch-save", disabled=job.running):
@@ -106,6 +119,9 @@ def _saved_results(store, memory, job):
                 st.rerun()
         render_run_results(job.runner.store, job.runner.store.load_manifest(job.run_id), memory,
                            active=job.running)
+    # Do not render a second, potentially large historical run on every poll.
+    if job and job.running:
+        return
     st.subheader("Saved results")
     try:
         runs = store.list_runs()
@@ -142,13 +158,9 @@ def _saved_results(store, memory, job):
                        active=bool(job and job.running and job.run_id == run_id))
 
 
-def _analysis_page(research):
-    memory = analysis_memory(research)
-    store = BatchStore(Path(research.runs_dir) / "analysis")
+@st.fragment
+def _new_analysis_run(research, memory):
     job = st.session_state.get(job_key(memory))
-    st.title("Analysis")
-    st.caption("Run research analyses across local tickers, compare their summaries, and reopen saved runs. "
-               "This page displays text and tables.")
     try:
         with st.expander("New analysis run", expanded=True):
             source = _source_selection(research, memory)
@@ -162,9 +174,9 @@ def _analysis_page(research):
                              disabled=running or not source["tickers"] or not specs):
                     temporary = None
                     try:
+                        request = BatchRequest(**source)
                         temporary = TemporaryDirectory(prefix="quant-analysis-")
                         runner = BatchRunner(research.pipeline, registry, BatchStore(temporary.name))
-                        manifest = runner.create(BatchRequest(**source), specs)
                     except Exception as error:
                         if temporary is not None:
                             temporary.cleanup()
@@ -172,11 +184,24 @@ def _analysis_page(research):
                     else:
                         if job and job.temporary is not None:
                             job.temporary.cleanup()
-                        job = BatchJob(runner, manifest["run_id"], temporary=temporary)
+                        job = BatchJob(runner, temporary=temporary, request=request, specs=specs)
                         st.session_state[job_key(memory)] = job
                         job.start()
                         memory.save()
                         st.rerun()
+    finally:
+        memory.save()
+
+
+def _analysis_page(research):
+    memory = analysis_memory(research)
+    store = BatchStore(Path(research.runs_dir) / "analysis")
+    st.title("Analysis")
+    st.caption("Run research analyses across local tickers, compare their summaries, and reopen saved runs. "
+               "This page displays text and tables.")
+    _new_analysis_run(research, memory)
+    job = st.session_state.get(job_key(memory))
+    try:
         st.fragment(run_every=1 if job and job.running else None)(_saved_results)(store, memory, job)
     finally:
         memory.save()

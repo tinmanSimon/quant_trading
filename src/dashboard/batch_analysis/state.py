@@ -25,18 +25,23 @@ def job_key(memory):
 class BatchJob:
     """Own a frozen runner and cooperative stop signal for one session's run."""
 
-    def __init__(self, runner, run_id, *, temporary=None):
+    def __init__(self, runner, run_id=None, *, temporary=None, request=None, specs=None):
         self.temporary = temporary
         self.saved = False
         self.runner = runner
         self.run_id = run_id
+        self.request = request
+        self.specs = specs
         self.cancel = Event()
         self.error = None
         self.notified = False
-        self.thread = Thread(target=self._run, name="analysis-" + run_id[:12], daemon=True)
+        self.thread = Thread(target=self._run, name="analysis-" + (run_id or "preparing")[:12], daemon=True)
 
     def _run(self):
         try:
+            if self.run_id is None:
+                manifest = self.runner.create(self.request, self.specs)
+                self.run_id = manifest["run_id"]
             self.runner.run(self.run_id, cancel=self.cancel)
         except Exception as error:
             self.error = f"{type(error).__name__}: {error}"

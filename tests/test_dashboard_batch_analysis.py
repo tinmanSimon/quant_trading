@@ -66,6 +66,82 @@ def _finish(app):
     assert not app.exception and not app.error, [item.value for item in app.error]
 
 
+def test_catalog_is_reused_for_setting_and_analysis_edits(batch_page, monkeypatch):
+    app, _, _, research = batch_page
+    from data_pipeline import DataPipeline
+
+    def unexpected_catalog_read(*args, **kwargs):
+        raise AssertionError("Editing settings must reuse the unchanged source catalog")
+
+    monkeypatch.setattr(DataPipeline, "list_datasets", unexpected_catalog_read)
+    app.button(key="batch-analysis-add").click().run()
+    factor = next(item for item in app.number_input if item.key.endswith("-factor"))
+    factor.set_value(3).run()
+    app.button(key="batch-analysis-add").click().run()
+    app.number_input(key="batch-workers").set_value(2).run()
+    next(item for item in app.button if item.label == "Remove analysis").click().run()
+    assert not app.exception and not app.error
+
+
+def test_run_preparation_is_background_and_can_be_stopped(batch_page, monkeypatch):
+    from threading import Event
+    from research.analysis.batch import BatchRunner
+
+    app, calls, _, _ = batch_page
+    entered, release = Event(), Event()
+    original = BatchRunner.create
+
+    def slow_create(self, *args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=15), "Preparation should not block the dashboard"
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(BatchRunner, "create", slow_create)
+    app.multiselect(key="batch-tickers").set_value(["AAA"]).run()
+    app.button(key="batch-analysis-add").click().run()
+    try:
+        app.button(key="batch-run").click().run()
+        assert entered.wait(timeout=2)
+        assert not app.exception and not app.error
+        assert any("Preparing analysis" in item.value for item in app.info)
+        assert app.button(key="batch-run").disabled
+        app.button(key="batch-stop").click().run()
+    finally:
+        release.set()
+    _finish(app)
+    assert calls == []
+
+
+def test_running_job_does_not_render_saved_history(batch_page, monkeypatch):
+    from threading import Event
+    from research.analysis.batch import BatchRunner
+
+    app, _, _, _ = batch_page
+    entered, release = Event(), Event()
+    original = BatchRunner._ticker
+
+    def slow_ticker(self, *args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=15)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(BatchRunner, "_ticker", slow_ticker)
+    app.multiselect(key="batch-tickers").set_value(["AAA"]).run()
+    app.button(key="batch-analysis-add").click().run()
+    try:
+        app.button(key="batch-run").click().run()
+        assert entered.wait(timeout=2)
+        monkeypatch.setattr(BatchStore, "list_runs", lambda *args: pytest.fail("Polling must not load historical runs"))
+        app.run()
+        assert not app.exception and not app.error
+        assert app.get("progress")
+    finally:
+        release.set()
+        jobs = [value for value in app.session_state.filtered_state.values() if isinstance(value, BatchJob)]
+        if jobs:
+            jobs[0].thread.join(timeout=10)
+
+
 def _add_complete_session(research, provider):
     start = datetime(2024, 1, 2, 14, 30, tzinfo=UTC)
     stamps = [start + timedelta(minutes=index) for index in range(390)]
