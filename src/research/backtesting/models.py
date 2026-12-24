@@ -80,3 +80,7 @@ class BacktestResult:
     rebalances: pl.DataFrame = field(default_factory=pl.DataFrame)
     targets: pl.DataFrame = field(default_factory=pl.DataFrame)
     positions: pl.DataFrame = field(default_factory=pl.DataFrame)
+
+    def scan_table(self, name: str) -> pl.LazyFrame:
+        """Query a ledger without requiring full materialization of saved tables."""
+        return getattr(self, name).lazy()

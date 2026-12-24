@@ -8,13 +8,36 @@ import sys
 import polars as pl
 import pytest
 
-from research.factors import ComponentSpec, FactorSpec, FactorBacktestSpec, FactorRegistry, build_factor_panel, score_factor_panel
+from research.factors import ComponentSpec, FactorSpec, FactorBacktestSpec, FactorRegistry, score_factor_panel
+from research.datasets import DatasetSnapshot
+from research.instruments import ExpectedBar
+from research.strategies.unified import UnifiedStrategy
+from research.strategies.rules import prepare_portfolio
 from research.portfolio import PortfolioRegistry, TargetPortfolio, build_targets, should_rebalance, validate_schedule
 
 
 def bars(closes):
     return pl.DataFrame({"timestamp": [datetime(2024, 1, 1, tzinfo=timezone.utc) + timedelta(days=i) for i in range(len(closes))],
                          "open": [10.0] * len(closes), "high": [12.0] * len(closes), "close": closes})
+
+
+def decision_panel(frames, spec, registry=None):
+    """Supply synthetic daily decision bars to the shared factor graph."""
+    factors = [dict(id=f.name, name=f.name, version=f.version, config=dict(f.config),
+                    timeframe="1d", lookback=f.lookback) for f in spec.factors]
+    if spec.portfolio.name == "inverse_volatility":
+        factors.append(dict(id="volatility", name="volatility", timeframe="1d", lookback=3))
+    settings = spec.to_dict()
+    del settings["factors"]
+    strategy = UnifiedStrategy(execution_timeframe="1d", mode="portfolio", factors=factors, portfolio=settings,
+                               weights=[dict(factor=f.name, weight=f.weight, direction=f.direction)
+                                        for f in spec.factors], factor_registry=registry)
+    clocks = {s: tuple(ExpectedBar(t, t + timedelta(hours=14), t + timedelta(hours=21))
+                       for t in frame["timestamp"]) for s, frame in frames.items()}
+    at = prepare_portfolio(strategy, {"1d": DatasetSnapshot(frames, clocks, {})})
+    rows = [{"symbol": symbol, "timestamp": bar.timestamp, **at(symbol, i)}
+            for symbol in frames for i, bar in enumerate(clocks[symbol])]
+    return score_factor_panel(pl.DataFrame(rows).drop("__closed_at", "__selected"), spec)
 
 
 def specification(**kwargs):
@@ -38,7 +61,6 @@ def test_spec_roundtrip_and_detached_nested_configuration():
         component.config["nested"][1]["other"] = 3
     spec = FactorBacktestSpec()
     assert FactorBacktestSpec.from_dict(spec.to_dict()).to_dict() == spec.to_dict()
-    assert spec.lookback == 21
 
 
 @pytest.mark.parametrize("kwargs", [{"cash_reserve": True}, {"max_turnover": math.nan},
@@ -81,27 +103,26 @@ def test_unknown_versions_and_configs_are_rejected():
 def test_panel_is_causal_ranked_only_within_timestamp_and_handles_missing_values():
     spec = specification()
     frames = {"B": bars([10., 11., 11., 11.]), "A": bars([10., 11., 12., 20.])}
-    result = build_factor_panel(frames, spec)
+    result = decision_panel(frames, spec)
     assert result.filter(pl.col("timestamp") == frames["A"]["timestamp"][1])["score"].null_count() == 2
     day = result.filter(pl.col("timestamp") == frames["A"]["timestamp"][2])
     assert day["symbol"].to_list() == ["A", "B"]
     assert day["score"].to_list() == [1., .5]
     changed = {**frames, "A": bars([10., 11., 12., 10000.])}
-    assert result.head(6).equals(build_factor_panel(changed, spec).head(6))
-    assert result.equals(build_factor_panel(dict(reversed(list(frames.items()))), spec))
+    assert result.head(6).equals(decision_panel(changed, spec).head(6))
+    assert result.equals(decision_panel(dict(reversed(list(frames.items()))), spec))
 
 
 def test_factor_directions_and_tied_scores():
     frames = {"A": bars([10., 11., 12.]), "B": bars([10., 11., 12.]), "C": bars([10., 9., 8.])}
-    result = build_factor_panel(frames, specification(factors=(FactorSpec("momentum", 2, direction=-1),))).tail(3)
+    result = decision_panel(frames, specification(factors=(FactorSpec("momentum", 2, direction=-1),))).tail(3)
     assert result["score"].to_list() == [.5, .5, 1.]
 
 
 def test_score_helper_reranks_eligible_rows_without_recalculating_features():
-    spec = specification(factors=(FactorSpec("momentum", 1),), portfolio=ComponentSpec(
-        "inverse_volatility", config={"volatility_lookback": 3}))
+    spec = specification(factors=(FactorSpec("momentum", 1),), portfolio=ComponentSpec("inverse_volatility"))
     frames = {"A": bars([10., 11., 12., 15.]), "B": bars([10., 9., 8., 10.]), "C": bars([10., 11., 12., 100.])}
-    original = build_factor_panel(frames, spec).tail(3)
+    original = decision_panel(frames, spec).tail(3)
     eligible = original.filter(pl.col("symbol") != "C")
     result = score_factor_panel(eligible, spec)
     assert result["score"].to_list() == [.75, .75]
@@ -111,7 +132,7 @@ def test_score_helper_reranks_eligible_rows_without_recalculating_features():
 
 def test_score_helper_handles_empty_and_nonfinite_factor_rows():
     spec = specification()
-    panel = build_factor_panel({"A": bars([10., 11., 12.]), "B": bars([10., 11., 13.])}, spec).tail(2)
+    panel = decision_panel({"A": bars([10., 11., 12.]), "B": bars([10., 11., 13.])}, spec).tail(2)
     invalid = panel.with_columns(pl.when(pl.col("symbol") == "B").then(float("nan")).otherwise(pl.col("momentum")).alias("momentum"))
     assert score_factor_panel(invalid, spec)["score"].to_list() == [1., None]
     empty = score_factor_panel(panel.head(0), spec)
@@ -133,7 +154,7 @@ def test_volatility_and_red_bar_factor_definitions():
 
 def test_incomplete_factor_rows_are_excluded_from_all_factor_ranks():
     spec = specification(factors=(FactorSpec("momentum", 2), FactorSpec("red_bar_high_percentage", 2)))
-    result = build_factor_panel({"A": bars([10., 11., 12.]), "B": bars([10., 11., 9.])}, spec).tail(2)
+    result = decision_panel({"A": bars([10., 11., 12.]), "B": bars([10., 11., 9.])}, spec).tail(2)
     assert result["score"].to_list() == [None, 1.]
 
 
@@ -149,7 +170,7 @@ def test_registry_supports_custom_factor_config_and_rejects_bad_output():
     registry.register("scaled_close", "2", Custom, default_config={"scale": 2.0},
                       parameters={"scale": {"type": "number", "minimum": 0}})
     spec = specification(factors=(FactorSpec("scaled_close", 1, version="2"),))
-    result = build_factor_panel({"A": bars([10., 11.])}, spec, registry)
+    result = decision_panel({"A": bars([10., 11.])}, spec, registry)
     assert result["scaled_close"].to_list() == [20., 22.]
     assert result["score"].to_list() == [1., 1.]
 
@@ -265,12 +286,14 @@ def test_inverse_volatility_policy_weights():
 def test_inverse_volatility_auxiliary_feature_preserves_scoring_and_extends_warmup():
     frames = {"A": bars([10., 11., 12., 10.]), "B": bars([10., 9., 9., 11.])}
     equal = specification(factors=(FactorSpec("momentum", 1),))
-    inverse = specification(factors=equal.factors, portfolio=ComponentSpec("inverse_volatility", config={
-        "top_n": 2, "volatility_lookback": 3}))
-    assert equal.lookback == 2
-    assert inverse.lookback == 4
-    first = build_factor_panel(frames, equal)
-    second = build_factor_panel(frames, inverse)
+    inverse = specification(factors=equal.factors, portfolio=ComponentSpec("inverse_volatility", config={"top_n": 2}))
+    graph = UnifiedStrategy(mode="portfolio", execution_timeframe="1d",
+                            factors=[dict(id="momentum", name="momentum", lookback=1),
+                                     dict(id="volatility", name="volatility", lookback=3)],
+                            weights=[dict(factor="momentum")], portfolio={"portfolio": inverse.portfolio.to_dict()})
+    assert graph.lookback == 4
+    first = decision_panel(frames, equal)
+    second = decision_panel(frames, inverse)
     assert first.equals(second.drop("volatility"))
     assert second["volatility"].null_count() == 6
     assert second.tail(2)["volatility"].is_finite().all()
@@ -325,6 +348,10 @@ def test_portfolio_arithmetic_is_identical_across_python_hash_seeds():
 import json
 import polars as pl
 from research.factors import ComponentSpec, FactorBacktestSpec
+from research.datasets import DatasetSnapshot
+from research.instruments import ExpectedBar
+from research.strategies.unified import UnifiedStrategy
+from research.strategies.rules import prepare_portfolio
 from research.portfolio import build_targets
 from research.portfolio.policies import _capped_allocation
 

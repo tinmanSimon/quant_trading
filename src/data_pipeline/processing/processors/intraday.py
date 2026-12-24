@@ -1,4 +1,4 @@
-"""Session-open aligned intraday bars with explicit missing-minute policies."""
+"""Session-open aligned intraday bars with explicit missing-bar policies."""
 
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -14,8 +14,13 @@ from .base import BaseProcessor
 from .resampling import ResampleOHLCV, TradingSession
 
 
+# Output durations in minutes for each supported source bar size. The source
+# size belongs to the processor definition, never inferred from sparse rows.
+_INTERVAL_MINUTES = {1: {"30m": 30, "1h": 60}, 15: {"1h": 60, "4h": 240}}
+
+
 class ResamplingWarning(UserWarning):
-    """Input bars excluded or missing minutes reported during resampling."""
+    """Input bars excluded or missing bars reported during resampling."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +41,7 @@ class ResampleIntraday(BaseProcessor):
     target_timeframe: str = "30m"
     incomplete: str = "raise"
 
+    input_minutes: ClassVar[int] = 1
     name: ClassVar[str] = "resample_intraday"
     version: ClassVar[str] = "1"
     label: ClassVar[str] = "Resample intraday (1m to 30m / 1h)"
@@ -54,8 +60,11 @@ class ResampleIntraday(BaseProcessor):
     }}
 
     def __post_init__(self):
-        if self.target_timeframe not in ("30m", "1h") or self.incomplete not in ("raise", "drop", "aggregate_available"):
-            raise ProcessingError("Intraday resampling supports 30m or 1h output and incomplete='raise', 'drop' or 'aggregate_available'.")
+        targets = _INTERVAL_MINUTES[self.input_minutes]
+        if (not isinstance(self.target_timeframe, str) or self.target_timeframe not in targets
+                or self.incomplete not in ("raise", "drop", "aggregate_available")):
+            raise ProcessingError(f"Intraday resampling supports {' or '.join(targets)} output and "
+                                  "incomplete='raise', 'drop' or 'aggregate_available'.")
         # Share the existing immutable schedule validation, without changing the
         # hourly-to-daily processor's behavior or introducing calendar imports.
         validated = ResampleOHLCV(self.sessions)
@@ -63,6 +72,8 @@ class ResampleIntraday(BaseProcessor):
         for session in self.sessions:
             if any(stamp.second or stamp.microsecond for stamp in (session.open, session.close)):
                 raise ProcessingError("Intraday session boundaries must fall on whole minutes.")
+            if any(stamp.minute % self.input_minutes for stamp in (session.open, session.close)):
+                raise ProcessingError(f"Session boundaries must fall on the {self.input_minutes}m grid.")
 
     @property
     def config(self) -> dict:
@@ -70,12 +81,12 @@ class ResampleIntraday(BaseProcessor):
                 "target_timeframe": self.target_timeframe, "incomplete": self.incomplete}
 
     def output_contract(self, input_contract: DataContract) -> DataContract:
-        if input_contract.timeframe != "1m":
-            raise ProcessingError("Intraday resampling requires a 1m input contract.")
+        if input_contract.timeframe != f"{self.input_minutes}m":
+            raise ProcessingError(f"Intraday resampling requires a {self.input_minutes}m input contract.")
         return replace(input_contract, timeframe=self.target_timeframe, timestamp_convention=None)
 
     def _intervals(self):
-        duration = timedelta(minutes=30 if self.target_timeframe == "30m" else 60)
+        duration = timedelta(minutes=_INTERVAL_MINUTES[self.input_minutes][self.target_timeframe])
         for session in self.sessions:
             start = session.open
             while start < session.close:
@@ -96,7 +107,11 @@ class ResampleIntraday(BaseProcessor):
         assigned = frame.sort("timestamp").join_asof(
             schedule, left_on="timestamp", right_on="_start", strategy="backward"
         ).filter(pl.col("_start").is_not_null() & (pl.col("timestamp") < pl.col("_end")))
-        counts = assigned.group_by("symbol", "_start").len(name="observed_minutes")
+        # A missing 15m bar represents 15 uncovered minutes, including when
+        # the last output interval is shortened by the exchange close.
+        counts = assigned.group_by("symbol", "_start").agg(
+            (pl.len() * self.input_minutes).alias("observed_minutes")
+        )
         checked = frame.select("symbol").unique().join(schedule, how="cross").join(
             counts, on=["symbol", "_start"], how="left"
         ).with_columns(pl.col("observed_minutes").fill_null(0).cast(pl.Int64)).with_columns(
@@ -106,8 +121,9 @@ class ResampleIntraday(BaseProcessor):
 
     def quality_report(self, frame: pl.DataFrame) -> pl.DataFrame:
         """List every incomplete output interval, including wholly absent ones."""
-        frame = DataContract("1m").validate(frame)
-        self._validate_input(frame, DataContract("1m"))
+        contract = DataContract(f"{self.input_minutes}m")
+        frame = contract.validate(frame)
+        self._validate_input(frame, contract)
         _, checked = self._assigned(frame)
         return checked.filter(pl.col("missing_minutes") != 0).rename(
             {"_start": "timestamp", "_end": "end"}
@@ -125,8 +141,9 @@ class ResampleIntraday(BaseProcessor):
                 )
 
     def _validate_input(self, frame, input_contract):
-        if frame.select((pl.col("timestamp").dt.epoch("ms") % 60_000 != 0).any()).item():
-            raise ProcessingError("Input one-minute bars are off the whole-minute grid.")
+        if frame.select((pl.col("timestamp").dt.epoch("ms") % (self.input_minutes * 60_000) != 0).any()).item():
+            grid = "whole-minute" if self.input_minutes == 1 else f"{self.input_minutes}m"
+            raise ProcessingError(f"Input bars are off the {grid} grid.")
 
     def _retained_intervals(self, checked):
         condition = (pl.col("observed_minutes") > 0 if self.incomplete == "aggregate_available"
@@ -136,32 +153,35 @@ class ResampleIntraday(BaseProcessor):
     def _transform(self, frame, input_contract, output_contract):
         assigned, checked = self._assigned(frame)
         incomplete = checked.filter(pl.col("missing_minutes") != 0)
+        source = input_contract.timeframe
+        missing_bars = incomplete["missing_minutes"].sum() // self.input_minutes
         if incomplete.height and self.incomplete == "raise":
             raise ProcessingError(
-                f"{incomplete.height} incomplete intraday intervals with missing 1m bars. "
+                f"{incomplete.height} incomplete intraday intervals with missing {source} bars. "
                 f"First intervals: {incomplete.select('symbol', '_start', 'missing_minutes').head(5).to_dicts()}"
             )
         if incomplete.height and self.incomplete == "aggregate_available":
             partial = incomplete.filter(pl.col("observed_minutes") > 0)
             empty = incomplete.filter(pl.col("observed_minutes") == 0)
+            unit = "minute" if self.input_minutes == 1 else f"{source} bar"
             warnings.warn(
-                f"Aggregated available minutes in {partial.height} incomplete {self.target_timeframe} intervals; "
-                f"omitted {empty.height} empty intervals ({incomplete['missing_minutes'].sum()} missing 1m bars). "
+                f"Aggregated available {unit}s in {partial.height} incomplete {self.target_timeframe} intervals; "
+                f"omitted {empty.height} empty intervals ({missing_bars} missing {source} bars). "
                 "No prices or volume were filled. Gap causes are unverified. "
-                "Open/close use the first/last available minute within each interval. "
+                f"Open/close use the first/last available {unit} within each interval. "
                 f"First intervals: {incomplete.sort('symbol', '_start').select('symbol', '_start', 'observed_minutes', 'missing_minutes').head(5).to_dicts()}",
                 ResamplingWarning, stacklevel=2,
             )
         elif incomplete.height:
             warnings.warn(
                 f"Dropped {incomplete.height} incomplete {self.target_timeframe} intervals "
-                f"({incomplete['missing_minutes'].sum()} missing 1m bars). "
+                f"({missing_bars} missing {source} bars). "
                 f"First intervals: {incomplete.select('symbol', '_start', 'missing_minutes').head(5).to_dicts()}",
                 ResamplingWarning, stacklevel=2,
             )
         excluded = frame.height - assigned.height
         if excluded:
-            warnings.warn(f"Excluded {excluded} one-minute bars outside the configured trading sessions.",
+            warnings.warn(f"Excluded {excluded} {source} bars outside the configured trading sessions.",
                           ResamplingWarning, stacklevel=2)
         retained = self._retained_intervals(checked)
         groups = assigned.join(retained, on=["symbol", "_start"], how="semi").sort("symbol", "timestamp")
@@ -182,7 +202,7 @@ class ResampleIntraday(BaseProcessor):
             "symbol", pl.col("_start").alias("timestamp")
         ).sort("symbol", "timestamp")
         if not output_frame.select("symbol", "timestamp").equals(retained):
-            raise ProcessingError("Intraday output does not match the expected intervals for the missing-minute policy.")
+            raise ProcessingError("Intraday output does not match the expected intervals for the missing-bar policy.")
         # Independently use window reductions over the source rows to check the
         # resulting OHLCV, rather than trusting the aggregation's schema alone.
         values = assigned.sort("symbol", "timestamp").with_columns(

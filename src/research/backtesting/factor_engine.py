@@ -1,19 +1,21 @@
 """Causal factor decisions and a chronological, shared-cash portfolio ledger."""
 
-from collections import defaultdict
+import json
 from datetime import datetime
 from decimal import Decimal, localcontext
 
 import polars as pl
 
-from data_pipeline.schemas import validate_ohlcv
-from research.factors import FactorBacktestSpec, build_factor_panel, score_factor_panel
+from research.factors import FactorBacktestSpec, score_factor_panel
+from research.progress import report_progress
+from research.strategies.base import strategy_spec
 from research.portfolio import PortfolioRegistry, build_targets, should_rebalance, validate_schedule
 
-from .engine import TIMESTAMP, _bound, _display_number
+from .engine import TIMESTAMP, _bound, _display_number, _execution_frame
 from .factor_execution import execute_targets
-from .metrics import calculate_metrics
+from .metrics import TradeTotals, calculate_metrics
 from .models import BacktestResult, ExecutionSettings
+from .streaming import LedgerTable, claim_tables
 
 ZERO = Decimal(0)
 EQUITY_SCHEMA = {"timestamp": TIMESTAMP, "valuation_time": TIMESTAMP, "phase": pl.String,
@@ -49,75 +51,128 @@ class _FixedTarget:
         return self.target
 
 
-def _timeline(frames, bar_times):
-    if not frames:
-        raise ValueError("Factor backtesting requires at least one ticker.")
-    if bar_times is None:
-        raise ValueError("Factor backtesting requires explicit calendar bar_times.")
-    canonical, by_label, times, observations = {}, defaultdict(dict), {}, {}
-    for symbol, frame in sorted(frames.items()):
-        canonical[symbol] = checked = validate_ohlcv(frame)
-        if checked.is_empty() or set(checked["symbol"]) != {symbol}:
-            raise ValueError(f"Factor frame must contain exactly its declared symbol: {symbol}.")
-        previous_close = None
-        for index, row in enumerate(checked.iter_rows(named=True)):
-            label = row["timestamp"]
-            if symbol not in bar_times or label not in bar_times[symbol]:
-                raise ValueError(f"Missing calendar times for {symbol} at {label.isoformat()}.")
-            opened, closed = (_bound(value, "calendar boundary") for value in bar_times[symbol][label])
-            if opened >= closed or (previous_close is not None and previous_close > opened):
-                raise ValueError("Calendar bars must have positive duration and must not overlap.")
-            if label in times and times[label] != (opened, closed):
-                raise ValueError("Factor portfolios require a common session calendar and bar grid.")
-            previous_close = closed
-            times[label] = opened, closed
-            by_label[label][symbol] = row
-            observations[symbol, label] = index + 1
-    labels = sorted(times)
-    if any(times[a][1] > times[b][0] for a, b in zip(labels, labels[1:])):
-        raise ValueError("Factor portfolios require one non-overlapping session grid.")
-    return canonical, by_label, times, observations, labels
+def portfolio_configuration(strategy, portfolio_registry=None):
+    """Policies consume named factor columns, including unscored sizing inputs."""
+    settings = FactorBacktestSpec.from_dict({
+        **strategy.portfolio,
+        "factors": [dict(name=w["factor"], lookback=strategy.factor_specs[w["factor"]].lookback,
+                         weight=w["weight"], direction=w["direction"]) for w in strategy.weights],
+    })
+    validate_schedule(settings.schedule)
+    registry = PortfolioRegistry() if portfolio_registry is None else portfolio_registry
+    registry.load(settings.portfolio)
+    return settings
 
 
-def run_factor_backtest(frames, spec, *, start: datetime, end: datetime, settings=None,
-                        bar_times=None, effective_starts=None, factor_registry=None,
-                        portfolio_registry=None, session_timezone="America/New_York"):
-    """Select from completed bars, fill once at the next open, then mark closes.
+class _Timeline:
+    """One common grid with suffix offsets instead of one Python dict per bar."""
 
-    The caller verifies complete data coverage. Registries are trusted Python
-    extensions: custom factors must be causal, as the built-ins are. No policy
-    receives a future price or the eventual execution bar's high/low/close.
-    """
+    def __init__(self, frames, calendars):
+        if not frames or not calendars:
+            raise ValueError("Target portfolios require frames and calendar intervals.")
+        self.times, self.columns, self.offsets = {}, {}, {}
+        calendar_cache = {}
+        for symbol in sorted(frames):
+            frame = _execution_frame(frames, symbol)
+            if set(frame["symbol"]) != {symbol}:
+                raise ValueError(f"Factor frame must contain exactly its declared symbol: {symbol}.")
+            calendar = calendars[symbol]
+            if id(calendar) not in calendar_cache:
+                labels = []
+                for bar in calendar:
+                    label, opened, closed = bar.timestamp, bar.open, bar.close
+                    if opened >= closed:
+                        raise ValueError("Calendar bars must have positive duration and must not overlap.")
+                    if self.times.setdefault(label, (opened, closed)) != (opened, closed):
+                        raise ValueError("Factor portfolios require a common session calendar and bar grid.")
+                    labels.append(label)
+                calendar_cache[id(calendar)] = pl.Series(labels, dtype=TIMESTAMP)
+            if not frame["timestamp"].cast(TIMESTAMP).equals(calendar_cache[id(calendar)]):
+                raise ValueError(f"Missing calendar times for {symbol}.")
+            self.columns[symbol] = tuple(frame[k].to_numpy() for k in ("open", "close", "volume"))
+        self.labels = sorted(self.times)
+        if any(self.times[a][1] > self.times[b][0] for a, b in zip(self.labels, self.labels[1:])):
+            raise ValueError("Factor portfolios require one non-overlapping session grid.")
+        self.indices = {label: i for i, label in enumerate(self.labels)}
+        full = pl.Series(self.labels, dtype=TIMESTAMP)
+        for symbol in self.columns:
+            labels = calendar_cache[id(calendars[symbol])]
+            offset = len(full) - len(labels)
+            self.offsets[symbol] = offset if labels.equals(full.slice(offset)) else {
+                self.indices[t]: i for i, t in enumerate(labels)
+            }
+
+    def rows(self, label, symbols=None):
+        # Between rebalances only held tickers need a mark. A full-universe
+        # scan on every intraday close is costly even for a small portfolio.
+        index = self.indices[label]
+        for symbol in self.offsets if symbols is None else symbols:
+            offset = self.offsets[symbol]
+            i = index - offset if isinstance(offset, int) else offset.get(index, -1)
+            if i >= 0:
+                yield symbol, i
+
+    def prices(self, label, column, symbols=None):
+        return {s: float(self.columns[s][column][i]) for s, i in self.rows(label, symbols)}
+
+
+def run_target_portfolio(frames, spec, *, strategy, features, start: datetime, end: datetime,
+                         settings=None, bar_times=None, effective_starts=None, portfolio_registry=None,
+                         session_timezone="America/New_York", progress=None, observed=None):
+    """Rank eligible graph outputs at decision time and fill at the following open."""
+    destination = claim_tables()
     start, end = _bound(start, "start"), _bound(end, "end")
     if start >= end:
         raise ValueError("start must precede end.")
-    if not isinstance(spec, FactorBacktestSpec):
-        raise TypeError("spec must be a FactorBacktestSpec.")
     settings = ExecutionSettings(fractional_shares=True) if settings is None else settings
     if not isinstance(settings, ExecutionSettings):
         raise TypeError("settings must be ExecutionSettings.")
     validate_schedule(spec.schedule)
     registry = PortfolioRegistry() if portfolio_registry is None else portfolio_registry
     policy = registry.load(spec.portfolio)
-    canonical, by_label, times, observations, labels = _timeline(frames, bar_times)
-    effective = {symbol: _bound(value, "effective start") for symbol, value in (effective_starts or {}).items()}
-    # If every requested listing begins late, its early observations are still
-    # warm-up, even though their labels fall inside the requested test period.
-    first_execution = min((max(start, effective.get(symbol, start)) for symbol in canonical), default=start)
-    selected = [index for index, label in enumerate(labels) if first_execution <= label < end]
+    clock = _Timeline(frames, bar_times)
+    labels, times = clock.labels, clock.times
+    effective = {s: _bound(t, "effective start") for s, t in (effective_starts or {}).items()}
+    first_execution = min(max(start, effective.get(s, start)) for s in frames)
+    selected = [index for index, label in enumerate(labels) if first_execution <= times[label][0] < end]
     if not selected:
         raise ValueError("No bars in the requested factor backtest interval.")
     if selected[0] == 0:
         raise ValueError("Factor backtesting requires completed warm-up bars before execution.")
-    for index in selected:
-        opened, closed = times[labels[index]]
-        if not start <= opened < end or closed > end:
-            raise ValueError("Factor interval includes an incomplete or out-of-range execution bar.")
-    panel = build_factor_panel(canonical, spec, factor_registry)
-    # Partition once; avoid scanning a multi-million-row panel at every event.
-    panels = {key[0]: value for key, value in panel.partition_by("timestamp", as_dict=True).items()}
-    factor_schema = {**panel.schema, "rebalance_id": pl.String, "decision_timestamp": TIMESTAMP}
-    equity_rows, orders, rebalance_rows, target_rows, position_rows, factor_parts = [], [], [], [], [], []
+    if any(times[labels[i]][1] > end for i in selected):
+        raise ValueError("Factor interval includes an incomplete or out-of-range execution bar.")
+    feature_schema = {"timestamp": TIMESTAMP, "symbol": pl.String, **{alias: pl.Float64 for alias in strategy.factor_specs},
+                      "__selected": pl.Boolean, "__closed_at": pl.String}
+    factor_schema = {**feature_schema, "score": pl.Float64, "rebalance_id": pl.String, "decision_timestamp": TIMESTAMP}
+
+    def factor_rows(label, execution_label):
+        cutoff = times[execution_label][0] if execution_label is not None else times[label][1]
+        for symbol, index in clock.rows(label):
+            if index + 1 < strategy.lookback or effective.get(symbol, start) > cutoff:
+                continue
+            row = features(symbol, index)
+            yield {**row, "timestamp": label, "symbol": symbol,
+                   "__closed_at": json.dumps(row.get("__closed_at", {}), separators=(",", ":"), sort_keys=True)}
+
+    def scored(label, execution_label):
+        rows = pl.DataFrame(list(factor_rows(label, execution_label)), schema=feature_schema)
+        passed = rows.filter(pl.col("__selected"))
+        scores = score_factor_panel(passed, spec)
+        # Explicit exclusions target zero weight. Unavailable inputs freeze
+        # holdings. Neither participates in the cross-sectional denominator.
+        excluded = rows.filter(~pl.col("__selected").fill_null(False)).with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("score"))
+        return pl.concat([scores, excluded]).sort("symbol")
+
+    equity_rows, final_positions = [], []
+    orders = LedgerTable(destination, "orders", ORDER_SCHEMA)
+    trades = LedgerTable(destination, "trades", ORDER_SCHEMA)
+    target_rows = LedgerTable(destination, "targets", TARGET_SCHEMA)
+    position_rows = LedgerTable(destination, "positions", POSITION_SCHEMA)
+    factor_parts = LedgerTable(destination, "factor_values", factor_schema)
+    rebalance_rows = LedgerTable(destination, "rebalances", REBALANCE_SCHEMA)
+    fills = TradeTotals()
+    turnovers, executed = [], 0
     cash, holdings, last_rebalance = settings.initial_cash, {}, None
 
     def mark(prices):
@@ -135,11 +190,14 @@ def run_factor_backtest(frames, spec, *, start: datetime, end: datetime, setting
         for symbol, quantity in sorted(holdings.items()):
             price = Decimal(str(prices[symbol]))
             value = quantity * price
-            position_rows.append({"rebalance_id": rebalance_id, "timestamp": label, "valuation_time": at,
-                                  "phase": phase, "symbol": symbol, "quantity": _display_number(quantity),
-                                  "quantity_exact": str(quantity), "price": _display_number(price),
-                                  "value": _display_number(value), "value_exact": str(value),
-                                  "weight": float(value / equity) if equity else 0.0})
+            row = {"rebalance_id": rebalance_id, "timestamp": label, "valuation_time": at,
+                   "phase": phase, "symbol": symbol, "quantity": _display_number(quantity),
+                   "quantity_exact": str(quantity), "price": _display_number(price),
+                   "value": _display_number(value), "value_exact": str(value),
+                   "weight": float(value / equity) if equity else 0.0}
+            position_rows.append(row)
+            if label == labels[selected[-1]] and phase == "close":
+                final_positions.append(row)
 
     def decision(label, execution_label, event_index):
         closed_at = times[label][1]
@@ -150,14 +208,10 @@ def run_factor_backtest(frames, spec, *, start: datetime, end: datetime, setting
         if not should_rebalance(spec.schedule, index=event_index, closed_at=closed_at,
                                 next_closed_at=following_close, session_timezone=session_timezone):
             return None
-        rows = panels[label]
-        eligible = [symbol for symbol in rows["symbol"]
-                    if observations[symbol, label] >= spec.lookback
-                    and (execution_label is None or effective.get(symbol, start) <= execution_label)]
-        scores = score_factor_panel(rows.filter(pl.col("symbol").is_in(eligible)), spec)
-        weights = snapshot({symbol: row["close"] for symbol, row in by_label[label].items()})
+        scores = scored(label, execution_label)
+        weights = snapshot(clock.prices(label, 1, holdings))
         target = build_targets(scores, weights, spec, registry, policy=policy)
-        rebalance_id = f"rebalance-{len(rebalance_rows) + 1:06d}"
+        rebalance_id = f"rebalance-{len(turnovers) + 1:06d}"
         factor_parts.append(scores.with_columns(pl.lit(rebalance_id).alias("rebalance_id"),
                                                pl.lit(closed_at, dtype=TIMESTAMP).alias("decision_timestamp")))
         score_map = {row["symbol"]: row["score"] for row in scores.iter_rows(named=True) if row["score"] is not None}
@@ -168,7 +222,6 @@ def run_factor_backtest(frames, spec, *, start: datetime, end: datetime, setting
                  "cash_before": float(cash), "cash_after": float(cash), "equity_before": None,
                  "turnover": 0.0, "fees": 0.0,
                  "selected_count": sum(weight > 0 for weight in target.weights.values())}
-        rebalance_rows.append(audit)
         audits = []
         for symbol in sorted(set(target.weights) | set(weights)):
             item = {"rebalance_id": rebalance_id, "symbol": symbol, "score": score_map.get(symbol),
@@ -177,36 +230,53 @@ def run_factor_backtest(frames, spec, *, start: datetime, end: datetime, setting
                     "target_weight": target.weights.get(symbol, 0.0), "execution_target_weight": None,
                     "achieved_weight": weights.get(symbol, 0.0) if target.no_change else None,
                     "frozen": symbol in target.frozen_symbols, "reason": target.reasons.get(symbol, "")}
-            target_rows.append(item)
             audits.append(item)
         return target, scores, score_map, audit, audits
+
+    def save_decision(audit, audits):
+        nonlocal executed
+        # These rows can only be written once the opening risk check and fills
+        # have updated the proposed targets. Preserve Python's float sum order.
+        executed += audit["status"] == "executed"
+        turnovers.append(audit["turnover"])
+        rebalance_rows.append(audit)
+        for item in audits:
+            target_rows.append(item)
 
     with localcontext() as context:
         context.prec = 800
         equity_rows.append({"timestamp": start, "valuation_time": start, "phase": "initial",
                             "cash": float(cash), "cash_exact": str(cash), "holdings": 0.0,
                             "holdings_exact": "0", "equity": float(cash), "equity_exact": str(cash)})
+        if observed is not None:
+            equity_rows[0]["stale_position_count"] = 0
         for event_index, index in enumerate(selected):
             label, previous = labels[index], labels[index - 1]
             opened, closed = times[label]
-            opening_prices = {symbol: row["open"] for symbol, row in by_label[label].items()}
+            report_progress(progress, "simulation", completed=event_index, total=len(selected),
+                            current_date=opened.date(), strategy=strategy.name, unit="bars")
             pending = decision(previous, label, event_index)
             if pending is not None:
                 target, scores, score_map, audit, audits = pending
                 last_rebalance = audit["rebalance_id"]
                 if not target.no_change:
+                    opening_prices = clock.prices(label, 0)
                     # Keep selection fixed, but enforce risk limits against the
                     # common opening snapshot after overnight price gaps.
                     execution_target = build_targets(scores, snapshot(opening_prices), spec, registry,
                                                      policy=_FixedTarget(target))
                     result = execute_targets(cash, holdings, opening_prices, execution_target,
                                              settings=settings, spec=spec, scores=score_map,
-                                             unavailable=[s for s, row in by_label[label].items() if row["volume"] == 0])
+                                             unavailable=[s for s, i in clock.rows(label) if clock.columns[s][2][i] == 0])
                     cash, holdings = result.cash, result.holdings
                     for order in result.orders:
-                        orders.append({**order, "rebalance_id": last_rebalance, "timestamp": opened,
-                                       "decision_timestamp": times[previous][1], "bar_timestamp": label,
-                                       "decision_bar_timestamp": previous})
+                        row = {**order, "rebalance_id": last_rebalance, "timestamp": opened,
+                               "decision_timestamp": times[previous][1], "bar_timestamp": label,
+                               "decision_bar_timestamp": previous}
+                        orders.append(row)
+                        if row["quantity"] > 0:
+                            fills.add(row)
+                            trades.append(row)
                     audit.update(execution_timestamp=opened, status="executed", reason="",
                                  cash_after=float(cash), equity_before=float(result.equity_before),
                                  turnover=float(result.turnover), fees=sum(order["fees"] for order in result.orders))
@@ -217,36 +287,41 @@ def run_factor_backtest(frames, spec, *, start: datetime, end: datetime, setting
                         if abs(item["execution_target_weight"] - item["target_weight"]) > 1e-12:
                             item["reason"] += "; opening risk check: " + execution_target.reasons.get(symbol, "")
                     record_positions(label, opened, "rebalance", opening_prices, last_rebalance)
-            closing_prices = {symbol: row["close"] for symbol, row in by_label[label].items()}
+                save_decision(audit, audits)
+            closing_prices = clock.prices(label, 1, holdings)
             equity = mark(closing_prices)
             quantity = sum(holdings.values(), ZERO)
             equity_rows.append({"timestamp": label, "valuation_time": closed, "phase": "close",
                                 "cash": _display_number(cash), "cash_exact": str(cash),
                                 "holdings": _display_number(quantity), "holdings_exact": str(quantity),
                                 "equity": _display_number(equity), "equity_exact": str(equity)})
+            if observed is not None:
+                # Count held tickers at their own row offsets, even while the
+                # allocation remains frozen waiting for fresh factor history.
+                equity_rows[-1]["stale_position_count"] = sum(
+                    not observed[s][i] for s, i in clock.rows(label, holdings)
+                )
             record_positions(label, closed, "close", closing_prices, last_rebalance)
         # Record a scheduled final decision without inventing a future fill.
-        decision(labels[selected[-1]], None, len(selected))
-    equity_frame = pl.DataFrame(equity_rows, schema=EQUITY_SCHEMA)
-    order_frame = pl.DataFrame(orders, schema=ORDER_SCHEMA)
-    trades = order_frame.filter(pl.col("quantity") > 0)
-    positions = pl.DataFrame(position_rows, schema=POSITION_SCHEMA)
-    metrics = calculate_metrics(equity_frame, trades)
-    metrics.update(rebalance_count=sum(row["status"] == "executed" for row in rebalance_rows),
-                   gross_turnover=sum(row["turnover"] for row in rebalance_rows),
+        pending = decision(labels[selected[-1]], None, len(selected))
+        if pending is not None:
+            save_decision(*pending[-2:])
+    report_progress(progress, "simulation", completed=len(selected), total=len(selected), unit="bars")
+    equity_schema = EQUITY_SCHEMA if observed is None else {**EQUITY_SCHEMA, "stale_position_count": pl.Int64}
+    equity_frame = pl.DataFrame(equity_rows, schema=equity_schema)
+    metrics = calculate_metrics(equity_frame, fills)
+    metrics.update(rebalance_count=executed, gross_turnover=sum(turnovers),
                    final_cash=float(cash), open_position_count=len(holdings))
-    final_positions = positions.filter((pl.col("timestamp") == labels[selected[-1]]) & (pl.col("phase") == "close"))
     return BacktestResult(
-        symbol="PORTFOLIO", strategy_spec={"name": "factor_portfolio", "version": "1", "config": spec.to_dict()},
-        settings=settings, equity=equity_frame, trades=trades, orders=order_frame, metrics=metrics,
-        metadata={"flow": "factor", "account_model": "shared_cash_long_only_factor",
+        symbol="PORTFOLIO", strategy_spec=strategy_spec(strategy),
+        settings=settings, equity=equity_frame, trades=trades.finish(), orders=orders.finish(), metrics=metrics,
+        metadata={"flow": "unified", "mode": "portfolio", "account_model": "shared_cash_long_only_factor",
                   "start": start.isoformat(), "end": end.isoformat(), "settings": settings.to_dict(),
                   "execution": "next_bar_open", "decision_timestamp_semantics": "actual_calendar_bar_close",
                   "cash_arithmetic": "Decimal_800_significant_digits", "sale_proceeds": spec.sale_proceeds,
                   "funding": spec.funding, "unfilled_orders": "expire_at_intended_open",
                   "end_position_policy": "mark_to_market_at_last_close", "dividends": "excluded",
                   "liquidity_model": "unlimited_at_slipped_open_on_positive_volume_bars"},
-        open_positions=final_positions, factor_values=pl.concat(factor_parts) if factor_parts else pl.DataFrame(schema=factor_schema),
-        rebalances=pl.DataFrame(rebalance_rows, schema=REBALANCE_SCHEMA),
-        targets=pl.DataFrame(target_rows, schema=TARGET_SCHEMA), positions=positions,
+        open_positions=pl.DataFrame(final_positions, schema=POSITION_SCHEMA), factor_values=factor_parts.finish(),
+        rebalances=rebalance_rows.finish(), targets=target_rows.finish(), positions=position_rows.finish(),
     )

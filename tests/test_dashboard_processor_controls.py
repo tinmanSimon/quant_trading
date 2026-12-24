@@ -209,6 +209,10 @@ def test_calendar_dropdown_custom_hours_and_new_session_restore(tmp_path):
     from datetime import time
     definition = discover_processors().definition("resample_ohlcv", "1")
     app, script = controls_app(tmp_path, definition.schema)
+    # Use a full trading day. Some XHKG half days have no lunch break and
+    # are valid continuous schedules when the form defaults to today's date.
+    app.date_input(key="custom-sessions-first").set_value(date(2024, 1, 2))
+    app.date_input(key="custom-sessions-last").set_value(date(2024, 1, 2)).run()
     assert not app.exception and not app.error
     assert app.selectbox(key="custom-sessions-calendar").value == "XNYS"
     assert any(option.startswith("XLON ·") for option in app.selectbox(key="custom-sessions-calendar").options)

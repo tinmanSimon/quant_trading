@@ -12,7 +12,8 @@ from data_pipeline.processing import Pipeline, ResampleOHLCV, ScalePrices, Tradi
 from research import PreflightError, Research, ResearchError
 from research.datasets import prepare_snapshot
 from research.instruments import Instrument, expected_bars
-from research.strategies import MovingAverageCross
+from backtest_helpers import rising
+from research.strategies import strategy_spec
 
 
 def day(number, hour=0, minute=0):
@@ -44,7 +45,7 @@ def ingest(app, *, symbol="AAPL", timeframe="1d", start=None):
 
 
 def selected(app, pipeline_id, **kwargs):
-    return app.backtest(["AAPL"], strategies=[MovingAverageCross(1, 2)],
+    return app.backtest(["AAPL"], strategies=[rising()],
                         start=day(5), end=day(10), layer="processed", pipeline_id=pipeline_id, **kwargs)
 
 
@@ -65,7 +66,7 @@ def test_scaling_uses_selected_pipeline_and_records_exact_lineage(app):
     twice = app.pipeline.process(raw.dataset_id, processors=[ScalePrices(2)])
     three = app.pipeline.process(raw.dataset_id, processors=[ScalePrices(3)])
     run = selected(app, twice.pipeline_id)
-    assert run.results[0].equity["price"][-1] == original["close"][-1] * 2
+    assert run.results[0].open_positions["last_price"][-1] == original["close"][-1] * 2
     assert run.results[0].trades["price"][0] == original.filter(pl.col("timestamp") == day(5))["open"][0] * 2
     assert run.results[0].metadata["price_basis"] == "processed_transformed_prices"
     assert run.manifest["pipeline_id"] == twice.pipeline_id
@@ -95,7 +96,7 @@ def test_different_ticker_pipeline_cannot_be_mixed(app):
     second, _ = ingest(app, symbol="MSFT")
     output = app.pipeline.process(first.dataset_id, processors=[ScalePrices(2)])
     app.pipeline.process(second.dataset_id, processors=[ScalePrices(3)])
-    report = app.preflight(["AAPL", "MSFT"], strategies=[MovingAverageCross(1, 2)],
+    report = app.preflight(["AAPL", "MSFT"], strategies=[rising()],
                            start=day(5), end=day(10), layer="processed", pipeline_id=output.pipeline_id)
     assert not report.ok
     assert [(issue.ticker, issue.code) for issue in report.issues] == [("MSFT", "no_data")]
@@ -211,7 +212,7 @@ def test_cli_selects_processed_layer(app, tmp_path, capsys):
     raw, _ = ingest(app)
     output = app.pipeline.process(raw.dataset_id, processors=[ScalePrices(2)])
     specs = tmp_path / "strategies.json"
-    specs.write_text(json.dumps([{"name": "moving_average_cross", "version": "1", "config": {"fast": 1, "slow": 2}}]))
+    specs.write_text(json.dumps([strategy_spec(rising())]))
     status = main(["--data-dir", str(app.pipeline.store.data_dir), "--runs-dir", str(app.runs_dir),
                    "backtest", "--tickers", "AAPL", "--start", "2024-01-05", "--end", "2024-01-10",
                    "--strategies", str(specs), "--layer", "processed", "--pipeline-id", output.pipeline_id])

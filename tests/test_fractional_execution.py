@@ -8,25 +8,13 @@ import json
 import polars as pl
 import pytest
 
-from research.backtesting import ExecutionSettings, run_backtest
+from research.backtesting import ExecutionSettings
 from research.backtesting.execution import SHARE_QUANTUM, fee, rebalance
 from research.runs import load_run, save_run
-from research.strategies import Strategy
+from signal_examples import always, simulate
 
 
-class BuyThenSell(Strategy):
-    name = "fractional_test"
-    lookback = 1
-
-    @property
-    def config(self):
-        return {}
-
-    def target_weight(self, history):
-        return 1.0 if history.height == 1 else 0.0
-
-
-def simulate(settings):
+def round_trip(settings):
     base = datetime(2025, 1, 2, tzinfo=UTC)
     prices = [1000.0, 1000.0, 1200.0]
     frame = pl.DataFrame({
@@ -35,8 +23,8 @@ def simulate(settings):
         **{name: prices for name in ("open", "high", "low", "close")},
         "volume": [100.0] * 3,
     }).with_columns(pl.col("timestamp").cast(pl.Datetime("ms", "UTC")))
-    return run_backtest(frame, BuyThenSell(), start=base + timedelta(days=1),
-                        end=base + timedelta(days=3), settings=settings)
+    return simulate({"AAPL": frame}, always("1d", exit_next=True), start=base + timedelta(days=1),
+                    end=base + timedelta(days=3), settings=settings)
 
 
 def test_five_dollar_budget_can_buy_a_fraction_of_an_expensive_stock():
@@ -92,7 +80,7 @@ def test_fractional_sale_that_cannot_cover_fees_keeps_position():
 
 
 def test_fractional_backtest_tracks_exact_quantities_and_final_sale():
-    result = simulate(ExecutionSettings(initial_cash=5, fractional_shares=True))
+    result = round_trip(ExecutionSettings(initial_cash=5, fractional_shares=True))
     buy, sell = result.trades.to_dicts()
     assert buy["quantity"] == sell["quantity"] == 0.005
     assert Decimal(buy["quantity_exact"]) == Decimal(sell["quantity_exact"]) == Decimal("0.005")
@@ -102,19 +90,18 @@ def test_fractional_backtest_tracks_exact_quantities_and_final_sale():
     assert "requested_quantity_exact" in result.orders.columns
     assert result.metrics["final_equity"] == 6
     assert result.metrics["open_shares"] == 0
-    assert Decimal(result.metadata["share_quantity_precision"]) == SHARE_QUANTUM
+    assert Decimal(1).scaleb(-result.metadata["share_precision"]) == SHARE_QUANTUM
     with localcontext() as context:
         context.prec = 800
-        for row in result.equity.to_dicts():
-            if row["price"] is not None:
-                assert Decimal(row["equity_exact"]) == (
-                    Decimal(row["cash_exact"]) + Decimal(row["holdings_exact"]) * Decimal(str(row["price"]))
-                )
+        for row, mark in zip(result.equity.to_dicts(), (0, 1000, 1200), strict=True):
+            assert Decimal(row["equity_exact"]) == (
+                Decimal(row["cash_exact"]) + Decimal(row["holdings_exact"]) * mark
+            )
 
 
 def test_fractional_settings_and_exact_ledgers_roundtrip(tmp_path):
     settings = ExecutionSettings(initial_cash=5, fractional_shares=True, commission_fixed=Decimal("0.01"))
-    result = simulate(settings)
+    result = round_trip(settings)
     saved = save_run(tmp_path, [result], {})
     settings_json = saved.manifest["results"][0]["settings"]
     assert settings_json["fractional_shares"] is True
@@ -127,7 +114,7 @@ def test_fractional_settings_and_exact_ledgers_roundtrip(tmp_path):
 
 
 def test_settings_from_before_fractional_support_load_with_defaults(tmp_path):
-    result = simulate(ExecutionSettings(initial_cash=10000))
+    result = round_trip(ExecutionSettings(initial_cash=10000))
     saved = save_run(tmp_path, [result], {})
     document = saved.manifest
     settings = document["results"][0]["settings"]

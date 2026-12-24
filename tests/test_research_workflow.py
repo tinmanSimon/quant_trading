@@ -10,7 +10,8 @@ from data_pipeline import DataRequest, FetchQuality, OmittedBar
 from data_pipeline.providers import BaseDataProvider, ProviderRegistry
 from research import PreflightError, Research, ResearchError
 from research.backtesting import ExecutionSettings
-from research.strategies import MovingAverageCross, Strategy
+from research.strategies import strategy_spec
+from backtest_helpers import rising, EveryBar
 
 
 def date(day):
@@ -37,7 +38,7 @@ def app(tmp_path):
 
 
 def run(app, tickers=("AAPL",), **kwargs):
-    return app.backtest(tickers, strategies=[MovingAverageCross(1, 2)], start=date(5), end=date(10), **kwargs)
+    return app.backtest(tickers, strategies=[rising()], start=date(5), end=date(10), **kwargs)
 
 
 def test_batch_failure_continues_and_reports_each_ticker(tmp_path):
@@ -84,11 +85,11 @@ def test_interrupt_does_not_get_swallowed(tmp_path):
 def test_missing_second_ticker_aborts_before_any_strategy_call(app):
     save(app, "AAPL")
 
-    class Spy(Strategy):
+    class Spy(EveryBar):
         name, lookback, calls = "spy", 2, []
         config = {}
 
-        def target_weight(self, history):
+        def entry_signal(self, history):
             self.calls.append(history.height)
             return 1.
 
@@ -111,17 +112,17 @@ def test_omitted_bar_in_required_window_blocks(app):
 
 def test_complete_unknown_quality_is_explicit_not_assumed_reported(app):
     save(app, "AAPL")
-    report = app.preflight(["AAPL"], strategies=[MovingAverageCross(1, 2)], start=date(5), end=date(10))
+    report = app.preflight(["AAPL"], strategies=[rising()], start=date(5), end=date(10))
     assert report.ok
     assert "unknown" in report.notes[0]
 
 
-def test_multi_strategy_multi_ticker_roundtrip_and_raw_unchanged(app):
+def test_one_strategy_multi_ticker_roundtrip_and_raw_unchanged(app):
     datasets = [save(app, symbol) for symbol in ("AAPL", "MSFT")]
     originals = {item.dataset_id: app.pipeline.read_dataset(item.dataset_id) for item in datasets}
-    outcome = app.backtest(["AAPL", "MSFT"], strategies=[MovingAverageCross(1, 2), MovingAverageCross(2, 3)],
+    outcome = app.backtest(["AAPL", "MSFT"], strategies=[rising()],
                            start=date(5), end=date(10), settings=ExecutionSettings(commission_bps=10))
-    assert len(outcome.results) == outcome.comparison.height == 4
+    assert len(outcome.results) == outcome.comparison.height == 1
     loaded = app.load_run(outcome.run_id)
     assert loaded.comparison.equals(outcome.comparison)
     for original, restored in zip(outcome.results, loaded.results):
@@ -140,14 +141,14 @@ def test_multi_strategy_multi_ticker_roundtrip_and_raw_unchanged(app):
 def test_failure_during_strategy_execution_publishes_no_partial_run(app):
     save(app, "AAPL")
 
-    class Broken(Strategy):
+    class Broken(EveryBar):
         name, lookback, config = "broken", 1, {}
 
-        def target_weight(self, history):
+        def entry_signal(self, history):
             raise RuntimeError("strategy failed")
 
     with pytest.raises(RuntimeError, match="strategy failed"):
-        app.backtest(["AAPL"], strategies=[MovingAverageCross(1, 2), Broken()], start=date(5), end=date(10))
+        app.backtest(["AAPL"], strategies=[Broken()], start=date(5), end=date(10))
     assert app.list_runs() == []
 
 
@@ -162,9 +163,10 @@ def test_saved_comparison_accepts_same_inputs_rejects_cost_change(app):
 
 def test_fine_start_boundary_does_not_include_midnight_bar(app):
     save(app, "AAPL")
-    result = app.backtest(["AAPL"], strategies=[MovingAverageCross(1, 2)],
+    result = app.backtest(["AAPL"], strategies=[rising()],
                           start=date(5).replace(microsecond=1), end=date(10))
-    assert result.results[0].equity.filter(pl.col("phase") == "close")["timestamp"].to_list() == [date(8), date(9)]
+    closes = result.results[0].equity.filter(pl.col("phase") == "close")["valuation_time"].to_list()
+    assert closes == [date(8).replace(hour=21), date(9).replace(hour=21)]
 
 
 def test_duplicate_normalized_tickers_rejected(app):
@@ -191,7 +193,7 @@ def test_all_tickers_use_revisions_pinned_before_simulation(app, monkeypatch):
 
     save(app, "AAPL")
     original = save(app, "MSFT")
-    execute = api.run_backtest
+    execute = api.run_portfolio_backtest
     changed = False
 
     def concurrent_replacement(*args, **kwargs):
@@ -202,10 +204,10 @@ def test_all_tickers_use_revisions_pinned_before_simulation(app, monkeypatch):
             app.pipeline.store.replace_raw(original.dataset_id, replacement, confirm=original.dataset_id)
         return execute(*args, **kwargs)
 
-    monkeypatch.setattr(api, "run_backtest", concurrent_replacement)
+    monkeypatch.setattr(api, "run_portfolio_backtest", concurrent_replacement)
     result = run(app, ("AAPL", "MSFT"))
-    msft = next(item for item in result.results if item.symbol == "MSFT")
-    assert msft.equity["price"][-1] == frame("MSFT")["close"][-1]
+    msft = result.results[0].open_positions.filter(pl.col("symbol") == "MSFT")
+    assert msft["last_price"][-1] == frame("MSFT")["close"][-1]
     assert result.manifest["sources"]["MSFT"][0]["dataset_id"] == original.dataset_id
 
 
@@ -215,8 +217,7 @@ def test_real_cli_runs_and_persists_a_local_backtest(app, tmp_path, capsys):
 
     save(app, "AAPL")
     specs = tmp_path / "strategies.json"
-    specs.write_text(json.dumps([{"name": "moving_average_cross", "version": "1",
-                                 "config": {"fast": 1, "slow": 2}}]), encoding="utf-8")
+    specs.write_text(json.dumps([strategy_spec(rising())]))
     status = main(["--data-dir", str(app.pipeline.store.data_dir), "--runs-dir", str(app.runs_dir),
                    "backtest", "--tickers", "AAPL", "--start", "2024-01-05", "--end", "2024-01-10",
                    "--strategies", str(specs)])

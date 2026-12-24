@@ -1,11 +1,13 @@
-"""Preview and physically delete an exact local series without crossing layers."""
+"""Preview and physically delete local series or processed pipelines in one layer."""
 
+from collections import Counter, defaultdict
 from datetime import UTC, datetime, time, timedelta
 
 import polars as pl
 import streamlit as st
 from uuid import uuid4
 
+from dashboard.pages.processing import pipeline_name
 from data_pipeline import DataQuery
 from data_pipeline.exceptions import DatasetNotFoundError
 
@@ -162,6 +164,76 @@ def _batch_delete(pipeline, items, *, root, layer, provider, pending):
         st.rerun()
 
 
+def _processed_pipelines(research, items, *, root, provider, pending):
+    """Resolve names to explicit IDs within one provider before requesting a plan."""
+    pipeline = research.pipeline
+    groups = defaultdict(list)
+    for item in items:
+        groups[item.pipeline_id].append(item)
+    names = {pid: pipeline_name(research, pid, group) for pid, group in groups.items()}
+    select_by = st.radio("Select processed data by", [
+        "Pipeline ID", "Pipeline name", "All processed data for this provider",
+    ], key=f"delete-pipelines-by-{provider}", horizontal=True)
+    if select_by == "Pipeline ID":
+        ids = st.multiselect("Pipeline IDs", sorted(groups), key=f"delete-pipeline-ids-{provider}",
+                             format_func=lambda pid: f"{names[pid]} · {pid}")
+    elif select_by == "Pipeline name":
+        st.caption("Pipelines without saved names are listed by their processor steps.")
+        counts = Counter(names.values())
+        selected = st.multiselect("Pipeline names", sorted(counts), key=f"delete-pipeline-names-{provider}",
+                                  format_func=lambda name: f"{name} · {counts[name]} ID" +
+                                  ("s" if counts[name] > 1 else ""))
+        ids = [pid for pid, name in names.items() if name in selected]
+        if len(ids) > len(selected):
+            st.warning("A selected name matches several pipeline IDs. Review the IDs below or "
+                       "choose Pipeline ID to narrow the selection.")
+    else:
+        ids = list(groups)
+    ids = sorted(ids)
+    revisions = frozenset((item.dataset_id, item.active) for pid in ids for item in groups[pid])
+    identity = (root, provider, select_by, tuple((pid, names[pid]) for pid in ids), revisions)
+    if st.session_state.get("delete-query") != identity:
+        _clear_preview()
+        st.session_state["delete-query"] = identity
+    st.caption("Includes every ticker, timeframe, date and revision for the selected pipelines. "
+               "Raw files, other providers and saved recipes stay unchanged.")
+    if ids:
+        st.dataframe([{
+            "Pipeline name": names[pid], "Pipeline ID": pid,
+            "Tickers": len({d.request.symbol for d in groups[pid]}),
+            "Timeframes": ", ".join(sorted({d.request.timeframe for d in groups[pid]})),
+            "Revisions": len(groups[pid]), "Historical": sum(not d.active for d in groups[pid]),
+            "Rows": sum(d.row_count for d in groups[pid]),
+        } for pid in ids], hide_index=True)
+    if st.button("Preview deletion", key="delete-preview", disabled=pending or not ids):
+        _clear_preview()
+        st.session_state.pop("delete-recovery-notice", None)
+        try:
+            with st.spinner("Verifying all selected processed files…"):
+                plan = pipeline.plan_delete_processed(provider=provider, pipeline_ids=ids)
+            if {(item.dataset_id, item.active) for item in plan.items} != revisions:
+                st.error("The selected datasets changed. Review the selection and preview again.")
+                return
+            st.session_state["delete-plan"] = plan
+        except Exception as error:
+            st.error(f"Could not prepare deletion: {type(error).__name__}: {error}")
+    plan = st.session_state.get("delete-plan")
+    if plan is None or not plan.removed_rows:
+        return
+    st.subheader(f"Processed pipeline deletion preview · {provider}")
+    tickers = {item.request.symbol for pid in ids for item in groups[pid]}
+    columns = st.columns(4)
+    columns[0].metric("Tickers", f"{len(tickers):,}")
+    columns[1].metric("Files", f"{len(plan.items):,}")
+    columns[2].metric("Rows to remove", f"{plan.removed_rows:,}")
+    columns[3].metric("File size", _bytes(plan.source_bytes))
+    with st.expander("Affected files"):
+        st.dataframe(plan.to_frame(), hide_index=True)
+    st.warning("This permanently removes the previewed processed files. There is no undo. "
+               "Saved backtest results remain available, but deleted revisions cannot be reread.")
+    _confirm_delete(pipeline, plan, pending)
+
+
 def deletion_page(research):
     """Render the two-step deletion workflow against the public pipeline API."""
     pipeline = research.pipeline
@@ -173,8 +245,8 @@ def deletion_page(research):
         st.session_state["delete-root"] = root
 
     st.title("Delete local data")
-    st.caption("Permanently remove selected bars from one local data series, including historical revisions. "
-               "Raw and processed data are independent: deleting one does not delete or invalidate the other.")
+    st.caption("Permanently remove selected data, including historical revisions. "
+               "Raw and processed data are independent. Deleting one leaves the other unchanged.")
     pending = _operations(pipeline)
     if pending:
         st.info("Finish the pending physical cleanup before starting another deletion.")
@@ -187,12 +259,16 @@ def deletion_page(research):
         else:
             st.warning("Batch deletion stopped before completing all operations. Review statuses and any pending cleanup above.")
         st.dataframe(pl.DataFrame(batch_results), hide_index=True)
-    mode = st.radio("Deletion mode", ["Single series", "Batch tickers"], horizontal=True, key="delete-mode")
+    mode = st.radio("Deletion mode", ["Single series", "Batch tickers", "Processed pipelines"],
+                    horizontal=True, key="delete-mode")
     if st.session_state.get("delete-previous-mode") != mode:
         _clear_preview()
         st.session_state.pop("delete-batch-plan", None)
         st.session_state["delete-previous-mode"] = mode
-    layer = st.radio("Delete from layer", ["raw", "processed"], horizontal=True, key="delete-layer")
+    if mode == "Processed pipelines":
+        layer = "processed"
+    else:
+        layer = st.radio("Delete from layer", ["raw", "processed"], horizontal=True, key="delete-layer")
     items = pipeline.list_datasets(DataQuery(layer=layer, include_history=True))
     if not items:
         _clear_preview()
@@ -201,6 +277,9 @@ def deletion_page(research):
         return
     provider = st.selectbox("Provider", sorted({item.request.provider for item in items}), key="delete-provider")
     items = [item for item in items if item.request.provider == provider]
+    if mode == "Processed pipelines":
+        _processed_pipelines(research, items, root=root, provider=provider, pending=pending)
+        return
     if mode == "Batch tickers":
         _batch_delete(pipeline, items, root=root, layer=layer, provider=provider, pending=pending)
         return
@@ -263,6 +342,10 @@ def deletion_page(research):
     st.warning("This physically deletes matching data from all revisions in this selected series. "
                "There is no undo or retained backup. Rows outside the interval remain. "
                "Saved backtest results remain available, but deleted source revisions cannot be reread.")
+    _confirm_delete(pipeline, plan, pending)
+
+
+def _confirm_delete(pipeline, plan, pending):
     confirmed = st.checkbox("I understand this permanently deletes the rows shown above.",
                             key=f"delete-confirm-{plan.operation_id}")
     execute = st.button("Delete permanently", type="primary", key=f"delete-execute-{plan.operation_id}",
@@ -272,7 +355,7 @@ def deletion_page(research):
         # remain armed after an error or after a concurrent storage change.
         _clear_preview()
         try:
-            with st.spinner("Preserving remaining rows and physically removing original files…"):
+            with st.spinner("Deleting previewed data and preserving any remaining rows…"):
                 report = pipeline.delete(plan, confirm=plan.operation_id)
             st.session_state["delete-report"] = report
             st.rerun()

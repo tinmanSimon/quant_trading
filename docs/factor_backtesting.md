@@ -1,263 +1,644 @@
-# Factor portfolio backtesting
+# File-based backtesting
 
-The **Factor backtest** dashboard page and `Research.factor_backtest(...)` run a
-long-only portfolio in one shared cash account. Factors, ranking, portfolio
-selection/weighting, rebalance schedules, allocation constraints, and execution
-are separate components. Changing a portfolio policy does not require changing
-the factors or the cash ledger. Existing strategy and stop/target backtests keep
-their own behavior.
+Define a library of alphas in one local Python file and trading logic in
+another. A run can include several named strategies from one or more files.
+Each strategy has an independent account and determines its execution interval,
+additional feeds and position management settings.
 
-This is an additional research workflow. A high factor score is a hypothesis to
-test, not evidence of predictive power or a recommendation to buy a stock.
+## First run
 
-## Run an experiment
+1. Open **Backtest**. For adjusted Massive prices, select **Processed**,
+   the appropriate pipeline and **Adjusted-price research**.
+2. Choose **Python files** if you also have registered extensions.
+   Select [examples/alphas.py](../examples/alphas.py) for **Alpha file** and
+   [examples/strategies.py](../examples/strategies.py) for **Strategy file**.
+3. Choose `signals` to screen on prior-session momentum and trade 15-minute
+   prices. Choose `custom` to see several daily calculations combined into one
+   ranking, a 15-minute crossover and an independent position-aware exit.
+   `daily` and `intraday` each require a single interval.
+4. Review the searchable previews. **Validate strategy** checks definitions,
+   dependencies, history requirements and timeframes. Python callback logic
+   runs only when data is available during simulation.
+5. Choose dates, tickers, allocation and costs. **Select all matching tickers**
+   uses the intersection of symbols across all required feeds. **Validate all
+   data and run** verifies actual bars, warm-up, checksums and processed lineage.
 
-Choose local tickers, provider, timeframe, raw or processed layer, and dates in
-**Factor backtest**. Configure factors, a portfolio policy, a rebalance schedule,
-and execution assumptions. Run preflight before the simulation to review missing
-bars and warm-up requirements. Settings persist across navigation and restarts.
+For private research, create two files like the following under the Git-ignored
+`private_strategies/` folder. Choose **Reload files** after editing. Only
+trusted local Python files belong here. Selecting a file imports it with the
+permissions of the dashboard process. Keep code at module scope limited to
+definitions, registration and any imports of private helper modules. Use
+relative imports for helpers, for example `from ..scores import rank`.
 
-Python example using previously downloaded local daily data:
+## Define the calculations
 
-```python
-from datetime import UTC, datetime
-
-from research import Research, FactorBacktestSpec
-from research.backtesting import ExecutionSettings
-from research.factors import ComponentSpec, FactorSpec
-
-research = Research(data_dir="data", runs_dir="runs")
-spec = FactorBacktestSpec(
-    factors=(
-        FactorSpec("momentum", lookback=20, weight=2, direction=1),
-        FactorSpec("volatility", lookback=20, weight=1, direction=-1),
-    ),
-    portfolio=ComponentSpec("equal_weight", config={"top_n": 20}),
-    schedule=ComponentSpec("weekly"),
-    cash_reserve=0.05,
-    max_position_weight=0.10,
-    min_weight_change=0.005,
-    max_turnover=1.0,
-    sale_proceeds="same_open",
-    funding="pro_rata",
-)
-selection = dict(
-    spec=spec,
-    start=datetime(2024, 1, 2, tzinfo=UTC),
-    end=datetime(2025, 1, 1, tzinfo=UTC),
-    provider="yahoo",
-    timeframe="1d",
-)
-report = research.factor_preflight(["AAPL", "MSFT", "AMZN"], **selection)
-print(report.to_frame())
-if report.ok:
-    run = research.factor_backtest(
-        ["AAPL", "MSFT", "AMZN"],
-        settings=ExecutionSettings(initial_cash=10000, fractional_shares=True),
-        **selection,
-    )
-    print(run.comparison)
-    print(run.results[0].rebalances)
-```
-
-The example's 10% position cap means three available holdings can invest at most
-30% of equity. Unused allocation remains cash; the engine does not relax caps to
-force full investment. Fetch the preceding warm-up history as well as the test
-interval. A 20-return factor needs 21 preceding completed observations.
-
-The factor API defaults to fractional shares and a $5 minimum purchase budget,
-including fees. Passing an explicit `ExecutionSettings` respects all its values;
-that shared settings class still defaults to whole shares for compatibility with
-older strategies. The minimum budget does not prevent closing small holdings.
-
-To test a different portfolio policy against the same factors:
+Save this as `private_strategies/alphas/my_library.py`.
 
 ```python
-from dataclasses import replace
+from research import AlphaLibrary
 
-score_spec = replace(spec, portfolio=ComponentSpec("score_weight", config={"top_n": 20}))
-# Pass score_spec to factor_backtest with the same local data and dates.
+alphas = AlphaLibrary()
+for n in (10, 20, 50):
+    alphas.add(f"momentum_{n}", "momentum", "1d", n)
+
+alphas.add("risk", "volatility", "1d", 20)
+alphas.add("price", "close", "15m")
+alphas.add("average", "sma", "15m", 20)
+
+
+@alphas.custom("mean_range", timeframe="1d", lookback=10)
+def mean_range(bars):
+    return ((bars["high"] - bars["low"]) / bars["close"]).mean()
 ```
 
-`FactorBacktestSpec.to_dict()` and `.from_dict()` provide JSON-compatible
-configuration. The public methods also accept the serialized dictionary directly.
-There are no network requests during factor preflight or backtesting.
+Use stable, unique IDs. Built-ins include `open`, `high`, `low`, `close`,
+`volume`, `sma`, `sma_distance`, `momentum`, `volatility`, `rsi`,
+`wilder_rsi`, `average_volume`, `breakout` and `breakdown`. Add a description
+with `description="..."` and version calculations with `version="2"`.
 
-## Factors and scoring
+A custom window receives exactly the declared number of completed OHLCV bars
+as a Polars DataFrame, oldest first. Return a number or `None` for unavailable
+values. Signal callbacks with incomplete or nonfinite inputs are skipped.
+Large rolling calculations can opt into `@alphas.custom(..., vectorized=True)`.
+This passes the **entire** ticker frame and requires one numeric Polars Series
+of the same length. Ensure a value never uses subsequent rows. Test on a short
+prefix and confirm that appending future bars preserves all earlier outputs.
+The framework cannot enforce causality inside arbitrary Python code.
 
-Built-in factor version `1` supports:
+## Combine several alphas in one screen
 
-| Name | Calculation |
+Save this as `private_strategies/strategies/my_rules.py`.
+
+```python
+from research import StrategyLibrary
+
+strategies = StrategyLibrary()
+strategy = strategies.create("leaders", "Daily leaders", "15m", version="1")
+
+
+@strategy.filter(timeframe="1d", alphas=["momentum_20", "risk", "mean_range"])
+def daily_screen(ctx):
+    scores = {}
+    for ticker, alpha in ctx.universe.items():
+        if alpha["mean_range"] > 0.08:
+            continue
+        scores[ticker] = alpha["momentum_20"] - 0.3 * alpha["risk"]
+    return sorted(scores, key=scores.get, reverse=True)[:30]
+
+
+@strategy.buy(requires=[daily_screen], alphas=["price", "average"], history=2)
+def buy(ctx):
+    return ctx.cross_above("price", "average")
+
+
+@strategy.sell(alphas=["price", "average"])
+def sell(ctx):
+    stagnant = ctx.position.holding_sessions >= 5 and ctx.position.unrealized_return <= 0
+    return ctx.alpha("price") < ctx.alpha("average") or stagnant
+```
+
+The input IDs determine the active subset of the library. Unused IDs add
+no feeds, lookback or computation to a run. Equivalent calculations reuse
+one numeric series per ticker. All definitions must be valid Python.
+
+### Rules and prerequisites
+
+- A filter receives `ctx.timestamp` and `ctx.universe`, a read-only mapping
+  of eligible ticker to declared alpha values. Return a collection of unique
+  eligible ticker strings. `ctx.top_n("risk", 20, prefer="lower")` is an
+  optional ranking helper. Order selects membership. Simultaneous entries
+  still use ticker order for funding.
+- For a Polars screen, use `@strategy.filter(..., vectorized=True)` and
+  `ctx.frame`. Its columns are `ticker` and the declared IDs with one row per
+  eligible ticker at this completed close. This differs from a vectorized
+  *alpha*, which calculates across time for one ticker.
+- Combine filters with `requires=[first, second]`. The default `match="all"`
+  takes their intersection. `match="any"` takes their union. Combine arbitrary
+  calculations inside a callback using Python functions, conditions or scores.
+  Rule IDs default to function names. Give generated rules unique `id=` values
+  and capture loop parameters in a factory or function defaults.
+- Use `@strategy.buy`, `@strategy.sell`, `@strategy.short` and `@strategy.cover`
+  for per-ticker decisions. Each returns a boolean. Any passing rule for the
+  same action can request it. Opposing simultaneous entry signals are rejected.
+  Enable shorts with `enable_shorts=True` on the strategy. Attach filters to
+  entries and leave exits independent to manage positions after a screen fails.
+- Use `strategy.position_management(allow_overnight=True, max_holding_days=5,
+  stop_loss=0.05, take_profit=0.15)` for engine-managed exits. These settings
+  use fractions. A close-based sell callback requests the next open.
+
+### Share filters across strategies
+
+Add a creator to the strategy file above. Use `@strategies.creator` on a
+function that configures one strategy. The decorated function takes the same
+arguments as `strategies.create`. Each call runs the setup on a fresh strategy,
+registers it in the same library and returns it for further customization.
+
+```python
+@strategies.creator
+def create_screened(strategy):
+    strategy.position_management(max_holding_days=5)
+
+    @strategy.filter(timeframe="1d", alphas=["momentum_20"], required_for="buy")
+    def leaders(ctx):
+        return ctx.top_n("momentum_20", 30)
+
+
+cross = create_screened("cross", "Leaders crossing above the SMA", "15m")
+rise = create_screened("rise", "Lower-risk leaders with rising prices", "15m")
+
+
+@cross.buy(alphas=["price", "average"], history=2)
+def crossover(ctx):
+    return ctx.cross_above("price", "average")
+
+
+@rise.filter(timeframe="1d", alphas=["risk"])
+def low_risk(ctx):
+    return ctx.top_n("risk", 50, prefer="lower")
+
+
+@rise.buy(requires=[low_risk], alphas=["price"], history=2)
+def rising(ctx):
+    return ctx.alpha("price") > ctx.alpha("price", offset=1)
+```
+
+Every buy on `cross` requires `leaders`. The buy on `rise` requires both
+`leaders` and `low_risk`. Both strategies use the five-session holding limit.
+The setup runs after constructor options are applied. To change the limit
+for one strategy, call `rise.position_management(max_holding_days=3)` after
+creation. Ordinary calls to `strategies.create` stay independent.
+
+- Use `required_for="buy"` to leave sells independent. You can also target
+  `"sell"`, `"short"`, `"cover"` or a list such as `["buy", "short"]`.
+- All filters marked for an action must pass. With `match="any"` on a buy,
+  at least one of its additional filters must also pass. Repeating a shared
+  filter in `requires` counts it once.
+- A creator can also define callbacks such as a common buy or sell rule.
+  See `create_trend_strategy` in [examples/strategies.py](../examples/strategies.py)
+  for two strategies that share both trend filters and a crossover entry.
+- To reuse a setup across files, put the undecorated function in a shared
+  helper module. Import it in each strategy file and use
+  `create_screened = strategies.creator(setup)` with that file's library.
+
+### Trailing stops
+
+To sell automatically when price falls through a rising stop, add
+`my_strategy.position_management(trailing_stop=0.05)` to a signal strategy.
+The fraction is the distance from the highest price since entry. You can
+also pass it directly to `strategies.create`. A sell rule is optional.
+
+```python
+trailing = strategies.create("trailing_15m", "15m crossover with a 5% trailing stop", "15m",
+                             trailing_stop=0.05)
+
+@trailing.buy(alphas=["close_15m", "sma_15m_20"], history=2)
+def enter(ctx):
+    return ctx.cross_above("close_15m", "sma_15m_20")
+```
+
+For a long entry at $100 the initial stop is $95. Each completed execution
+bar, including the entry bar, first has to survive the existing stop.
+The next bar then uses `max(previous_stop, high * 0.95)`.
+
+| 15m bar | Open | High | Low | Active stop | Result before slippage |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Entry | 100 | 100 | 98 | 95.00 | Keep 95.00 |
+| Rise | 100 | 110 | 99 | 95.00 | Raise to 104.50 for the next bar |
+| Pullback | 107 | 108 | 105 | 104.50 | Keep 104.50 |
+| Exit | 106 | 107 | 103 | 104.50 | Sell at 104.50 |
+
+The rise bar's low of 99 cannot trigger the newly calculated stop. OHLC
+data leaves the order of the high and low unknown. A gap through the active
+stop fills at the opening price. As with fixed stops, an exact touch alone
+does not trigger an exit. Only observed bars with positive volume can tighten
+the stop. A red bar with a new high can still raise it.
+
+- Use a fraction strictly between 0 and 1. The initial reference is the
+  execution bar's open before slippage. If `stop_loss` is also set, the
+  tighter level applies. A take-profit order or a sell rule can still exit first.
+- Short positions use `min(previous_stop, low * (1 + trailing_stop))`.
+  The stop resets on every new position and is separate for each ticker.
+- Inspect `initial_stop_price`, `stop_price` and `stop_updated_at` on completed
+  trades and open positions. A trailing exit has `exit_reason="trailing_stop"`.
+  The order records the active stop separately from the actual fill price.
+
+Try `trailing_15m` with the [example files](../examples/strategies.py), or
+compare `trailing_15m_1h_4h` and `multi_15m_1h_4h` with [three separate
+pipelines](#different-pipelines-by-timeframe). Both use the same entry rules.
+The trailing version updates on each completed 15m bar even when the 1h or
+4h filter later fails.
+
+### Reading history and positions
+
+| Callback expression | Value |
 | --- | --- |
-| `momentum` | `close / close.shift(lookback) - 1` |
-| `volatility` | Population standard deviation of the last `lookback` one-bar simple returns; not annualized |
-| `red_bar_high_percentage` | Mean `(high - open) / high` among red bars (`close < open`) in the trailing `lookback` bars |
+| `ctx.alpha("price")` | Latest completed value on the alpha's native interval |
+| `ctx.alpha("price", offset=1)` | One native observation earlier |
+| `ctx.history("price", 3)` | Tuple of three observations, oldest to newest |
+| `ctx.history(ticker, "risk", 3)` | Equivalent access inside a filter |
+| `ctx.cross_above(a, b)` or `ctx.cross_below(a, b)` | Compare two consecutive values of each ID, or use a numeric threshold for `b` |
+| `ctx.ticker`, `ctx.timestamp` | Ticker and completed decision time in UTC |
+| `ctx.position`, `ctx.positions` | This ticker's position or `None`, and all open positions |
+| `ctx.position.stop_price` | Active stop for a held position at the next open, or `None` if no stop is set |
+| `ctx.cash`, `ctx.equity` | Available cash and marked account value before the next open |
 
-The red-bar factor uses a rolling window of bars, not the last N red bars. A
-window with no red bars has no factor value. Its input is a fraction: `0.01` means
-1%. It does not change the existing standalone high-percentage analysis.
+Declare `history=3` or `history={"price": 3, "average": 2}` on a rule.
+Unspecified inputs default to one observation. Crossings need two for each
+compared ID. A mixed-clock crossover compares each series with its own prior
+observation. Use a single clock for conventional moving-average crossovers.
 
-At a decision boundary, eligible symbols with all required factor values receive
-cross-sectional percentile ranks, with average ranks for ties. `direction=1`
-prefers larger values and `direction=-1` prefers smaller values. Positive factor
-weights combine the ranks into a weighted average score. Symbol ordering breaks
-selection ties deterministically. A newly listed stock participates only after
-its required warm-up observations are available.
+Trade callbacks share an immutable account snapshot for each decision time.
+Position fields include `ticker`, `direction`, `entry_price`, `entry_timestamp`,
+`quantity`, `holding_sessions` (including entry day) and `unrealized_return`
+(signed price return from the fill, before fees). Keep callbacks deterministic.
+The runner supplies bounded historical values to them, and filters see only
+eligible data, independent of the order ledger.
 
-Prices from a bar are usable only after that bar closes. In particular, the
-bar's high, low, and red/green status never determine a purchase at its own open.
-Built-in factors are causal. Custom factor implementations are trusted code and
-must obey the same requirement; the engine cannot prove their causality.
+## Portfolio strategies
 
-## Portfolio policies and targets
-
-Built-in portfolio policy version `1` supports:
-
-| Name | Config | Allocation among selected stocks |
-| --- | --- | --- |
-| `equal_weight` | `top_n` | Equal weights |
-| `score_weight` | `top_n` | Proportional to positive scores |
-| `inverse_volatility` | `top_n`, `volatility_factor` (default `volatility`), `volatility_lookback` (default 20) | Proportional to inverse positive volatility |
-
-Inverse-volatility weighting uses the named factor when it is already selected.
-Otherwise it computes a sizing-only volatility feature using
-`volatility_lookback`, without adding that feature to the score. Its required
-history contributes to the experiment's warm-up. Zero or missing volatility is
-excluded from this weighting rather than dividing by zero.
-
-A policy returns a **complete target portfolio**, not buy/sell orders. Weights
-refer to total portfolio equity. Omitted holdings target zero; a complete empty
-portfolio requests liquidation. `TargetPortfolio(no_change=True)` means do
-nothing. `frozen_symbols` preserves existing quantities. Existing holdings
-without an eligible factor score are also frozen instead of silently liquidated.
-
-Shared constraints apply to the proposal: cash reserve, maximum position weight,
-minimum weight-change tolerance, and a turnover budget. `max_turnover` is the sum
-of absolute position-weight changes: moving 100% from one stock to another costs
-2.0 units, and deploying 100% cash costs 1.0. Position caps and reserve reductions
-take priority over discretionary turnover limits; reasons identify these
-mandatory reductions. Frozen holdings can prevent a reserve or cap from being
-achievable, which is reported rather than hidden.
-
-Schedules are `every_n_bars` with `{"bars": N}`, or `daily`, `weekly`, and
-`monthly` without additional config. Calendar schedules decide at the final
-available completed bar of the session/week/month, using exchange-local dates;
-the resulting trades use a subsequent opening event. Known calendar boundaries,
-including holidays and early closes, are separate from future prices.
-
-## Rebalance and execution sequence
-
-Each decision has a `rebalance_id` linking the decision, targets, orders, fills,
-and achieved positions:
-
-1. Update eligible factors and scores after the decision bar closes.
-2. Check the schedule, run the portfolio policy, and apply constraints.
-3. Freeze the target decision; later prices cannot change that decision's ranks.
-4. At the intended subsequent opening event, take one account valuation snapshot,
-   recheck allocation constraints after any price gaps while keeping selection
-   fixed, and compute all desired quantities from that same equity value.
-5. Sell position reductions. Only successful fills generate proceeds; account
-   for their fees before funding purchases.
-6. Fund all increases jointly, maintaining the requested cash reserve and paying
-   transaction costs. `pro_rata` scales insufficient purchase budgets together;
-   `score_priority` funds higher-ranked requests first with deterministic ties.
-7. Execute affordable quantities, keeping fractional precision and recording
-   skipped or reduced purchases. Unfilled orders expire after their intended
-   opening event. They are reconsidered only through a new portfolio decision.
-8. Record actual holdings, remaining cash, and later close valuations separately
-   from desired targets.
-
-`sale_proceeds="same_open"` lets successful reductions fund purchases at that
-same opening event. This assumes same-event sale-and-buy execution; it is not a
-broker settlement model. `"next_open"` withholds these new proceeds until the
-next opening event. Neither setting creates cash from failed sales. Slippage is
-a deterministic adverse basis-point adjustment, not a historical spread model.
-Zero-volume execution bars reject orders. Otherwise the model assumes unlimited
-quantity at the slipped opening price; it has no volume-participation limit,
-shorting, leverage, or financing.
-
-Rebalancing changes each holding only by the required quantity difference. It
-does not liquidate and rebuild the entire portfolio every time. Gaps and costs
-can make achieved weights differ from targets. Residual cash remains cash.
-
-## Reports, saved runs, and comparison
-
-A factor run uses the existing `ResearchRun` artifact directory and checksum
-validation. Its manifest records `flow="factor"`, the complete `factor_spec`,
-execution assumptions, local data revisions, engine source hash, package
-versions, and warm-up/coverage policies. The result symbol is `PORTFOLIO`.
-
-The result contains the usual `equity`, `orders`, `trades`, and summary metrics,
-plus optional audit tables:
-
-- `factor_values`: per-symbol values and scores at decision events.
-- `rebalances`: decision and execution events and their outcomes.
-- `targets`: proposed, decision-time constrained, opening-time constrained, and
-  achieved allocations with reasons.
-- `positions`: achieved holdings and allocations.
-
-All populated audit tables are checksummed Parquet artifacts. Old saved strategy
-runs remain readable without these additional files. The dashboard exposes the
-audit tables alongside portfolio metrics. Factor correlation/forward-return
-research diagnostics are a separate future extension, not part of the initial
-portfolio report.
-
-`Research.compare_runs([...])` permits different factor/policy/schedule/constraint
-configurations only when the market revisions, warm-up requirements, periods,
-coverage policies, engine environment, and execution settings match. Funding and
-sale-proceeds assumptions must also match. Different factor lookbacks can require
-different warm-up selections and therefore fail the strict comparison check.
-
-## Adding a custom portfolio policy
-
-Policies implement `propose(scores, snapshot) -> TargetPortfolio`. `scores` is a
-Polars frame with `symbol`, `score`, and factor columns for eligible stocks.
-`snapshot` is an immutable mapping of current holdings to decision-time weights.
-Construct one fresh policy per experiment; instance state can retain holding-rule
-history across decisions without leaking into a later experiment.
+Add another strategy to the same strategy file. A portfolio uses explicit
+weights and an optional final screening rule.
 
 ```python
-from research.portfolio import PortfolioRegistry, TargetPortfolio
+portfolio = strategies.create("balanced", "Daily targets", "15m", mode="portfolio")
 
-class BestOne:
-    def propose(self, scores, snapshot):
-        if scores.is_empty():
-            return TargetPortfolio(no_change=True)
-        best = scores.sort(["score", "symbol"], descending=[True, False])["symbol"][0]
-        return TargetPortfolio(weights={best: 1.0}, reasons={best: "highest score"})
 
-policies = PortfolioRegistry()
-policies.register("best_one", "1", lambda config: BestOne())
-custom_spec = replace(spec, portfolio=ComponentSpec("best_one"))
-# research.factor_backtest(..., spec=custom_spec, portfolio_registry=policies)
+@portfolio.filter(timeframe="1d", alphas=["risk"])
+def liquid_universe(ctx):
+    return ctx.top_n("risk", 100, prefer="lower")
+
+
+portfolio.allocation(
+    selection=liquid_universe,
+    weights=[dict(factor="momentum_20", weight=2),
+             dict(factor="risk", weight=1, direction=-1)],
+    schedule=dict(name="daily"),
+    portfolio=dict(name="equal_weight", config=dict(top_n=10)),
+)
 ```
 
-The same engine still applies position caps, cash reserve, funding, and fills.
-A factory can declare validated `default_config` and `parameters` when registering
-more configurable policies. Custom factors similarly register with
-`FactorRegistry.register(name, version, factory)`, where the factory receives a
-`FactorSpec` and returns an object whose `calculate(frame)` yields one Polars
-Series value per input bar. Specify sufficient `lookback` for the feature.
-Increment the registered component version whenever custom behavior changes.
-External custom source is not automatically archived or fingerprinted.
+Scoring uses weighted averages of cross-sectional percentile ranks. Higher
+values are preferred unless `direction=-1`. Ties share average ranks.
+Use `strategies.bind(id=..., name=..., execution_timeframe=..., worker=...,
+alphas=[...])` to expose a specialized existing account or bracket policy.
+A worker factory receives the selected alpha definitions keyed by ID.
 
-## Data assumptions and boundaries
+## Compare strategies
 
-The first release requires one common calendar/timeframe and USD long-only
-holdings in shared cash. It does not use the older per-ticker isolated initial
-capital split mode. Raw and causal processed inputs retain existing strict
-preflight checks, exact source revisions, and completed-bar/as-of rules.
+In **Backtest**, enable **Compare strategies**. Pick one or more trusted
+**Strategy files**. The dashboard lists the strategies defined in those files.
+Choose a shared alpha library or enable **Choose alpha files separately**.
+You can restrict the list to one execution interval. To compare a subset,
+turn off **Run all matching strategies** and select at least two strategies.
+The source path distinguishes identical IDs from different files.
 
-Prices remain in their recorded basis. There is no new split adjustment,
-corporate-action share accounting, dividend credit, interest accrual, or
-reconstructed historical constituent list. A current symbol list can introduce
-survivorship bias. These issues matter before interpreting a long historical
-simulation as an investable result.
+To try a parameter grid, select only [generated_strategies.py](../examples/generated_strategies.py)
+with [alphas.py](../examples/alphas.py) and leave **Run all matching strategies**
+checked. The example combines two daily momentum rankings (top 5 or 20),
+two 15-minute SMA pairs (10/20 or 20/50) and two exit rules. Compare
+`top5_sma10_20_crossover` with `top5_sma10_20_bracket` to hold the entry
+rules fixed while switching from a reverse crossover to a 2% stop and 3%
+profit target. Each call to `add_strategy` binds its own parameters so its
+callbacks keep the right values after the loop finishes.
 
-`skip_initial_missing_bars=True` permits genuinely late histories to join after
-warm-up; it does not fill interior gaps. `skip_problematic_tickers=True` is
-optional and defaults to false. It removes a problematic ticker from the whole
-run based on full-period validation, so later gaps can change earlier portfolio
-choices. The preflight and saved manifest explicitly report this retrospective
-selection risk as well as each ticker error. Missing bars never fabricate a
-liquidation price or sale proceeds.
+The backtest checks each required feed once, covering the combined warm-up
+and trading periods. Every account uses the same validated tickers. If a
+ticker fails a required check for any strategy, the normal skip or abort
+settings apply to the entire comparison. Adding a strategy with a longer
+warm-up or an extra feed can therefore change the common universe.
+
+Each account gets the full initial capital and common execution costs. Each
+strategy sees its own history window and uses its own signals, positions,
+cash and orders. With valid stretches enabled, a shorter lookback can resume
+earlier after a gap. Signal sizing controls apply to signal strategies.
+Portfolio strategies use their own allocation policies. If a custom portfolio
+hook controls its own fills, gap options are unavailable for the comparison.
+
+**Strategy workers** defaults to **Auto**. For substantial comparisons it
+runs independent Python processes, up to the number of strategies and physical
+CPU cores, with a further limit based on available RAM and the size of the
+feeds and cache. Small comparisons use up to two local threads to avoid
+process startup costs. Each process maps the same validated market data
+from temporary files and limits its internal numeric thread pools. An
+explicit worker count is an upper limit. A single strategy runs locally.
+
+The scheduler checks available RAM while accounts run. It holds back new
+work when RAM is low. Under critical pressure it can stop the process pool
+and retry unfinished accounts with fewer workers. If memory is still too
+low for one worker, the comparison stops with an error. Allow headroom for
+validation, other programs and temporary allocations inside custom code.
+Worker limits cannot prevent every possible allocation spike.
+
+**Share indicator calculations** is on by default for signal and portfolio
+rule graphs. This includes built-ins, custom window callbacks and vectorized
+alphas. Each shared series is computed on first use for a ticker, timeframe,
+implementation, version, parameters and exact history window. Different
+aliases can share the same series. Gap resets and warm-up rules still apply.
+Each account retains its own filters, decisions and positions. The cache
+expires when the comparison finishes. Allow temporary disk space for the
+shared data and indicator arrays.
+
+Use deterministic alphas that depend only on their declared inputs. Disable
+sharing for calculations with side effects or mutable state. For a sequential
+reference run, also set **Strategy workers** to **1**. The Python equivalents
+are `workers=1, share_alphas=False` and the CLI flags are
+`--workers 1 --no-share-alphas`. Auto can use local threads when a custom
+callback cannot be serialized. File strategies get fresh module state per
+account. A failed strategy stops the comparison without publishing a partial run.
+
+### Saving and resuming a comparison
+
+Leave **Resume interrupted comparisons** enabled. After an interruption,
+choose the same strategies in the same order and run the comparison again.
+You can change the worker limit. The engine revalidates the market data and
+checks the strategy definitions, engine version, account settings and input
+revisions. It verifies each completed account on disk and reruns incomplete
+or damaged accounts. Progress shows how many strategies were recovered.
+Each unfinished strategy restarts from the beginning of its date range.
+Completed runs stay separate and do not supply checkpoints for new runs.
+
+The Python default is `resume=True`. Choose `resume=False` or the CLI flag
+`--no-resume` to run a fresh comparison without reading or retaining its
+checkpoints. Use this for nondeterministic code or callbacks with external
+side effects. Callbacks that cannot be fingerprinted disable recovery.
+Checkpoints require this version of the engine. Previous interrupted runs
+that only wrote indicator caches have no recoverable strategy results.
+
+During a comparison, the runs directory needs free space for the shared
+market snapshot, indicators and output tables. The built-in engines write
+orders, trades and large position and factor tables in compressed Parquet
+chunks, including rejected orders and their decision evidence. Each completed
+account is saved in a private `.backtest-*` directory. Only a complete
+comparison appears in **Saved runs**. Its files are linked into place on
+the same filesystem, then temporary data is removed. An interrupted attempt
+can retain private files until you resume it.
+
+Rankings use the saved metrics. The dashboard reads pages of the selected
+account's tables on demand. In Python, accessing `result.orders` explicitly
+loads that entire table. For a bounded read, use a lazy scan instead.
+
+```python
+leader = batch.results[batch.comparison["result_index"][0]]
+first_page = leader.scan_table("orders").slice(0, 100).collect()
+```
+
+The results page and `run.manifest["batch_execution"]` record the execution
+method, worker count and cache statistics. Misses count the first computation
+of each shared series. Hits count subsequent uses. These counts exclude
+calculations unique to one account.
+
+**Strategy ranking** sorts total P&L from highest to lowest. It uses final
+equity less initial capital, including open positions and execution costs.
+Equal unrounded values share a rank. The leading account opens first.
+Use **Inspect result** to check another account's equity curve, trades,
+orders and stale valuations. **Saved runs** reopens the entire comparison.
+
+## Different pipelines by timeframe
+
+The `multi_15m_1h_4h` example in [strategies.py](../examples/strategies.py)
+checks that the latest completed 4h and 1h closes are each above their
+10-bar moving average. It buys on a 15m crossover above the 20-bar average
+and sells when the 15m close falls below that average.
+
+1. In **Process data**, choose the Massive **15m** raw inputs. If the
+   pipeline for your processed 15m bars is missing from **Saved pipeline**,
+   enable **Include pipelines from processed data**. Choose the 15m pipeline
+   by ID and click **Load saved pipeline**. Add the 15m to 1h resampler,
+   generate its session schedule and click **Process and save**. Reload the
+   original 15m pipeline and repeat with the 15m to 4h resampler. This keeps
+   the same adjustment snapshot across all three feeds.
+2. In **Backtest**, select **Processed**, **Massive**, **Choose pipelines by
+   timeframe** and **Adjusted-price research**. Choose the example alpha and
+   strategy files and select `multi_15m_1h_4h`.
+3. Under **Processing pipelines**, choose one saved output for each of
+   **15m**, **1h** and **4h**. The ticker list shows symbols common to all
+   three selections. Allow enough earlier data for warm-up on each interval.
+   Run the backtest and expand **Processing pipelines used** to see the IDs.
+
+For Python and the CLI, set the three environment variables below to the
+full pipeline IDs for your outputs. The example dates assume those outputs
+include April through December 2025.
+
+```python
+import os
+from datetime import UTC, datetime
+from research import Research, load_files
+
+app = Research("data", "runs")
+library = load_files("examples/alphas.py", "examples/strategies.py")
+query = dict(
+    tickers=["AAPL"], provider="massive", layer="processed", research_mode="adjusted_price",
+    start=datetime(2025, 4, 21, tzinfo=UTC), end=datetime(2025, 12, 20, tzinfo=UTC),
+    strategies=[library.resolve("multi_15m_1h_4h")],
+    pipeline_ids={
+        "15m": os.environ["PIPELINE_15M"],
+        "1h": os.environ["PIPELINE_1H"],
+        "4h": os.environ["PIPELINE_4H"],
+    },
+)
+report = app.preflight(**query)
+if report.ok:
+    run = app.backtest(**query)
+    print(run.manifest["pipeline_ids"])
+else:
+    print(report.issues)
+```
+
+```bash
+quant-research backtest --tickers AAPL --provider massive \
+  --start 2025-04-21 --end 2025-12-20 --layer processed --research-mode adjusted_price \
+  --alpha-file examples/alphas.py --strategy-file examples/strategies.py \
+  --strategy-id multi_15m_1h_4h --pipeline-id "15m=$PIPELINE_15M" \
+  --pipeline-id "1h=$PIPELINE_1H" --pipeline-id "4h=$PIPELINE_4H"
+```
+
+Supply exactly the timeframes required by the selected strategies, including
+the execution interval. All feeds use the same provider, price basis and
+price transformations. Adjusted feeds must share the same snapshot checksum.
+Preflight checks the actual bars and raw parents for each chosen pipeline.
+It never substitutes another pipeline or raw data for missing processed bars.
+For a shared pipeline, keep using `pipeline_id=...` or a single
+`--pipeline-id ID`. The two selection forms are mutually exclusive.
+
+The run records all IDs in `run.manifest["pipeline_ids"]`. For an individual
+strategy, `result.metadata["pipeline_ids"]` contains only its required feeds.
+The saved file stores a common leading adjustment once. `app.load_run(run_id)`
+restores the full recipes for the distinct pipelines in `additional_feeds`.
+
+## Python and CLI
+
+```python
+from research import Research, load_files
+
+library = load_files("examples/alphas.py", "examples/strategies.py")
+print(library.strategies)
+strategy = library.resolve("custom")
+print(strategy.lookbacks)
+# Supply your normal tickers, dates, source and adjustment settings in query.
+run = Research("data", "runs").backtest(strategies=[strategy], **query)
+
+# Reuse the same verified data for several variants.
+variants = [library.resolve(key) for key in ("signals", "custom", "intraday")]
+batch = Research("data", "runs").backtest(strategies=variants, **query)
+print(batch.comparison.select("rank", "strategy", "total_pnl", "total_return"))
+leader = batch.results[batch.comparison["result_index"][0]]
+```
+
+```bash
+quant-research backtest --tickers AAPL MSFT NVDA --provider massive \
+  --start 2024-06-06 --end 2024-06-14 \
+  --alpha-file examples/alphas.py --strategy-file examples/strategies.py \
+  --strategy-id custom --layer processed --pipeline-id "$ADJUSTED_PIPELINE_ID" \
+  --research-mode adjusted_price
+```
+
+Repeat `--strategy-id` to compare several IDs in one file. For multiple
+files, repeat `--strategy-file` with one ID per file in the same order, or
+use `--all-strategies` to run every ID in those files. Supply one shared
+`--alpha-file` or one per strategy file. The optional `--timeframe` must
+match all selected strategies. Omit it for mixed execution intervals.
+The `--strategies` option accepts a JSON array of versioned strategies.
+
+## Timing and availability
+
+- The execution timeframe is the fastest interval. For a third calculation
+  at 5 minutes, set execution to `5m`, keep the daily and 15-minute factors,
+  use a 15-minute confirmation filter, and place the entry and exit rules on
+  `5m`. Removing a feed means removing its calculations and references.
+- Each factor uses completed bars of its own timeframe. Lookback 20 for an
+  SMA means 20 closes. Momentum over 20 changes needs 21 closes. Crossings
+  require a preceding observation as well. Warm-up never creates a fill.
+- A session date on a daily row labels a bar available only at the exchange
+  close. Intraday signal screens use the previous completed session throughout
+  the current session. A Monday morning screen normally uses Friday's close.
+  A completed 09:30–09:45 bar can trigger an order at the 09:45 open.
+- Intraday entry requests expire across a session boundary. Positions can
+  remain open for later exits. Daily execution uses the next session open.
+  A portfolio decision at the exchange close can use that day's daily factors
+  for next-session orders. Calendar schedules need evidence of a period change.
+- Use one provider and the XNYS calendar. Multiple feeds use regular sessions,
+  with the calendar handling holidays, early closes and DST. No missing feed
+  is automatically synthesized. Bounds are inclusive at start and exclusive
+  at end. A cutoff through an unfinished bar blocks preflight.
+- Adjusted-price research uses stored retrospective adjustments. Absolute
+  prices and share units may reflect subsequent actions even when all bars
+  used by a decision were completed. The selected universe also lacks a
+  historical membership model. Consider both effects when interpreting results.
+
+### Trading during valid stretches
+
+Choose **Trade only during valid stretches** in **Backtest → Trading universe**
+or set `trade_valid_stretches=True` in the Python research API. This mode
+allows late starts and interruptions on native daily and intraday feeds
+and on the regular-hours 15m resamplers described below.
+Custom portfolio hooks own their execution and cannot use this option.
+
+Each ticker rebuilds its indicators from the first observed bar after a
+break. An entry requires the declared history on every required interval.
+For example, with three SMA60 observations on both daily and 15-minute
+feeds, a 15-minute interruption requires 62 fresh 15-minute closes. Daily
+history continues to advance independently. A daily gap instead requires
+62 fresh daily closes. Daily ranks remain fixed for the next intraday
+session. A ticker can participate in a daily screen even if no subsequent
+open turns out to be tradable.
+
+For the built-in regular-hours 15m to 1h and 15m to 4h pipelines, with
+optional corporate-action adjustment, preflight checks the actual 15m
+inputs in each scheduled interval, including short closing intervals.
+
+- A wholly empty interval, or an incomplete interval omitted by `drop`,
+  breaks history on that feed. A ticker can resume after the required
+  number of consecutive usable bars. Trading on earlier valid history
+  remains possible.
+- With `aggregate_available`, a nonempty partial bar counts toward signal
+  history. A decision requires the latest completed interval to contain
+  its final 15m observation. Earlier prices can still be stale. Missing
+  observations can reflect inactivity or lost data.
+- If any strategy executes on the resampled feed, a partial execution bar
+  still fails validation. Its first available trade could come after the
+  scheduled open. Keep 15m execution to use partial 1h and 4h signal history.
+- Explicitly discarded observations, missing outputs with sufficient raw
+  inputs, unexpected outputs and invalid source revisions still fail.
+  Leave valid stretches off to require complete coverage.
+
+**Fill isolated missing intraday bars** works independently. With both
+options enabled, an isolated slot between real bars in the same session
+contributes its previous-close price and zero volume to history only once
+the next real bar has closed. A gap cannot itself trigger a signal. A sell
+rule requesting three SMA20 values needs 22 usable closes, even when the
+entry window needs 62. A missing daily screen is unknown and cannot by
+itself force an exit.
+
+## Capital and order handling
+
+**Signals** supports overnight positions, optional session-close liquidation,
+a maximum number of holding sessions, fixed and trailing stops, take-profit fractions,
+short signals and `exit_on_screen_failure` for a named daily screen. A gap
+can change the fill price. When both stop and target are reached within a bar,
+the stop takes priority. Open positions at the test boundary are marked at the
+last included close.
+
+The simulator rejects orders on bars reporting zero volume. This uses the
+execution bar's final volume as a proxy for tradability. Signals themselves
+only use bars completed before the order. The model assumes positive-volume
+bars can fill the affordable quantity, without a participation limit.
+
+| Signal allocation | Budget |
+| --- | --- |
+| `holding_slots` | Divide available cash by remaining slots. The dashboard starts with 25 slots. |
+| `per_entry` | Divide available cash among eligible unheld tickers. This is the Python and CLI default. |
+| `fixed_tenth` | Use `entry_percentage` of initial capital, default 10%. Skip unfunded entries. |
+
+In valid-stretches mode, `per_entry` counts unheld tickers with complete
+windows at the decision close. The next bar's volume never changes this
+budget. Failed entries expire. Signal and screen-failure exits rejected
+for zero volume wait for the next positive-volume open and retain their
+original decision evidence. Protective orders and mandatory exits take
+priority. Positions still consume cash, margin and slots during gaps.
+The last observed close supplies the valuation until a new price arrives.
+The simulator assumes no sale or payout when the data ends.
+
+**Portfolio** supports long-only `equal_weight`, `score_weight` and
+`inverse_volatility` allocations. For inverse volatility, specify the ID of
+an explicit sizing factor as `volatility_factor`. It can be omitted from the
+score weights. The default example prefers high momentum and low volatility,
+selects up to ten symbols, reserves 5% cash and caps each position at 10%.
+An explicit exclusion targets zero exposure, subject to trading constraints.
+Unavailable inputs leave an existing position frozen.
+Unfilled portfolio orders expire at their intended open. The next scheduled
+decision uses the then-current data and holdings.
+
+Choose `every_n_bars`, `daily`, `weekly` or `monthly`. In Python the default is
+daily for an entirely daily set of factors and rules, otherwise each execution
+bar. Explicit schedules override the default. Costs, turnover, minimum weight
+change, cash reserve and weight caps constrain trades. Configure funding as
+`pro_rata` or `score_priority` and sale proceeds as `same_open` or `next_open`.
+A frequent schedule on a large universe increases the number of saved factor
+observations as well as trading opportunities.
+
+## Audit and extensions
+
+For valid stretches the equity table records `stale_position_count` at each
+close. The saved manifest includes `stale_positions` for unresolved end marks
+and `entry_windows` for the number of tradable opens after ready decisions,
+before filters, signals and rebalance scheduling. These retrospective counts
+are reporting only. Each feed records `unavailable_bars` and, when enabled,
+`synthetic_bars` by ticker. Resampled signals also report `partial_bars`
+and the subset missing their last 15m observation in `stale_closes`.
+Up to 64 timestamps are stored directly per list.
+Longer lists use a base64-encoded bit mask on the exchange calendar, starting
+at `first_label` and covering `slots` bars, including warm-up. Bits run from
+most to least significant within each byte. A set bit marks a gap of that kind.
+
+`research.load_run(run_id)` verifies stored artifacts. The manifest includes
+the strategy version and configuration, required lookbacks, source revisions,
+effective start times, exclusions and assumptions. Signal orders carry
+`signal_evidence` with rule outcomes and factor close times. Portfolio runs
+include `factor_values`, `targets`, `positions` and `rebalances`. Inspect
+`__closed_at` and `__selected` alongside the score to diagnose a rebalance.
+
+File-backed runs also store the strategy ID and version, active definitions
+and SHA-256 fingerprints of both selected files and imported local helpers.
+Saved results can reopen without importing the source. Keep a versioned copy
+of private files and dependencies for exact reproduction. A checksum alone
+cannot recreate the source.

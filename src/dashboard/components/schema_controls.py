@@ -168,6 +168,13 @@ def _field(label, schema, value, memory, key, bounds, context=None, *, disabled=
         schema = {**{name: setting for name, setting in schema.items() if name not in ("anyOf", "oneOf")},
                   **next(v for v in variants if v.get("type") != "null")}
     if schema.get("format") == "trading_sessions":
+        if (bounds and schema.get("regular_only") and schema.get("calendar") == "XNYS"
+                and context and context.get("action_bounds")):
+            # A New York evening bar can be dated tomorrow in UTC. It should
+            # not request another regular session. The UTC start date already
+            # skips the previous evening at the beginning of a UTC batch.
+            last_session = context["action_bounds"][1]
+            bounds = (min(bounds[0], last_session), last_session)
         return _sessions(label, schema, value, memory, key, bounds)
     if schema.get("format") == "corporate_action_snapshot":
         from .corporate_actions import snapshot_controls

@@ -123,7 +123,7 @@ As with other research source changes, this refactor changes the code fingerprin
 recorded in new backtests. Existing runs remain readable; comparisons still
 require matching fingerprints.
 
-Run the three example strategies independently against every ticker:
+Run one daily strategy over the selected tickers with a shared cash account.
 
 ```bash
 quant-research backtest --tickers AAPL MSFT --timeframe 1d \
@@ -137,21 +137,71 @@ than the backtest because strategies need preceding warm-up history. These are
 example historical daily ranges; choose recent ranges for Yahoo intraday data.
 `python -m research` also works in place of `quant-research`.
 
-Launch the dashboard from the repository root:
+Launch the dashboard from the repository root. Including `src` in
+`PYTHONPATH` lets Streamlit watch the pipeline and research packages along
+with the dashboard.
 
 ```bash
-python -m streamlit run src/dashboard/app.py
+PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" python -m streamlit run src/dashboard/app.py
 ```
+
+If a new dashboard version cannot import a name that exists on disk, wait
+for any active job to finish, stop the old server with Ctrl+C and run the
+command again. A browser refresh can leave older Python modules in memory.
+The saved workspace and completed Massive action checkpoints survive a restart.
 
 ### Processing data in the dashboard
 
-Open **Process data**, select a provider, source interval, tickers, and active raw
-batches. Add processors in execution order and edit their settings. Steps can be
+Open **Process data** and choose a provider and **Source bar size**.
+Check **Select all available tickers** to include every active raw batch for
+that combination. The count updates when you change the source. Uncheck it to
+return to manual ticker and batch selection. Selecting tickers alone does not
+fetch actions or start processing. If you added the adjustment processor
+manually, fetch a new snapshot when the selection exceeds its coverage.
+
+For Massive bars, **Adjust splits and cash dividends with Massive**
+is on by default. You can preview and save with just this step. It runs before
+any filters or resamplers you add. Turn it off to run only your own steps.
+Loading a saved dashboard recipe restores its exact settings, including
+older recipes that leave prices unadjusted.
+
+Set **Corporate-action workers** to control how many tickers download in
+parallel. The default is **8**. Choose 1–32, with 1 for sequential requests.
+This setting is separate from the worker count on **Fetch**. Both automatic
+and manual Massive adjustments show completed, cached and failed counts,
+download speed, tickers per minute, elapsed time and estimated finish.
+The estimate covers action fetching only and excludes cached hits from the
+download rate.
+
+Add processors in execution order and edit their settings. Steps can be
 reordered or removed. **Preview processing** runs the entire selected input and
 shows input/output counts plus the first 100 rows without saving datasets.
-**Process and save** creates immutable processed revisions separately for each
-ticker and reports individual failures. Repeating the same pipeline on the same
-raw revisions reuses the verified existing output; raw bars remain unchanged.
+For more than 20 tickers, the summary includes all results and **Preview ticker**
+lets you inspect one pair of before and after tables at a time.
+**Process and save** commits each ticker independently and leaves raw bars
+unchanged. The processing panel shows how many tickers were saved, reused or
+failed, the processing rate, elapsed time and estimated finish. This stage
+starts after action retrieval. The worker setting controls downloads only.
+
+Use **Stop processing** to stop between tickers. The Streamlit toolbar's
+Stop control also takes effect at a ticker boundary. Completed outputs stay
+available. A stopped save writes a partial report under
+`<data-dir>/processing_reports/`. To resume, keep the same raw selection and
+recipe and click **Process and save** again. After restarting the dashboard,
+load the saved pipeline to reuse its exact action snapshot. A new snapshot
+can change the pipeline ID even if the price adjustments look identical.
+
+Before skipping a ticker the pipeline checks the exact active input IDs,
+the recipe fingerprint and the stored files' checksums. A verification failure
+is reported for that ticker. Preview always calculates fresh samples.
+During a batch, short groups of tickers share a database connection. Actions
+are indexed by ticker and their adjustment factors are computed once for
+each relevant date range and timestamp convention.
+
+The catalog stores each processed revision's recipe by fingerprint. Keep
+`<data-dir>/metadata/pipelines/` with `metadata/catalog.duckdb` when backing
+up or moving the store. A missing or damaged recipe fails verification.
+Older catalog entries with inline recipes remain readable.
 
 Use **Save pipeline recipe** to name and reuse an ordered configuration. Draft
 steps, parameter edits, source selections, recipes, and the last save report are
@@ -228,6 +278,11 @@ saved recipe to different dates. These calendar choices apply to processing;
 the dashboard's Backtest page still uses XNYS and requires resampled session
 boundaries to match its calendar.
 
+For Massive `15m` data, choose **Regular hours: 15m to 1h** or
+**Regular hours: 15m to 4h**. Generate the session schedule, preview and save.
+To build both, remove the first resampler and repeat with the other one on
+the same raw inputs. See [15-minute resampling](#regular-hours-15-minute-resampling).
+
 For regular-hours daily bars from minute data, add **Regular hours: 1m to 1d**
 (`resample_regular_hours_1d`, version `1`). Generate the session schedule, preview,
 then save. This processor enforces XNYS regular hours, including DST, holidays,
@@ -239,9 +294,10 @@ It produces one daily OHLCV bar per symbol/session, labeled at midnight UTC.
 
 Saved outputs have **Open in Market data** and **Use in Backtest** shortcuts.
 Market data's processed layer and Backtest's processed source let you choose a
-specific named pipeline. Backtest retains source selections and date/time bounds,
-and requires all selected tickers and warm-up history from that exact pipeline;
-it never substitutes raw data. A shortcut initially selects the output's full
+specific named pipeline. In Backtest, enable **Choose pipelines by timeframe**
+when the strategy needs outputs from different recipes. Backtest remembers
+selections and date/time bounds and checks the requested tickers and warm-up
+against each selected pipeline. A shortcut initially selects the output's full
 date range, so adjust the backtest start to allow the strategy's warm-up bars.
 Backtest manifests record pipeline settings, processed revisions, and raw-parent
 revisions. Keep the raw parent files for processed backtests: preflight verifies
@@ -825,15 +881,13 @@ The same workflow is available from an interactive Python session:
 
 ```python
 from datetime import UTC, datetime
-from research import Research
-from research.strategies import MovingAverageCross, Momentum, WeightedStrategy
+from research import Research, UnifiedStrategy
 from research.backtesting import ExecutionSettings
 
 research = Research("data", "runs")
 start = datetime(2024, 3, 1, tzinfo=UTC)
 end = datetime(2025, 1, 1, tzinfo=UTC)
-strategies = [MovingAverageCross(10, 30), Momentum(20)]
-strategies.append(WeightedStrategy(strategies, [0.5, 0.5]))
+strategies = [UnifiedStrategy(execution_timeframe="1d")]
 report = research.preflight(["AAPL", "MSFT"], strategies=strategies,
                             start=start, end=end, timeframe="1d")
 print(report.to_frame())  # Empty when no blocking issues were found.
@@ -869,8 +923,7 @@ vendor ranges appear before each download. The report shows exact ranges and
 statuses, newly downloaded rows, total saved rows, returned coverage, and which
 datasets were replaced. Old revisions remain available by ID; any processed
 derivatives of replaced inputs need rebuilding. Then select **Backtest**, choose
-the same bar size, tickers and
-strategies, and set the test bounds. Intraday forms include UTC time inputs;
+a strategy for the desired execution interval, select tickers and set the test bounds. Intraday forms include UTC time inputs;
 the end is exclusive. The backtest page shows which tickers have local data
 at that interval, and preflight checks their actual coverage before execution.
 The CLI follows the same flow:
@@ -880,7 +933,7 @@ The CLI follows the same flow:
 quant-research fetch --tickers AAPL MSFT --timeframe 15m \
   --start "$FETCH_START" --end "$END"
 quant-research backtest --tickers AAPL MSFT --timeframe 15m \
-  --start "$TEST_START" --end "$END" --strategies strategies.example.json
+  --start "$TEST_START" --end "$END" --strategies examples/intraday.json
 ```
 
 Choose `FETCH_START` earlier than `TEST_START` to include strategy warm-up.
@@ -899,26 +952,75 @@ An interval end or `as_of` cutoff inside an expected bar blocks the test.
 
 `30m` raw data can be backtested through the same API, but our Yahoo adapter
 intentionally rejects fetching it because yfinance resamples that interval.
-Supply genuine raw `30m` bars from a compatible provider instead. Weekly and
-monthly backtesting, lunch-break calendars, automatic session resets and
-mandatory session-end liquidation are outside this implementation. Positions
-may continue into the next session under the existing execution rules.
+Supply genuine raw `30m` bars from a compatible provider instead. Use intraday or daily bars for execution.
+Weekly and monthly frequencies are available as portfolio rebalance schedules.
+Signals can carry positions across sessions or close them at the session end.
 
 ### Data checks and simulation rules
 
-Before any strategy is evaluated, every ticker must have every required bar,
+By default, every ticker must have every required bar,
 including warm-up, on the selected exchange schedule. Preflight checks actual
 timestamps, holidays, DST, early closes, session alignment, completed bars,
 file checksums and canonical values. Missing, unexpected, corrupt or unfinished
-bars abort the entire request with ticker-specific details. Bounds in the
-catalog alone do not establish completeness. Backtests never fetch or fabricate
-missing data. Supported inputs are raw `1m`, `2m`, `5m`, `15m`, `30m`, `1h`,
-`90m` and `1d` bars for USD instruments, using the explicitly selected calendar (default `XNYS`, U.S.
-regular equity sessions). The calendar is a user-selected assumption, not
-automatic exchange discovery; choose the appropriate calendar for the symbol.
-Intraday calendars with lunch breaks are rejected.
+bars block a test by default. Backtests never fetch missing data.
+The dashboard can exclude problematic tickers or wait for the first complete
+warm-up after a missing prefix. Inspect the exclusions before interpreting
+results. Removing tickers using data coverage over the full test can bias a run.
+Use USD instruments on a common `XNYS` calendar with `1m`, `2m`, `5m`, `15m`,
+`30m`, `1h`, `90m`, `4h` or `1d` feeds. Multiple feeds use regular exchange sessions.
 
-A skipped bar blocks a test when its absence affects the test or warm-up window.
+For intraday strategies with built-in execution, **Fill isolated missing
+intraday bars** is off by default. Enable it in **Backtest → Trading universe**
+or pass `fill_isolated_intraday_bars=True` to `Research.preflight` or
+`Research.backtest`. A single absent slot must have an observed bar on each
+side within the same session and requested history, including warm-up. Its
+open, high, low and close all equal the previous close in the selected price
+basis. Its volume is zero. It contributes to indicators and valuation, and
+orders cannot execute on it. With this option alone, signals can still request
+orders for later bars.
+
+Only the in-memory snapshot changes. The run records synthetic timestamps in
+`synthetic_bars` by ticker on each affected feed and displays counts in the
+dashboard. Daily gaps, consecutive missing slots, session boundaries and bars
+explicitly discarded during ingestion remain subject to normal validation.
+For processed data, the same native bar must be missing from the output and
+its pinned raw inputs. Isolated fills never reconstruct a resampled bar.
+An isolated gap can reflect lost data as well as inactivity.
+
+**Trade only during valid stretches** is a separate option in **Backtest →
+Trading universe**. It works with daily and intraday strategies that use
+built-in execution. It defaults to off. In Python, pass
+`trade_valid_stretches=True` to `Research.preflight` or `Research.backtest`.
+
+- A ticker can start late. Each missing native bar interrupts the affected
+  feed. New entries wait for all required windows to be complete again.
+  Other tickers continue trading. An SMA60 with three requested values
+  needs 62 consecutive completed slots on its own timeframe.
+- For regular-hours 1h and 4h signals built from 15m data, an empty
+  interval restarts that feed's history. With `aggregate_available`, a
+  partial bar contributes to history. The latest bar must include its
+  final 15m observation before a strategy can act on its close. A feed
+  used for execution still requires complete bars.
+- You can also enable isolated intraday fills. A single qualifying gap then
+  counts toward history once the following real bar closes. A synthetic
+  close cannot trigger a decision in this mode. All other gaps stay out of
+  indicator history. No order can fill on a missing or synthetic bar.
+- Held positions keep their capital and holding slots. The account uses the
+  last observed close during an interruption. Stops and mandatory exits
+  remain active. Sell and cover signals need only their own inputs. Unknown
+  screen results do not trigger a screen-failure exit.
+- The dashboard reports how many validated tickers had a potential entry
+  before strategy filters. It flags open positions still valued at stale
+  prices at the end, including exposure and age in execution bars. No
+  final sale or delisting payout is assumed.
+
+These options never change stored market data. Checksum errors, malformed
+bars, explicitly discarded observations and raw/processed coverage
+disagreements still fail validation.
+See [timing and order handling](docs/factor_backtesting.md#timing-and-availability)
+for details on sizing, ranking and saved gap records.
+
+An explicitly discarded bar blocks a test when its absence affects the test or warm-up window.
 Omissions outside that window do not block it. Legacy datasets have `unknown`
 fetch provenance, which remains visible; they can pass only after their actual
 bars pass coverage checks. A quality report records what ingestion observed,
@@ -927,39 +1029,29 @@ Replacements receive fresh reports; processing/compaction preserve lineage and
 combined reports. Old recorded omissions do not override a bar now present.
 
 Processed preflight checks the exact immutable raw parents as well as the
-derived output grid. A daily or intraday aggregate cannot conceal missing
-source minutes, even when processing used `aggregate_available`. Time-window
+derived output grid. By default an aggregate with missing source bars fails
+even when processing used `aggregate_available`. The valid-stretches option
+above allows partial 15m-to-1h and 15m-to-4h signal history. Time-window
 filters must also retain every input needed by the selected execution/warm-up
 intervals. These checks apply in both strict and adjusted-price research modes;
 refetching a source does not repair a processed revision built from older data.
 Custom processors remain responsible for validating their own dependency
 windows and calendar mappings through their declared validation hooks.
 
-Allocation strategies give each strategy/ticker pair its own cash account.
-Stop/target strategies support the capital allocation modes described below.
-Allocation strategies remain long-only; stop/target strategies can opt into
-short entries as described below. The dashboard enables fractional
-shares by default; API execution settings retain whole shares unless requested.
-At each completed bar, the strategy returns a target allocation in `[0, 1]`.
-That target is rebalanced at the next available scheduled bar's open using
-that open's price plus configured adverse slippage. Fees and price gaps are
-included in affordability calculations; buys are reduced or rejected when
-needed. Rejections are recorded. Zero-volume bars cannot execute orders.
-The exact cash ledger uses Decimal arithmetic, fees round upward to eight
-decimal places. Long-only cash/holdings/equity stay nonnegative; short losses can
-exceed reserved collateral. Float columns
-are for plotting; `*_exact` columns preserve ledger values.
+Each strategy has its own cash account shared across tickers. The dashboard
+and CLI enable fractional shares by default. Python defaults to whole shares
+for signal strategies and enables fractional shares for all accounts if a
+comparison includes portfolio targets. Costs, share precision
+and available cash constrain fills. Rejections are reported in the order log.
+The exact cash ledger uses Decimal arithmetic. Display columns use floating
+point, with `*_exact` columns for ledger values.
 
-Strategies receive isolated history containing only completed preceding bars.
-Warm-up observations can produce the first test trade, but never contain test
-fills. Each strategy/ticker has fresh state. Future-row perturbation tests,
-manual fee/slippage examples and ledger invariants verify these rules. Custom
-Python code can still access outside information; this API is not a sandbox
-against a strategy that deliberately reads future data elsewhere. Arbitrary
-preprocessed histories are excluded by default because valid timestamps alone
-cannot establish that their transformations were causal. The explicit
-**Adjusted-price research** mode below admits the built-in split/dividend
-adjustment processor while retaining the other preflight checks.
+A completed bar can generate a decision for the next eligible open. Warm-up
+can inform the first decision. Intraday signal entries require a completed
+bar in the current session. Stop and target orders have separate intrabar
+rules. Custom Python factors and execution hooks must implement causal
+calculations themselves. The built-in split and dividend adjustment requires
+explicit **Adjusted-price research** mode.
 
 In strict mode, the engine reports **price returns**, with open positions valued
 at the last included close. It does not credit dividends, reconstruct corporate
@@ -982,8 +1074,7 @@ declare the processor causal or permit unrelated processors to use future data.
 Calendar, coverage, checksum, raw-parent and pipeline checks still apply.
 
 In Python, pass `research_mode="adjusted_price"` with `layer="processed"` and
-the saved pipeline fingerprint to `preflight`, `backtest`, `factor_preflight`
-or `factor_backtest`. The processed data must include the built-in corporate
+the saved pipeline fingerprint to `preflight` or `backtest`. The processed data must include the built-in corporate
 action adjustment. For example:
 
 ```python
@@ -1019,240 +1110,73 @@ and checksum. Runs with different research modes have different comparison
 identities. Selecting the mode uses existing processed data; it does not fetch
 new actions or change the snapshot.
 
-### Shared portfolios with stop and target exits
+### File-based backtesting
 
-Strategies implementing `research.strategies.BracketStrategy` run through the
-same preflight, Backtest page, and saved-run pipeline. **Capital allocation**
-selects one of four modes:
+Open **Backtest** and select the provider and data layer. For split- and
+dividend-adjusted Massive bars, choose **Processed** and **Adjusted-price
+research**. Use one shared pipeline or enable **Choose pipelines by timeframe**
+to assign each interval its own pipeline with the same adjustment snapshot.
 
-- **Distribute at each entry:** one shared cash account. Each new entry receives
-  available cash divided by all eligible tickers not currently held, including
-  those without a signal. Simultaneous entries use one allocation snapshot.
-- **Fixed percentage of initial capital per entry:** set **Initial capital per entry (%)**
-  to 5, 7, 10 (the default), or another percentage. Each signal gets that percentage
-  of the original capital, including fees and slippage. Skip the signal if
-  available cash cannot cover the full budget. Later signals may use replenished
-  cash released by exits; skipped signals are not queued. Simultaneous signals are handled
-  in ascending ticker order. This mode requires stop/target strategies and runs
-  sequentially (`allocation_mode="fixed_tenth", entry_percentage=7` in Python;
-  `--entry-percentage 7` in the CLI).
-- **Available holdings (slots):** set **Initial holding slots** (default 25) for
-  each strategy's shared account. Before each entry, budget current available cash divided
-  by available holdings, including fees and slippage. A filled entry consumes
-  one slot; a fully executed exit releases one, whether a win, loss or ambiguous
-  stop. Rejected entries/exits do not change the count. At zero available slots,
-  skip new entries without queuing them. Simultaneous signals run in ascending
-  ticker order, recalculating the budget after every fill. Exit proceeds and
-  released slots become available when the existing engine recognizes the exit,
-  never before it. This normal-backtest mode requires stop/target strategies;
-  factor backtests are unchanged. Use `allocation_mode="holding_slots"` in
-  Python, with `initial_available_holdings=10` to select a capacity of 10; use
-  `--allocation-mode holding_slots --holding-slots 10` in the CLI. Saved results include
-  the initial capacity and available holdings alongside the equity history.
-- **Split once at start:** divide total initial capital equally among the usable
-  tickers. Each ticker retains its own cash and profits throughout the run.
-  Independent ticker simulations can run in parallel using **Parallel workers**.
-  A late-starting ticker's allocation remains idle until its warm-up completes.
-  The report includes a combined summary per strategy and individual ticker details.
+1. Choose **Python files** if the strategy source selector is shown.
+2. Select [examples/alphas.py](examples/alphas.py) and
+   [examples/strategies.py](examples/strategies.py).
+3. Choose a strategy. Try `custom` for a combined momentum and volatility
+   screen with a daily trend check, 15-minute crossover entry and a
+   position-aware exit. Choose `portfolio` for daily target rebalancing.
+4. For three intervals, choose `multi_15m_1h_4h` and select the 15m, 1h and
+   4h outputs under **Processing pipelines**. See the [dashboard, Python
+   and CLI example](docs/factor_backtesting.md#different-pipelines-by-timeframe).
+5. Review the required feeds and search the alpha and rule previews.
+   **Validate strategy** checks the definition and references. Select dates,
+   tickers and cost settings, then click **Validate all data and run**.
 
-All modes include entry costs in their budgets and leave existing
-holdings unchanged. **Allow fractional shares** is enabled by default in the
-dashboard: entries need a budget of at least $5, with quantities rounded down
-to eight decimal places. This is a minimum entry budget, not a $5 cash reserve.
-Complete exits can be smaller than $5. Exact quantity and cash strings are saved
-alongside display values. Python callers enable this with
-`ExecutionSettings(fractional_shares=True)`.
+Use `my_strategy.position_management(trailing_stop=0.05)` for a 5% trailing
+stop. For long positions, a completed execution bar can raise the stop for
+the next bar. Try `trailing_15m` or `trailing_15m_1h_4h` for examples with
+an automatic exit. See [trailing stops](docs/factor_backtesting.md#trailing-stops)
+for fill timing and interaction with fixed stops.
 
-**Allow missing history at start** lets a ticker join once it has enough real
-warm-up bars. Only a missing leading prefix is tolerated: gaps after the first
-available bar, including trailing gaps, still fail preflight. Tickers with no
-usable execution bars are excluded with a recorded reason. In the shared mode,
-a ticker joins the allocation pool at its effective start. Both settings are
-recorded with saved runs. The Python options are
-`allocation_mode="initial_split"`, `max_workers=4`, and
-`skip_initial_missing_bars=True`; defaults retain shared per-entry execution and
-strict history checks. Parallel workers require importable strategy classes;
-local private registrations are loaded in each spawned worker.
+Save your own copies in `private_strategies/alphas/` and
+`private_strategies/strategies/`. Edit them in your code editor, then click
+**Reload files**. A file can generate many alphas or strategies. Only IDs
+needed by the selected strategies contribute data and warm-up requirements.
+Selecting a Python file executes local code. Use only sources you trust.
 
-**Skip problematic tickers** excludes tickers that fail local-data validation
-(such as missing bars or corrupt files) and continues with the valid tickers.
-Excluded tickers receive no capital; the summary and saved run include their
-error codes and reasons. If no tickers remain, the run stops. This option defaults
-to off and does not suppress strategy execution errors. Python callers use
-`skip_problematic_tickers=True`.
+To [share filters across strategies](docs/factor_backtesting.md#share-filters-across-strategies),
+define a setup function with `@strategies.creator`. A filter marked
+`required_for="buy"` in that setup applies to every buy created through the
+wrapper. The **Strategy rules** preview shows how it combines with local filters.
 
-For `1h` data, **Trading period → Hourly bar starts 09:00–15:00 (New York)**
-accepts clock-aligned bars from 09:00 through 15:00, ending at 16:00, without shifting their
-timestamps or changing their prices. Bars outside 09:00 inclusive to 16:00 exclusive
-are excluded. Python callers use
-`trading_period="09:00-15:00"`. This mode uses XNYS trading dates and New York
-daylight-saving time. On early-close days it requires only bars starting before
-the official close, excludes later bars from execution, and records warnings in
-the report and saved run. Missing bars before the close and missing ordinary
-sessions still fail validation. The default remains the regular-session grid.
-
-The Backtest page automatically saves its configuration locally per data directory,
-including strategy selections and parameters, JSON drafts, combination weights,
-capital, fees, and validation options. These settings survive page navigation and
-application restarts without needing to run a backtest.
-
-Bracket strategies may provide `prepare_entry_signals(history)` to compute a
-causal boolean series once per ticker. Row i must depend only on rows through i;
-future rows must never change earlier decisions. The engine enters using row i-1
-at row i's open. Strategies without this optional method keep the existing
-completed-history `entry_signal` interface.
-
-The private SMA/RSI strategy has an **Enable short selling** option, off by default
-(`enable_shorts=True` in its configuration). A short signal requires the current
-SMA to be below either of the preceding two SMA values and RSI to cross strictly
-from above 50 to below 50. The existing long signal is unchanged. The short opens
-at the next bar's open, with target `entry_open / win_percentage` and stop
-`entry_open / stop_percentage`. A low strictly below the target wins; a high
-strictly above the stop loses. Crossing both thresholds is an inconclusive stop.
-Only one position per ticker can be open at a time, in either direction.
-
-Short entries use the selected allocation mode and reserve the raw entry
-notional plus entry fees from available cash. Sale proceeds stay locked until
-the position is bought back, so they cannot fund additional entries. Sell fills
-receive downward slippage and buybacks upward slippage. Equity includes reserved
-collateral, locked proceeds, and the current buyback liability. A forced buyback
-honors losses even when they exceed collateral; negative cash blocks new entries
-until funds recover. Borrow availability, borrow fees, and maintenance-margin
-calls are not modeled. Short-capable bracket strategies implement
-`short_entry_signal(history)` and may also provide
-`prepare_short_entry_signals(history)` under the same causality rules.
-
-Entry decisions use completed bars and execute at the following open. Fixed
-stop and target multipliers use that entry bar's raw open. Exit checks include
-the entry bar and require strict high/low crossings; touching a threshold does
-not exit. Crossing both thresholds records an inconclusive stop and closes at
-the modeled stop price. Exits use threshold prices with configured adverse
-slippage, including across gaps; this is a simplified fill assumption. Their
-exact intrabar time is unknown, so proceeds become available at bar close.
-Zero-volume bars cannot execute orders.
-
-The report includes wins, losses, inconclusive stops, completed-trade details,
-open positions, and realized/unrealized/total P&L after costs. Unresolved positions
-are valued at their final close. Details record bar positions within the loaded
-history (including warm-up), timestamps, allocations, quantities, thresholds,
-prices, costs, and long/short direction. These tables survive saving and reopening. Stop/target
-strategies cannot be included in weighted allocation combinations.
-
-### Strategies, results and reproducibility
-
-Built-ins are moving-average crossover, positive momentum, and weighted
-combinations of strategy target allocations. Combining strategies produces
-one target and one account; it does not sum independent equity curves.
-Implement `research.strategies.Strategy` with `name`, `version`, JSON `config`,
-positive `lookback`, and `target_weight(history)`. Pass instances directly or
-register factories in `StrategyRegistry` and provide it to `Research`.
-Version custom code whenever its behavior changes; external custom strategy
-source is not automatically archived or fingerprinted.
-
-### Factor portfolio backtests
-
-The dashboard's **Factor backtest** flow and `Research.factor_backtest(...)`
-combine causal factors, cross-sectional scores, interchangeable portfolio
-policies, and calendar-based rebalancing in one shared long-only account.
-Equal, score, and inverse-volatility weighting share the same execution ledger;
-cash reserves, position caps, turnover limits, purchase funding, and sale-proceeds
-timing are configurable. Saved runs include factors, targets, rebalances, orders,
-fills, and achieved holdings. Existing strategy backtests keep their behavior.
-
-See [factor portfolio backtesting](docs/factor_backtesting.md) for setup, Python
-examples, extension contracts, execution details, and historical-data limitations.
-
-### Private strategies
-
-Personal implementations live in the root-level `private_strategies/` package.
-The entire directory is Git-ignored and is outside the installable `src/`
-packages. It is local to your checkout: a fresh clone will not contain your
-private files. Back them up separately. Ignore rules do not remove files that
-were previously tracked or protect files from local access.
-
-```text
-private_strategies/
-├── __init__.py
-├── register.py       # One explicit registration hook
-└── example.py        # Local starter example; replace with your own code
+```bash
+quant-research backtest --tickers AAPL MSFT NVDA --provider massive \
+  --start 2024-06-06 --end 2024-06-14 --alpha-file examples/alphas.py \
+  --strategy-file examples/strategies.py --strategy-id custom \
+  --layer processed --pipeline-id "$ADJUSTED_PIPELINE_ID" --research-mode adjusted_price
 ```
 
-The local starter registers **Private example (momentum)** in the dashboard.
-Its implementation subclasses the existing momentum strategy to demonstrate
-loading; it is not a new trading model. To add your own strategy, implement
-the normal `Strategy` interface and register it in `register.py`, for example:
+Read the [file-based backtesting guide](docs/factor_backtesting.md) for
+Python callbacks, native history, portfolio targets, timing and saved
+decision evidence. Existing JSON strategies remain usable through the CLI.
 
-```python
-from .my_strategy import MyStrategy
+### Compare strategies
 
-def register_strategies(registry):
-    registry.register(
-        "my_strategy", "1", lambda config: MyStrategy(**config),
-        label="My Strategy",
-        description="My personal strategy.",
-        default_config={"window": 20},
-        parameters={
-            "window": {"type": "integer", "minimum": 1, "label": "History bars"},
-        },
-    )
-```
+1. In **Backtest → Strategy**, enable **Compare strategies**. Under **Strategy
+   files**, select one or more files. Choose a shared **Alpha file** or enable
+   **Choose alpha files separately** to pair each file with its own library.
+2. Leave **Run all matching strategies** on or turn it off to pick specific
+   strategies. You can filter by execution interval. To try the examples on
+   daily and 15-minute data, choose `signals`, `custom` and `intraday`.
+3. Click **Validate all data and run**. Each required feed is checked once.
+   The strategies share a validated universe, dates and cost settings. Each
+   starts with the full initial capital and uses its own indicators and orders.
+4. **Strategy ranking** lists the highest total P&L first, including open
+   positions and trading costs. Select **Inspect result** to review another
+   account. The same ranking and account details are available in **Saved runs**.
 
-The instance's `name` and `version` must match the registration. Use relative
-imports between private files, such as `from .my_strategy import MyStrategy`.
-Only implementations registered by this hook are offered; unrelated Python
-files are not automatically imported. The loader imports the trusted local
-package under an internal namespace without modifying Python's search path.
+See [how comparisons work](docs/factor_backtesting.md#compare-strategies)
+for timing, warm-up, concurrency and Python examples.
 
-Restart the dashboard after editing private Python files. Modules are imported
-once per process; fresh registries prevent duplicate registration on page reruns.
-Missing `private_strategies/` is allowed and leaves built-ins available. An
-existing but broken package, missing registration hook, invalid metadata, or
-duplicate name/version raises a visible error instead of silently hiding the
-problem. The loader searches relative to the installed source checkout, not
-the current working directory or the selected data directory.
-
-On **Backtest**, select your strategy from **Strategies**. Controls are generated
-from its parameter descriptions:
-
-| Parameter type | Control |
-|---|---|
-| `integer`, `number` | Numeric input; optional `minimum`, `maximum`, and `step` |
-| `boolean` | Checkbox |
-| `string` | Text input |
-| Any scalar type with `choices` | Dropdown |
-| `json`, missing descriptions, or partially described configuration | Complete JSON configuration editor |
-
-Every described parameter requires a value in `default_config`. Optional `label`
-and `help` fields control presentation. Registration validates metadata/defaults;
-loading validates declared types, choices and bounds before calling the factory.
-The strategy constructor remains responsible for relationships between fields,
-such as `fast < slow`. Existing registrations without presentation metadata
-remain valid and get a JSON editor. Numeric values too large for exact browser
-integer inputs also use JSON. A JSON-editing checkbox is available for structured
-controls; the two editing modes retain their own values.
-
-Select multiple strategies and enable **Also test a weighted combination** to
-combine any registered strategies, including private ones. The displayed weights
-are relative, normalized to sum to one, and must include a positive weight.
-Each selected strategy is tested separately as well as in the combined account.
-
-The same discovery is used by `Research` when loading specifications and by
-`quant-research backtest --strategies your-specs.json`. Private imports are lazy:
-viewing market data or reopening saved results does not require the private code.
-To select a different private package location explicitly in Python:
-
-```python
-from research import Research
-from research.strategies import load_registry
-
-registry = load_registry(project_dir="/path/to/project")
-research = Research(strategies=registry)
-```
-
-Saved runs include strategy names, versions and parameter values, but do not
-copy private source. Keep sensitive values out of shared manifests/screenshots.
-Bump a private strategy's version whenever its behavior changes. Private loading
-does not change the engine's execution rules or add session-end liquidation.
+### Saved results and reproducibility
 
 Each successful request creates an immutable directory under `runs/` with a
 manifest and Parquet equity, trade and order tables. The manifest records
@@ -1274,7 +1198,8 @@ src/
 │   ├── datasets.py       # All-ticker checks and pinned revision snapshots
 │   ├── instruments.py    # Explicit exchange calendars and bar intervals
 │   ├── timeframes.py     # Shared interval durations and workflow choices
-│   ├── strategies/      # Versioned strategies and weighted combinations
+│   ├── files/           # Local alpha libraries, strategy callbacks and discovery
+│   ├── strategies/      # Unified factors, rules and strategy templates
 │   ├── backtesting/     # Causal execution, cash accounting and metrics
 │   ├── analysis/        # Script toolkit, registry, execution and plain results
 │   │   ├── core/       # Contracts, registry and per-context execution
@@ -1489,7 +1414,8 @@ report = pipeline.fetch_many(
     ["AAPL", "MSFT"], provider="massive", timeframe="15m",
     start=datetime(2024, 1, 2, tzinfo=UTC),
     end=datetime(2024, 1, 6, tzinfo=UTC),
-    massive_request_interval_seconds=13,
+    massive_workers=8,
+    massive_request_interval_seconds=0,  # Use 13 for a Basic account.
 )
 print(report.to_frame())
 bars = pipeline.read(DataQuery(provider="massive", symbol="AAPL", timeframe="15m"))
@@ -1500,7 +1426,30 @@ symbols, including the historical ticker when requesting covered delisted
 stocks. This adapter does not build historical stock universes or add delisting
 accounting to the simulator. Do not pass Yahoo's `skip_missing_ohlc` option.
 
-The dashboard offers **Minimum seconds between API requests** for Massive only.
+Set **Parallel download workers** in **Fetch** or pass `massive_workers` to
+`fetch_many`. Massive defaults to 8 simultaneous tickers and accepts 1 through
+32. Use 1 for sequential downloads. Each ticker downloads its date ranges
+and pages in order. The calling thread verifies and publishes one ticker at a
+time. Report rows follow input order even when downloads finish out of order.
+Repeated symbols wait for the earlier result before checking stored coverage.
+Yahoo and Databento keep their existing download behavior.
+
+The Massive progress panel shows recent transfer speed over about 10 seconds,
+elapsed time, tickers per minute, remaining time and estimated finish in the
+dashboard server's time zone. The estimate starts after the first completed
+ticker and uses the batch average, including skipped, empty and failed tickers.
+It can fluctuate while the first workers finish or when coverage varies. Speed
+counts HTTP response bodies including retries, using compressed size when
+available. The final panel shows average speed across the whole batch.
+
+Python progress callbacks run on the calling thread. Massive events include
+`completed`, `elapsed_seconds`, `tickers_per_minute`, `eta_seconds` (initially
+`None`), `requests_completed`, `downloaded_bytes` and average `bytes_per_second`.
+Long downloads send additional `fetching` updates while waiting for results.
+Use `completed` to track progress and `index` to identify a ticker in the input.
+
+All workers in a batch share **Minimum seconds between API requests** and
+the cooldown after HTTP 429 responses. Requests already in flight may finish.
 The free plan permits 5 requests per minute; about 13 seconds helps stay below
 that limit when no other downloads share the key. The interval applies to every
 HTTP request, including chunks, pagination, retries and later tickers in the
@@ -1524,11 +1473,17 @@ download saves nothing for that ticker, while later tickers are still attempted.
 
 Vendor OHLCV values, including fractional volume, are retained without filling
 gaps or resampling. Missing or invalid numeric values fail validation. Intraday
-timestamps and extended-hours bars are preserved; native hourly and 90-minute
-grids are not moved to the regular-session open. Daily timestamps are converted
-from their Eastern session date to the canonical UTC-midnight date label;
-prices are unchanged. Missing-bar provenance remains `unknown`, since the
-aggregate response does not explain every absent bar.
+bars keep their original timestamps and extended hours. Missing-bar provenance
+remains `unknown` because the provider does not explain every absent bar.
+
+Daily requests use trade dates with an exclusive end. The adapter stores each
+trade date at midnight UTC. It accepts the historical midnight Eastern label.
+Starting with the December 7, 2026 trade date, it also handles
+[Massive's overnight session labels](https://massive.com/knowledge-base/article/what-timezone-are-massives-timestamps-in)
+at 9 PM Eastern the previous evening and OTC labels at 8 AM Eastern on the
+trade date. For example, the Sunday evening label on December 6 belongs to
+Monday, December 7. Only the daily timestamp is normalized. Existing files
+need no migration.
 
 **Storage and charting support all these intervals; backtesting requires a
 compatible schedule.** Preflight rejects extended-hours or misaligned bars in
@@ -1593,9 +1548,14 @@ duplicate-key and timestamp-label checks. Empty output remains an error.
 Version changes are the processor author's responsibility. Name, version,
 config and order determine a SHA-256 pipeline fingerprint; code is not hashed.
 
-An empty processor list stores only raw data. Processing existing raw data
-with an empty list returns the single raw input's metadata without creating a
-duplicate. Multiple inputs with an empty processor list are rejected.
+Ingestion without processors stores only raw data. For Massive bars,
+`process`, `process_many`, and ingestion with additional processors automatically
+prepend split and cash-dividend adjustment unless the recipe already contains
+that step. Use `adjust_corporate_actions=False` in Python or `--no-auto-adjust`
+on the CLI to skip the automatic step. An explicit adjustment step still runs.
+Other providers keep their existing explicit workflows. With no effective
+steps, Python's `process` returns the single raw input's metadata and rejects
+multiple inputs.
 Raw data commits before processing; a processor failure reports the retained
 raw ID so processing can be retried. Repeating the same set of raw revisions
 and processor fingerprint raises an error, regardless of input-ID order.
@@ -1617,7 +1577,8 @@ Python callers can pass processor instances directly or register custom
 factories with `ProcessorRegistry`. The default loader, CLI, dashboard, and
 processed-data backtests automatically discover processors; the bundled
 processors are `scale_prices`, `resample_ohlcv`, `filter_time_window`,
-`resample_intraday`, `resample_regular_hours_30m`, and `resample_regular_hours_1d`,
+`resample_intraday`, `resample_regular_hours_30m`, `resample_regular_hours_1h`,
+`resample_regular_hours_4h`, `resample_regular_hours_1d` and `adjust_corporate_actions`,
 all version `1`.
 
 ### Implementing a processor
@@ -1752,6 +1713,42 @@ need a public `output_contract()` method. Identity/configuration must remain
 unchanged during execution. Settings affecting output belong in config, not
 hidden mutable state. Processor-provided checks do not replace independent tests.
 
+### Regular-hours 15-minute resampling
+
+In **Process data**, select **massive** and **15m**. Each output uses its
+own recipe and reads the original 15-minute bars. Automatic split and
+dividend adjustments, when enabled, run before aggregation.
+
+| Processor | Normal session in New York | 13:00 early close |
+| --- | --- | --- |
+| `ResampleRegularHours1h` | Six hourly bars from 09:30, then 15:30–16:00 | Three hourly bars, then 12:30–13:00 |
+| `ResampleRegularHours4h` | 09:30–13:30 and 13:30–16:00 | 09:30–13:00 |
+
+Both use the XNYS calendar, exclude extended hours, and label bars with
+their opening time in UTC. Each bar takes the first open, maximum high,
+minimum low, last close and summed volume. The shorter final interval is
+complete when all its scheduled 15-minute bars are present.
+
+```python
+from datetime import date
+from data_pipeline.processing import ResampleRegularHours1h, ResampleRegularHours4h
+
+# Inclusive session dates for the selected raw 15m batch.
+first, last = date(2025, 11, 3), date(2025, 11, 28)
+for processor in (ResampleRegularHours1h, ResampleRegularHours4h):
+    step = processor.for_dates(first, last)
+    saved = pipeline.process(raw_id, processors=[step])
+    print(saved.request.timeframe, saved.row_count, saved.pipeline_id)
+```
+
+By default, `incomplete="raise"` rejects missing 15-minute bars. Use
+`"drop"` to omit affected intervals or `"aggregate_available"` to keep
+partial intervals with a warning. Neither option fills gaps. Backtests
+still check the underlying 15-minute bars for the requested period and
+warm-up. To use the 15m, 1h and 4h outputs together, select
+**Choose pipelines by timeframe** in Backtest. For adjusted prices, build
+both resampled outputs from the same saved adjustment recipe as the 15m feed.
+
 ### Regular-hours minute-to-daily resampling
 
 `ResampleRegularHoursDaily` combines `1m` bars directly into `1d` OHLCV using
@@ -1789,14 +1786,145 @@ The exact sessions and missing-minute policy are saved in the recipe and its
 fingerprint. Raw inputs remain unchanged. Discovery supplies the CLI, dashboard
 controls, and processed-data backtesting without separate registration.
 
-### Split and cash-dividend adjustment before resampling
+### Split and cash-dividend adjustment
 
-Add **Adjust prices: splits and cash dividends** (`adjust_corporate_actions`,
-version `1`) before the resampler. The processor accepts unadjusted US-equity
-`1m` OHLCV and applies a frozen corporate-action snapshot through one inclusive
-reference date. Raw files remain unchanged. Use one pipeline for the adjustment
-and any subsequent minute, hourly, or daily resampling; processing inputs are
-still raw revisions, so saved processed revisions cannot be chained as inputs.
+**Fetch** always requests unadjusted bars from Massive. **Process data** uses
+`MASSIVE_API_KEY` to fetch [splits](https://massive.com/docs/rest/stocks/corporate-actions/splits)
+and [cash dividends](https://massive.com/docs/rest/stocks/corporate-actions/dividends)
+for the selected tickers. All native Massive sizes work directly, including
+`1m`, `2m`, `5m`, `15m`, `30m`, `1h` (also `60m`), `90m` and `1d`. You can
+process existing raw files at their original resolution. The result is a new
+processed revision. Existing raw files and prior processed outputs stay unchanged.
+
+The automatic step uses each ticker's first selected session and a common
+reference date, the last session in the selection. It uses the individual
+split ratios and divides consecutive cumulative dividend factors to isolate
+each payment. It can read a later dividend factor to remove the effect of
+dividends after the reference date. Only events through that date apply.
+A failed or ambiguous response blocks adjustment for the affected ticker.
+Massive coverage is ticker-based and begins on 2000-01-15 for dividends.
+Use uppercase Massive tickers. Check symbol reuse or reorganizations separately.
+The split and dividend endpoints leave coverage of other events unknown.
+
+Previewing, saving a recipe or processing in the dashboard fetches actions
+on demand. A successful preview and save share the same snapshot for the same
+inputs. Use **Refresh Massive actions** for an updated snapshot. To customize
+the reference date, use a different event provider or import a verified
+snapshot, add **Adjust prices: splits and cash dividends** manually. This
+replaces the automatic step. Place it before any resampling. Processing always
+starts from raw revisions.
+
+#### Split price continuity
+
+When the adjustment processor runs, it compares the previous regular-session
+close with the ex-date open, with and without the reported split. It combines
+same-day share changes (including stock dividends) and keeps verified cash
+dividend factors in both comparisons. A warning appears if the absolute gap
+without the split is at most 20% and the split widens it by at least 20
+percentage points. For example, a 1-for-10 reverse split would turn a move
+from $3.20 to $3.10 into a 90.31% decline, compared with 3.13% before adjustment.
+
+Daily bars must cover both adjacent XNYS sessions. Intraday checks use bars
+fully within regular hours, allowing up to one bar interval between a bar
+and its session edge. The check skips missing or distant prices, extended
+hours and events beyond the available bars. It never fills gaps.
+
+Use **Preview processing** to check existing inputs. A save that resumes an
+already processed ticker skips the processor. Large result tables have a
+**Show only tickers with warnings** filter. Warnings also appear in saved
+processing reports. Check the security and terms before relying on flagged
+prices. The warning leaves the adjustment and recipe unchanged. Small share
+changes or distributions of a different security can escape this check.
+
+#### Multiple dividends on one ex-date
+
+For distinct USD payouts on one day, the Massive provider checks the cash
+amounts against the prior XNYS session's unadjusted **Massive 1d** close.
+Keep the daily file available even when processing intraday bars. The provider
+checks each link of a cumulative factor chain or one shared factor for the
+total payment. It allows six-decimal factor rounding and checks for a common
+cent-rounded close when the raw close has sub-cent precision.
+
+Verified payments become one cash adjustment, `(close - total cash) / close`,
+using the original close. The snapshot retains component IDs, amounts, factors,
+dates and the close used for verification. Splits still adjust share volume.
+Missing closes, inconsistent amounts, conflicting dates, simultaneous splits
+with multiple payouts and suspected duplicates leave the ticker unprocessed.
+Equal payments, repeated types and unknown types need issuer confirmation.
+[Reviewed cash totals](src/data_pipeline/corporate_actions/providers/issuer_cash_totals.json)
+include source links and are used only to check Massive data. A conflict
+blocks the adjustment. No issuer value is substituted into the price series.
+
+#### Retry failed adjustments
+
+For a saved Massive adjustment-only run, choose **Retry failed tickers** on
+**Process data**. This uses the last report's timeframe and reference date,
+independently of the current selection. To target a specific report, run
+
+```bash
+data-pipeline --data-dir data retry-failed data/processing_reports/REPORT_ID.json --timeframe 15m --progress
+```
+
+Only attempted failures are eligible. The retry verifies the original active
+raw IDs and skips recovered outputs with matching inputs and reference date.
+Older reports require a unique active raw revision with matching dates.
+An ambiguous input stops selection before the fetch. The new snapshot, report
+and processed outputs have a separate pipeline ID. The original report and
+successful datasets remain available. Backtest selects one pipeline per timeframe.
+The CLI returns status 1 if any ticker in the new report remains unresolved.
+
+#### Resume downloads and reuse actions
+
+Each successful Massive ticker is saved as soon as both lookups finish, even
+when there are no events. Checkpoints live in
+`<data-dir>/corporate_actions/massive_fetch.sqlite`. To resume an interrupted
+fetch, repeat the same preview or save, or click **Fetch corporate actions
+from Massive** in the manual step. Only missing, incomplete or damaged ticker
+records need new requests. A fully covered fetch can run without an API key.
+
+Checkpoints work across all bar sizes in the same data directory when the
+ticker, price basis and covered dates match. For example, a 15-minute fetch
+can also serve daily bars covering the same or fewer sessions. The processor
+filters individual events to the requested dates. It fetches the ticker
+again if the requested history starts earlier or ends later. To reuse a
+trusted manual Massive snapshot from before this feature, click **Reuse this
+snapshot for other bar sizes** once while that snapshot is selected.
+
+Checkpoints keep the original observations until you explicitly refresh.
+Use **Refresh Massive actions** for provider corrections or to update a
+same-day fetch. It discards overlapping checkpoints for the selection and
+downloads those tickers again. If interrupted, use the normal fetch to resume.
+Previously saved recipes and processed datasets stay pinned to their own
+snapshots. A resumed snapshot records the most recent fetch time among its
+tickers. Individual tickers may have been downloaded earlier.
+
+```python
+# Process one Massive revision directly, or pin a shared recipe for a batch.
+adjusted = pipeline.process(raw_id)
+inputs = {"AAPL": [aapl_raw_id], "MSFT": [msft_raw_id]}
+recipe = pipeline.prepare_processing(inputs, action_workers=8, action_progress=print)
+preview = pipeline.process_many(inputs, processors=recipe, preview=True)
+report = pipeline.process_many(inputs, processors=recipe, progress=print)
+```
+
+```bash
+data-pipeline process MASSIVE_RAW_ID
+data-pipeline process-many AAPL_RAW_ID MSFT_RAW_ID --action-workers 8 --action-progress --progress
+data-pipeline process MASSIVE_RAW_ID --processors filters.json --no-auto-adjust
+```
+
+Both `prepare_processing` and `process_many` accept `action_workers` and
+`action_progress`. The callback receives progress dictionaries on the caller's
+thread. For processing, pass `progress=callback` to `process_many` and
+optionally `should_stop=event.is_set` for a `threading.Event`. The report's
+`stopped` flag indicates a partial run. The `requested_tickers` field includes
+the whole selection and `results` includes only attempted tickers.
+CLI progress goes to stderr, leaving stdout available for JSON.
+Use `refresh_actions=True` or `--refresh-actions` to refresh automatic lookups.
+Recipes that already include an explicit adjustment step use their pinned
+snapshot. A fully cached repeat preserves the original recipe fingerprint.
+For offline replay use a pinned recipe, including the `processors` list
+from a previous processing report.
 
 | Event | Earlier OHLC prices | Earlier volume |
 | --- | --- | --- |
@@ -1804,18 +1932,20 @@ still raw revisions, so saved processed revisions cannot be chained as inputs.
 | Regular or special USD cash dividend | Multiply by a verified per-event factor, or `(previous regular close - cash) / previous regular close` | Unchanged |
 | Spin-off, rights issue, merger/acquisition, share exchange, return of capital, ADR ratio change, currency redenomination, symbol change, delisting, or other unsupported event | Reported without adjustment | Unchanged |
 
-Each event affects only bars before midnight New York time on its ex-date,
-including premarket trading. Multiple events compound back through history.
+Only bars from earlier sessions change. Intraday events take effect at
+midnight New York time, so premarket bars on the ex-date already use the new
+basis. Daily midnight UTC labels keep their stated session date. A bar that
+straddles an event boundary cannot be adjusted reliably and is rejected.
+Multiple events compound back through history.
 Dividend amounts and reference closes must use the same currency and share
 basis. A simultaneous split/dividend or multiple cash distributions on one date
 requires verified per-event factors; the processor does not guess their order
 or reuse a cumulative vendor factor. Cancelled events are ignored. Pending,
 ambiguous, missing, or invalid supported-event factors fail the affected ticker.
 
-In **Process data**, select all requested tickers and add the adjustment step.
-**Yahoo Finance (free)** is the default event provider: click **Fetch corporate
-actions from Yahoo** to retrieve reported splits and cash dividends without an
-API key. Your Databento or Massive minute prices remain the inputs. The Yahoo
+For unadjusted one-minute inputs you can also select **Yahoo Finance (free)**
+in the manual adjustment step. Click **Fetch corporate actions from Yahoo**
+to retrieve reported splits and cash dividends without an API key. The Yahoo
 adapter uses `yfinance`, already installed with this project. It checks for a
 supported US equity, USD currency, New York timezone and daily history covering
 the requested sessions. A failed or incomplete response is never interpreted
@@ -1906,9 +2036,9 @@ snapshot = YahooActionProvider().fetch(
 ```
 
 `reference_bars` can also be a callable accepting a ticker and returning its
-unadjusted minute frame; the dashboard loads one ticker at a time. No event
-fetch happens during processing or recipe replay. Snapshots are cached with
-the recipe and pinned to disk during preview/save.
+unadjusted minute frame. The dashboard loads one ticker at a time. Replaying a
+recipe that already contains a snapshot needs no event fetch. Snapshots are
+stored with the recipe and pinned to disk during preview/save.
 
 `process_many(..., preview=True)` processes the full inputs and returns the
 first 100 before/after rows per successful ticker without publishing processed
@@ -2062,6 +2192,34 @@ outputs; rerun processing on the compacted raw ID. Compaction reduces files
 read by active queries, but retaining history uses additional disk space.
 
 ### Delete local data and reclaim storage
+
+To remove processed outputs across tickers, go to **Delete data → Processed
+pipelines**. Choose a provider and select **Pipeline ID**, **Pipeline name** or
+**All processed data for this provider**. Names can refer to multiple IDs,
+especially after a corporate-action refresh. For pipelines without a saved
+name, the dashboard displays the processor names. Review the matching IDs,
+tickers, bar sizes and row counts. Use the ID option to narrow the selection.
+
+Choose **Preview deletion**, review the verified file totals, check the
+confirmation box and click **Delete permanently**. This removes every date and
+revision in the selected pipelines in one catalog transaction. A change to the
+selected revisions requires a new preview. Raw inputs, other providers,
+saved recipes, corporate-action checkpoints and processing reports remain
+available. Reprocessing is a separate step on **Process data**.
+
+In Python pass exact IDs scoped to one provider. Pipeline names live in
+the dashboard workspace and are resolved to IDs before preview.
+
+```python
+from data_pipeline import DataPipeline, DataQuery
+
+pipeline = DataPipeline("data")
+outputs = pipeline.list_datasets(DataQuery(layer="processed", provider="massive", include_history=True))
+ids = sorted({item.pipeline_id for item in outputs})
+plan = pipeline.plan_delete_processed(provider="massive", pipeline_ids=ids)
+print(plan.query.pipeline_ids, plan.removed_rows, plan.source_bytes)
+# After reviewing the preview, execute with pipeline.delete(plan, confirm=plan.operation_id).
+```
 
 For multiple tickers, use **Delete data → Deletion mode → Batch tickers**.
 Select a layer, provider, and tickers, then preview and confirm. This removes all

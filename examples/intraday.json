@@ -1,0 +1,55 @@
+[
+  {
+    "name": "unified",
+    "version": "1",
+    "config": {
+      "allow_overnight": true,
+      "enable_shorts": false,
+      "execution_timeframe": "15m",
+      "exit_on_screen_failure": null,
+      "factors": [
+        {
+          "config": {},
+          "id": "distance",
+          "lookback": 20,
+          "name": "sma_distance",
+          "timeframe": "15m",
+          "version": "1"
+        }
+      ],
+      "max_holding_days": null,
+      "mode": "signals",
+      "portfolio": null,
+      "rules": [
+        {
+          "condition": {
+            "factor": "distance",
+            "op": "gt",
+            "value": 0
+          },
+          "depends_on": [],
+          "match": "all",
+          "name": "buy",
+          "role": "entry",
+          "timeframe": "15m"
+        },
+        {
+          "condition": {
+            "factor": "distance",
+            "op": "lt",
+            "value": 0
+          },
+          "depends_on": [],
+          "match": "all",
+          "name": "sell",
+          "role": "exit",
+          "timeframe": "15m"
+        }
+      ],
+      "selection": null,
+      "stop_loss": null,
+      "take_profit": null,
+      "weights": null
+    }
+  }
+]

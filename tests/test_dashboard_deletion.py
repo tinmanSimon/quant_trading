@@ -411,3 +411,89 @@ def test_batch_failure_stops_later_operations_and_reports_partial_completion(fak
     assert "delete-batch-plan" not in app.session_state
     app.run()
     assert not any(b.key.startswith("delete-batch-execute-") for b in app.button)
+
+
+@pytest.fixture
+def pipeline_page(tmp_path, sample_ohlcv_frame, monkeypatch):
+    from dashboard.pages import deletion, processing
+    from data_pipeline.processing import ScalePrices
+
+    research = Research(tmp_path / "data", tmp_path / "runs")
+    pipeline = research.pipeline
+    ids, files = {}, {}
+    for symbol, timeframe, provider in [("AAPL", "1h", "massive"), ("MSFT", "15m", "massive"),
+                                        ("AAPL", "1h", "yahoo")]:
+        request = DataRequest(symbol=symbol, provider=provider, timeframe=timeframe,
+                              start=datetime(2024, 1, 2, tzinfo=UTC), end=datetime(2024, 1, 3, tzinfo=UTC))
+        raw = pipeline.ingest_frame(request, sample_ohlcv_frame.with_columns(pl.lit(symbol).alias("symbol"))).raw
+        files[raw.dataset_id] = (pipeline.store.data_dir / raw.relative_path, None)
+        for factor in (2, 3, 4):
+            item = pipeline.process(raw.dataset_id, processors=[ScalePrices(factor=factor)],
+                                    adjust_corporate_actions=False)
+            ids[factor] = item.pipeline_id
+            files[item.dataset_id] = (pipeline.store.data_dir / item.relative_path,
+                                      item.pipeline_id if provider == "massive" else None)
+
+    recipes = {ids[i]: {"name": "Shared name"} for i in (2, 3)}
+    memory = SimpleNamespace(values={"recipes": recipes})
+    monkeypatch.setattr(processing, "processing_memory", lambda _: memory)
+    monkeypatch.setattr(deletion, "_test_research", research, raising=False)
+    app = AppTest.from_string(
+        "from dashboard.pages import deletion\ndeletion.deletion_page(deletion._test_research)"
+    ).run()
+    app.radio(key="delete-mode").set_value("Processed pipelines").run()
+    assert not app.exception and not app.error
+    assert not any(item.key == "delete-layer" for item in app.radio)
+    assert app.selectbox(key="delete-provider").value == "massive"
+    assert app.button(key="delete-preview").disabled
+    return app, pipeline, ids, files
+
+
+@pytest.mark.parametrize("selection,factors", [
+    ("Pipeline ID", [2]), ("Pipeline name", [2, 3]), ("Pipeline name", [4]),
+    ("All processed data for this provider", [2, 3, 4]),
+])
+def test_delete_processed_pipelines_is_provider_scoped_and_previewed(pipeline_page, selection, factors):
+    app, pipeline, ids, files = pipeline_page
+    expected = {ids[i] for i in factors}
+    _element(app.radio, "Select processed data by").set_value(selection).run()
+    if selection == "Pipeline ID":
+        assert any(ids[2] in option for option in app.multiselect[0].options)
+        app.multiselect[0].set_value([ids[2]]).run()
+    elif selection == "Pipeline name":
+        app.multiselect[0].set_value(["Shared name" if 2 in factors else "scale prices"]).run()
+        if 2 in factors:
+            assert any("several pipeline IDs" in msg.value for msg in app.warning)
+    _preview(app)
+    assert not app.error
+    assert _element(app.button, "Delete permanently").disabled
+    summary = app.dataframe[0].value
+    assert set(summary["Pipeline ID"]) == expected
+    assert set(summary["Timeframes"]) == {"15m, 1h"}
+    assert set(summary["Tickers"]) == set(summary["Revisions"]) == {2}
+    assert all(path.exists() for path, _ in files.values())
+    _confirm(app)
+    assert not app.error and any("Physical deletion completed" in msg.value for msg in app.success)
+    if len(expected) == len(ids):
+        # The remaining provider must start with an empty selection.
+        assert app.selectbox(key="delete-provider").value == "yahoo"
+        assert app.button(key="delete-preview").disabled
+    operation, = pipeline.list_deletions()
+    assert set(operation.deleted_ids) == {key for key, (_, pid) in files.items() if pid in expected}
+    for path, pid in files.values():
+        assert path.exists() == (pid not in expected)
+
+
+def test_pipeline_preview_clears_on_selection_and_provider_changes(pipeline_page):
+    app, pipeline, ids, _ = pipeline_page
+    app.multiselect[0].set_value([ids[2]]).run()
+    _preview(app)
+    app.checkbox[0].check().run()
+    app.multiselect[0].set_value([ids[3]]).run()
+    assert not app.checkbox and not app.exception
+    _preview(app)
+    assert _element(app.button, "Delete permanently").disabled
+    app.checkbox[0].check().run()
+    app.selectbox(key="delete-provider").set_value("yahoo").run()
+    assert not app.checkbox and not app.exception and app.button(key="delete-preview").disabled
+    assert not pipeline.list_deletions()

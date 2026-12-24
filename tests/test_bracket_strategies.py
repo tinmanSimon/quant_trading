@@ -1,9 +1,9 @@
-"""Bracket signals cannot accidentally enter the target-allocation executor."""
+"""Custom bracket hooks remain distinct from weighted portfolio factors."""
 
 import polars as pl
 import pytest
 
-from research.strategies import BracketStrategy, Momentum, WeightedStrategy, strategy_spec
+from research.strategies import BracketStrategy, UnifiedStrategy, strategy_spec
 
 
 class ExampleBracket(BracketStrategy):
@@ -24,14 +24,13 @@ def test_bracket_is_a_reproducible_strategy_with_entry_signals():
     strategy = ExampleBracket()
     assert strategy_spec(strategy) == {"name": "example_bracket", "version": "1", "config": {}}
     assert strategy.entry_signal(pl.DataFrame({"close": [1., 2.]}))
-    with pytest.raises(ValueError, match="shared portfolio execution"):
-        strategy.target_weight(pl.DataFrame({"close": [1., 2.]}))
+    assert strategy.short_entry_signal(pl.DataFrame({"close": [2., 1.]})) is False
 
 
-@pytest.mark.parametrize("weights", [[1., 0.], [0., 1.], [0.5, 0.5]])
-def test_weighted_combination_rejects_bracket_even_at_zero_weight(weights):
-    with pytest.raises(ValueError, match="cannot be included in a weighted"):
-        WeightedStrategy([ExampleBracket(), Momentum(lookback=1)], weights)
+def test_portfolio_weights_cannot_reference_a_bracket_hook():
+    with pytest.raises(ValueError, match="factor"):
+        UnifiedStrategy(mode="portfolio", factors=[dict(id="price", name="close", lookback=1)],
+                        weights=[dict(factor=ExampleBracket.name, weight=1.)])
 
 
 def test_bracket_subclass_requires_entry_signal():

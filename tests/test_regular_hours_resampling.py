@@ -17,7 +17,7 @@ from data_pipeline.processing.processors.intraday import ResamplingWarning
 from data_pipeline.schemas import OHLCV_SCHEMA
 from research import Research
 from research.instruments import Instrument, expected_bars
-from research.strategies import MovingAverageCross
+from backtest_helpers import rising
 
 
 def minute_frame(sessions):
@@ -130,7 +130,7 @@ def test_saved_output_works_in_research_and_preserves_raw_lineage(tmp_path):
     raw = research.pipeline.ingest_frame(DataRequest("AAPL", datetime(2024, 1, 2, tzinfo=UTC),
         datetime(2024, 1, 4, tzinfo=UTC), timeframe="1m"), source).raw
     output = research.pipeline.process(raw.dataset_id, processors=[processor])
-    report = research.preflight(["AAPL"], strategies=[MovingAverageCross(1, 2)], timeframe="30m",
+    report = research.preflight(["AAPL"], strategies=[rising("30m")], timeframe="30m",
         start=datetime(2024, 1, 3, tzinfo=UTC), end=datetime(2024, 1, 4, tzinfo=UTC),
         layer="processed", pipeline_id=output.pipeline_id)
     assert report.ok, report.issues

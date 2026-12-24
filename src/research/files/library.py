@@ -1,0 +1,276 @@
+"""Authoring API for trusted local alpha and strategy files."""
+
+from copy import deepcopy
+from dataclasses import dataclass
+from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction, signature
+
+from ..factors import FactorRegistry
+from ..strategies.base import positive_integer
+from ..strategies.unified import UnifiedStrategy, _check_clock, _factor, _name
+
+
+_ACTION_ROLES = {"buy": "entry", "sell": "exit", "short": "short_entry", "cover": "short_exit"}
+
+
+def _unique(items, what):
+    if not isinstance(items, (tuple, list)):
+        raise ValueError(f"{what} must be a list of IDs.")
+    keys = [_name(x, what) for x in items]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f"Duplicate {what}.")
+    return keys
+
+
+def _callback(fn, argument="context"):
+    if not callable(fn) or iscoroutinefunction(fn):
+        raise ValueError("Provide a synchronous Python function.")
+    try:
+        signature(fn).bind(object())
+    except TypeError as exc:
+        raise ValueError(f"{fn.__name__} must accept a single {argument} argument.") from exc
+    return fn
+
+
+class AlphaLibrary:
+    """Define reusable calculations. No market data is needed at import time."""
+
+    def __init__(self):
+        self.registry = FactorRegistry()
+        self.definitions = {}
+
+    def add(self, id, calculation, timeframe, lookback=None, *, version="1", description="", config=None):
+        if id in self.definitions:
+            raise ValueError(f"Duplicate alpha ID {id!r}.")
+        item = dict(id=id, name=calculation, timeframe=timeframe, version=version,
+                    config={} if config is None else config)
+        if lookback is not None:
+            item["lookback"] = lookback
+        factor, _ = _factor(item, timeframe, self.registry)
+        if id == "ticker":
+            raise ValueError("Alpha ID 'ticker' is reserved for the universe table.")
+        self.definitions[id] = dict(factor, description=str(description))
+        return id
+
+    def custom(self, id, timeframe, lookback, *, description="", version="1", vectorized=False):
+        """A bounded OHLCV window -> number, or an explicitly vectorized frame -> Series."""
+        if type(vectorized) is not bool:
+            raise ValueError("vectorized must be True or False.")
+
+        def decorate(fn):
+            _callback(fn)
+            if id in self.definitions:
+                raise ValueError(f"Duplicate alpha ID {id!r}.")
+            kind = f"custom.{id}"
+            if vectorized:
+                self.registry.register(kind, version, lambda spec: _VectorCalculation(fn))
+            else:
+                self.registry.register_window(kind, version, fn)
+            self.add(id, kind, timeframe, lookback, version=version, description=description)
+            return fn
+        return decorate
+
+
+@dataclass(frozen=True)
+class _VectorCalculation:
+    function: object
+
+    def calculate(self, frame):
+        return self.function(frame)
+
+
+def _rule_id(rule):
+    if callable(rule):
+        return getattr(rule, "_strategy_rule_id", rule.__name__)
+    return rule
+
+
+class Strategy:
+    """Collect named callbacks without running them or loading their alpha values."""
+
+    def __init__(self, id, name, execution_timeframe, *, mode="signals", version="1",
+                 weights=None, selection=None, portfolio=None, **options):
+        self.id, self.name = _name(id, "Strategy ID"), _name(name, "Strategy name")
+        self.version = _name(version, "Version")
+        _check_clock(execution_timeframe, execution_timeframe)
+        self.execution_timeframe = execution_timeframe
+        self.mode = mode
+        self._rules = []
+        self._required_filters = {}
+        self.functions = {}
+        self.options = dict(options, mode=mode, selection=selection, weights=weights, portfolio=portfolio)
+
+    @property
+    def rules(self):
+        """Resolve shared filters independently of callback declaration order."""
+        if not self._required_filters:
+            return self._rules
+        return [self._with_required_filters(rule) for rule in self._rules]
+
+    def _with_required_filters(self, rule):
+        required = self._required_filters.get(rule["role"])
+        if not required:
+            return rule
+        extra = [name for name in rule["depends_on"] if name not in required]
+        result = dict(rule, depends_on=required + extra)
+        if rule["match"] == "any":
+            # Only the extra prerequisites are alternatives.
+            if len(extra) < 2:
+                result["match"] = "all"
+            else:
+                result["condition"] = dict(rule["condition"], mandatory=required.copy())
+        return result
+
+    def _rule(self, role, *, alphas=(), requires=(), timeframe=None, history=1, match="all",
+              vectorized=False, id=None):
+        def decorate(fn):
+            _callback(fn)
+            name = _name(fn.__name__ if id is None else id, "Rule ID")
+            if name in self.functions:
+                raise ValueError(f"Duplicate rule ID {name!r} in {self.id}.")
+            if type(vectorized) is not bool:
+                raise ValueError("vectorized must be True or False.")
+            if vectorized and role != "filter":
+                raise ValueError("Only universe filters support vectorized rules.")
+            inputs = _unique(alphas, "alpha reference")
+            if isinstance(history, dict):
+                if set(history) - set(inputs):
+                    raise ValueError(f"{name}: history references an undeclared alpha.")
+                counts = {key: positive_integer(history.get(key, 1), "history") for key in inputs}
+            else:
+                counts = dict.fromkeys(inputs, positive_integer(history, "history"))
+            if not isinstance(requires, (tuple, list)):
+                raise ValueError("requires must be a list of filter functions or IDs.")
+            deps = _unique([_rule_id(r) for r in requires], "prerequisite")
+            row = dict(name=name, role=role, timeframe=timeframe or self.execution_timeframe,
+                       depends_on=deps, match=match, condition=dict(op="python", alphas=inputs,
+                                                                  history=counts, vectorized=vectorized))
+            self._rules.append(row)
+            self.functions[name] = fn
+            fn._strategy_rule_id = name
+            return fn
+        return decorate
+
+    def filter(self, *, required_for=(), **kwargs):
+        """Optionally require this filter on every rule for one or more actions."""
+        if isinstance(required_for, str):
+            required_for = [required_for]
+        actions = _unique(required_for, "required_for action")
+        if set(actions) - _ACTION_ROLES.keys():
+            raise ValueError("required_for must name buy, sell, short or cover.")
+        register = self._rule("filter", **kwargs)
+
+        def decorate(fn):
+            register(fn)
+            for action in actions:
+                self._required_filters.setdefault(_ACTION_ROLES[action], []).append(_rule_id(fn))
+            return fn
+        return decorate
+
+    def buy(self, **kwargs):
+        return self._rule(_ACTION_ROLES["buy"], **kwargs)
+
+    def sell(self, **kwargs):
+        return self._rule(_ACTION_ROLES["sell"], **kwargs)
+
+    def short(self, **kwargs):
+        return self._rule(_ACTION_ROLES["short"], **kwargs)
+
+    def cover(self, **kwargs):
+        return self._rule(_ACTION_ROLES["cover"], **kwargs)
+
+    def position_management(self, **options):
+        self.options.update(options)
+
+    def allocation(self, *, weights, selection=None, **settings):
+        """Set portfolio scoring, optional final universe filter and policy settings."""
+        self.options.update(weights=weights, selection=_rule_id(selection), portfolio=settings)
+
+    def dependencies(self):
+        names = {a for rule in self._rules for a in rule["condition"]["alphas"]}
+        weights = self.options["weights"]
+        if self.mode == "portfolio" and not weights:
+            raise ValueError(f"{self.id}: portfolio strategies require explicit alpha weights.")
+        for item in weights or ():
+            names.add(item["factor"])
+        policy = (self.options["portfolio"] or {}).get("portfolio", {})
+        if policy.get("name") == "inverse_volatility":
+            names.add(policy.get("config", {}).get("volatility_factor", "volatility"))
+        return names
+
+    def compile(self, definitions, registry):
+        factors = [{k: v for k, v in d.items() if k != "description"} for d in definitions.values()]
+        options = dict(self.options)
+        for key in ("selection", "exit_on_screen_failure"):
+            if key in options:
+                options[key] = _rule_id(options[key])
+        return Program(self.functions, factors=factors, factor_registry=registry, rules=self.rules,
+                       execution_timeframe=self.execution_timeframe, **options)
+
+
+class Program(UnifiedStrategy):
+    """Use unified factor, temporal dependency, risk and portfolio validation."""
+
+    name = "python_rules"
+
+    def __init__(self, functions, **kwargs):
+        self.functions = dict(functions)
+        super().__init__(**kwargs)
+        roles = {r["name"]: r["role"] for r in self.rules}
+        for rule in self.rules:
+            for dep in rule["depends_on"]:
+                if roles[dep] != "filter":
+                    raise ValueError(f"{rule['name']}: {dep} must be a filter.")
+
+    def parse_condition(self, name, condition, factors):
+        inputs = condition["alphas"]
+        for alias in inputs:
+            tf = factors[alias]["timeframe"]
+            required = self.observations[alias] + condition["history"][alias] - 1
+            self.lookbacks[tf] = max(self.lookbacks[tf], required)
+        return condition, inputs
+
+
+class _Bound(Strategy):
+    """Expose a specialized execution hook in a strategy file."""
+
+    def __init__(self, id, name, execution_timeframe, worker, *, alphas=(), version="1"):
+        super().__init__(id, name, execution_timeframe, version=version)
+        self.worker = worker
+        self.ids = _unique(alphas, "alpha reference")
+
+    def dependencies(self):
+        return set(self.ids)
+
+    def compile(self, definitions, registry):
+        return self.worker(deepcopy(definitions)) if callable(self.worker) else self.worker
+
+
+class StrategyLibrary:
+    def __init__(self):
+        self.definitions = {}
+
+    def add(self, strategy):
+        if not isinstance(strategy, Strategy):
+            raise ValueError("Register a file Strategy definition.")
+        if strategy.id in self.definitions:
+            raise ValueError(f"Duplicate strategy ID {strategy.id!r}.")
+        self.definitions[strategy.id] = strategy
+        return strategy
+
+    def create(self, *args, **kwargs):
+        return self.add(Strategy(*args, **kwargs))
+
+    def creator(self, setup):
+        """Return a factory with the same arguments as create. Run setup before registration."""
+        _callback(setup, "strategy")
+        if isgeneratorfunction(setup) or isasyncgenfunction(setup):
+            raise ValueError("Strategy setup must run immediately and cannot yield.")
+
+        def create(id, name, execution_timeframe, **options):
+            strategy = Strategy(id, name, execution_timeframe, **options)
+            setup(strategy)
+            return self.add(strategy)
+        return create
+
+    def bind(self, *args, **kwargs):
+        return self.add(_Bound(*args, **kwargs))

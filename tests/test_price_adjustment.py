@@ -17,6 +17,7 @@ from data_pipeline.processing import DataContract, Pipeline, discover_processors
 from data_pipeline.processing._config import canonical_json
 from data_pipeline.processing.processors.daily import ResampleRegularHoursDaily
 from data_pipeline.processing.processors.price_adjustment import AdjustCorporateActions, PriceAdjustmentWarning
+from data_pipeline.providers.massive import MassiveProvider
 from data_pipeline.schemas import OHLCV_SCHEMA
 from research.errors import ResearchError
 from research.processed import validate_processed_source
@@ -173,6 +174,7 @@ def test_duplicate_terms_with_different_event_ids_fail():
 
 @pytest.mark.parametrize("changes,match", [
     ({"status": "partial"}, "complete event coverage"),
+    ({"status": "error", "details": "Missing dividend factors."}, "Missing dividend factors"),
     ({"start": date(2020, 8, 29)}, "complete event coverage"),
     ({"end": date(2020, 9, 20)}, "complete event coverage"),
     ({"source_basis": "unknown"}, "source price and volume basis"),
@@ -192,9 +194,49 @@ def test_source_contract_can_supply_known_unadjusted_basis():
     assert_frame_equal(AdjustCorporateActions(evidence).transform(frame(), DataContract("1m", source_basis="unadjusted")).frame, frame())
 
 
+@pytest.mark.parametrize("timeframe", sorted(MassiveProvider.supported_timeframes) + ["60m"])
+def test_native_bars_adjust_at_ex_dates_without_relabelling(timeframe):
+    split = event(share_ratio=5.)
+    dividend = event("cash_dividend", "2020-09-02", price_factor=.98)
+    evidence = snapshot([split, dividend])
+    start, end = date(2020, 8, 28), date(2020, 9, 2)
+    evidence = replace(evidence, reference_date=end, coverage=(replace(evidence.coverage[0], start=start, end=end),))
+    stamps = [boundary(day) for day in ("2020-08-28", "2020-08-31", "2020-09-02")]
+    if timeframe == "1d":
+        stamps = [stamp.replace(hour=0) for stamp in stamps]  # midnight UTC session labels
+    raw = frame(stamps)
+    original = raw.clone()
+    result = AdjustCorporateActions(evidence).transform(raw, DataContract(timeframe))
+    assert result.contract.timeframe == DataContract(timeframe).timeframe
+    assert result.frame["timestamp"].to_list() == stamps
+    assert result.frame["open"].to_list() == pytest.approx([19.6, 98., 100.])
+    assert result.frame["volume"].to_list() == [100., 20., 20.]
+    assert_frame_equal(raw, original)
+
+
+def test_daily_label_on_first_ex_date_needs_no_earlier_coverage_or_pre_event_terms():
+    pending = event("cash_dividend", status="pending")
+    evidence = snapshot([pending])
+    evidence = replace(evidence, coverage=(replace(evidence.coverage[0], start=date(2020, 8, 31)),))
+    source = frame([datetime(2020, 8, 31, tzinfo=UTC)])
+    processor = AdjustCorporateActions(evidence)
+    assert_frame_equal(processor.transform(source, DataContract("1d")).frame, source)
+    with pytest.raises(ProcessingError, match="after the adjustment reference date"):
+        processor.transform(frame([datetime(2020, 10, 1, tzinfo=UTC)]), DataContract("1d"))
+
+
+def test_intraday_bars_cannot_straddle_a_split():
+    processor = AdjustCorporateActions(snapshot([event(share_ratio=2.)]))
+    stamp = boundary("2020-08-31")
+    with pytest.raises(ProcessingError, match="crosses a corporate-action boundary"):
+        processor.transform(frame([stamp - timedelta(minutes=30)]), DataContract("1h"))
+    result = processor.transform(frame([stamp - timedelta(hours=1), stamp]), DataContract("1h"))
+    assert result.frame["open"].to_list() == [50., 100.]
+
+
 def test_wrong_timeframe_double_adjustment_and_reference_date_rejected():
     processor = AdjustCorporateActions(snapshot())
-    for contract, match in [(DataContract("1h"), "1m input"),
+    for contract, match in [(DataContract("1wk"), "intraday or 1d"),
                             (DataContract("1m", source_basis="vendor_adjusted"), "Vendor-adjusted"),
                             (processor.output_contract(DataContract("1m")), "double adjustment")]:
         with pytest.raises(ProcessingError, match=match):

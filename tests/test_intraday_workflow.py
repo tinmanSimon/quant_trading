@@ -18,11 +18,11 @@ from research import PreflightError, Research, ResearchError
 from research.backtesting import ExecutionSettings
 from research.datasets import prepare_snapshot
 from research.instruments import Instrument, expected_bars
-from research.strategies import Momentum, Strategy
+from backtest_helpers import rising, EveryBar
 from research.timeframes import BACKTEST_TIMEFRAMES, fetch_timeframes
 
 
-INTERVALS = [("1m", 1), ("2m", 2), ("5m", 5), ("15m", 15), ("30m", 30), ("1h", 60), ("90m", 90)]
+INTERVALS = [("1m", 1), ("2m", 2), ("5m", 5), ("15m", 15), ("30m", 30), ("1h", 60), ("90m", 90), ("4h", 240)]
 
 
 def stamp(day, hour=0, minute=0):
@@ -163,7 +163,7 @@ def test_yahoo_fetch_store_reopen_backtest_every_workflow_interval(tmp_path, yah
     pipeline = DataPipeline(tmp_path / "data")
     supported = fetch_timeframes(YFinanceProvider.supported_timeframes)
     assert set(supported) == {"1m", "2m", "5m", "15m", "1h", "90m", "1d"}
-    assert "30m" in BACKTEST_TIMEFRAMES and "30m" not in supported
+    assert set(BACKTEST_TIMEFRAMES) - set(supported) == {"30m", "4h"}
     for interval in supported:
         report = pipeline.fetch_many(["AAPL", "BAD", "MSFT"], start=stamp(1), end=stamp(4), timeframe=interval)
         assert [item.status for item in report.outcomes] == ["saved", "failed", "saved"], report.outcomes
@@ -174,7 +174,7 @@ def test_yahoo_fetch_store_reopen_backtest_every_workflow_interval(tmp_path, yah
         query = DataQuery(provider="yahoo", symbol="AAPL", timeframe=interval)
         before = research.pipeline.read(query)
         assert_frame_equal(before, source_frame(interval))
-        run = research.backtest(["AAPL", "MSFT"], strategies=[Momentum(1)], start=stamp(3), end=stamp(4),
+        run = research.backtest(["AAPL", "MSFT"], strategies=[rising(interval)], start=stamp(3), end=stamp(4),
                                 timeframe=interval, settings=ExecutionSettings(commission_bps=1, slippage_bps=2))
         assert run.manifest["timeframe"] == interval
         for result in run.results:
@@ -184,8 +184,9 @@ def test_yahoo_fetch_store_reopen_backtest_every_workflow_interval(tmp_path, yah
                 "decision_timestamp", "timestamp").iter_rows())
             assert all(decision < filled for decision, filled in result.trades.select(
                 "decision_bar_timestamp", "bar_timestamp").iter_rows())
-            source = run.manifest["sources"][result.symbol]
-            assert all(item["request"]["timeframe"] == interval for item in source)
+            assert set(run.manifest["sources"]) == {"AAPL", "MSFT"}
+            for source in run.manifest["sources"].values():
+                assert all(item["request"]["timeframe"] == interval for item in source)
         restored = research.load_run(run.run_id)
         assert_frame_equal(restored.results[0].equity, run.results[0].equity)
         assert_frame_equal(research.pipeline.read(query), before)
@@ -216,12 +217,13 @@ def test_bad_intraday_coverage_aborts_before_strategy_execution(tmp_path, interv
     research = Research(tmp_path / "data", tmp_path / "runs")
     research.pipeline.ingest_frame(DataRequest("AAPL", stamp(1), stamp(4), timeframe=interval), frame)
 
-    class Spy(Strategy):
+    class Spy(EveryBar):
         name, lookback, config, calls = "spy", 2, {}, []
+        win_percentage = 1.001
 
-        def target_weight(self, history):
+        def entry_signal(self, history):
             self.calls.append(history.height)
-            return 1.0
+            return True
 
     with pytest.raises(PreflightError) as error:
         research.backtest(["AAPL", "MSFT"], strategies=[Spy()], start=start, end=end, timeframe=interval)
@@ -234,7 +236,7 @@ def test_interval_selection_never_substitutes_other_local_bars(tmp_path):
     research = Research(tmp_path / "data", tmp_path / "runs")
     research.pipeline.ingest_frame(DataRequest("AAPL", stamp(1), stamp(4), timeframe="1h"), source_frame("1h"))
     with pytest.raises(PreflightError) as error:
-        research.backtest(["AAPL"], strategies=[Momentum(1)], start=stamp(3), end=stamp(4), timeframe="15m")
+        research.backtest(["AAPL"], strategies=[rising("15m")], start=stamp(3), end=stamp(4), timeframe="15m")
     assert error.value.report.issues[0].code == "no_data"
 
 
@@ -242,7 +244,7 @@ def test_thirty_minute_local_raw_data_can_be_backtested_without_yahoo_fetch(tmp_
     research = Research(tmp_path / "data", tmp_path / "runs")
     research.pipeline.ingest_frame(DataRequest("AAPL", stamp(1), stamp(4), timeframe="30m", provider="custom"),
                                    source_frame("30m"))
-    run = research.backtest(["AAPL"], strategies=[Momentum(1)], start=stamp(3), end=stamp(4),
+    run = research.backtest(["AAPL"], strategies=[rising("30m")], start=stamp(3), end=stamp(4),
                             timeframe="30m", provider="custom")
     assert run.manifest["timeframe"] == "30m"
     assert run.results[0].equity.height == 8
@@ -266,17 +268,18 @@ def test_strategy_only_sees_bars_completed_before_each_execution(tmp_path, inter
     research.pipeline.ingest_frame(DataRequest("AAPL", stamp(1), stamp(4), timeframe=interval), frame)
     duration = timedelta(minutes=dict(INTERVALS)[interval])
 
-    class Spy(Strategy):
+    class Spy(EveryBar):
         name, lookback, config, calls = "spy", 2, {}, []
+        win_percentage = 1.001
 
-        def target_weight(self, history):
+        def entry_signal(self, history):
             execution_time = stamp(3, 13, 30) + len(self.calls) * duration
             assert history["timestamp"][-1] < execution_time
             self.calls.append(history["timestamp"][-1])
             # Deliberately mutate the supplied view. Engine inputs/storage must
             # still retain their original numeric values.
             history.replace_column(history.get_column_index("open"), pl.Series("open", [1.] * history.height))
-            return 1.
+            return True
 
     result = research.backtest(["AAPL"], strategies=[Spy()], start=stamp(3), end=stamp(4), timeframe=interval)
     assert len(Spy.calls) == 210 // dict(INTERVALS)[interval]
@@ -308,15 +311,14 @@ def test_dashboard_fetch_to_local_backtest_preserves_selected_interval(tmp_path,
     before = research.pipeline.read_dataset(stored.dataset_id)
 
     view.sidebar.radio[0].set_value("Backtest").run()
-    assert set(view.selectbox(key="backtest-timeframe").options) == set(BACKTEST_TIMEFRAMES)
-    view.selectbox(key="backtest-timeframe").set_value(interval).run()
+    from dashboard_files import library
+    library(view, interval)
+    assert any(f"Execution interval · {interval}" in item.value for item in view.caption)
     view.date_input(key="backtest-start").set_value(stamp(3).date())
     view.date_input(key="backtest-end").set_value(stamp(4 if interval == "1d" else 3).date())
     if interval != "1d":
         view.time_input(key="backtest-start-time").set_value(time(13, 30))
         view.time_input(key="backtest-end-time").set_value(time(17))
-    next(item for item in view.number_input if item.label == "Fast moving average (bars)").set_value(1)
-    next(item for item in view.number_input if item.label == "Slow moving average (bars)").set_value(2)
     next(button for button in view.button if button.label == "Validate all data and run").click().run(timeout=30)
     assert not view.exception
     assert not view.error

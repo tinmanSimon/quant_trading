@@ -1,5 +1,6 @@
 """Invocation-local coverage and source-basis checks."""
 
+from datetime import UTC, date, datetime, time
 from zoneinfo import ZoneInfo
 
 from ....corporate_actions.models import SUPPORTED_TYPES
@@ -9,31 +10,45 @@ from ....exceptions import ProcessingError
 EXCHANGE_ZONE = ZoneInfo("America/New_York")
 
 
-def relevant_events(snapshot, symbol, earliest):
-    return tuple(event for event in snapshot.events
-                 if event.symbol == symbol and event.status != "cancelled"
-                 and earliest < event.effective_at
+def action_date(timestamp: datetime, timestamp_convention: str) -> date:
+    """A daily UTC label already names its session, unlike an intraday bar start."""
+    zone = UTC if timestamp_convention == "session_date" else EXCHANGE_ZONE
+    return timestamp.astimezone(zone).date()
+
+
+def event_boundary(event, timestamp_convention):
+    """Express an ex-date boundary in the same coordinates as the bar keys."""
+    if timestamp_convention == "session_date":
+        return datetime.combine(event.effective_at.astimezone(EXCHANGE_ZONE).date(), time.min, UTC)
+    return event.effective_at.astimezone(UTC)
+
+
+def relevant_events(snapshot, symbol, earliest, timestamp_convention):
+    return tuple(event for event in snapshot.events_for(symbol)
+                 if event.status != "cancelled"
+                 and earliest < event_boundary(event, timestamp_convention)
                  and event.effective_at.astimezone(EXCHANGE_ZONE).date() <= snapshot.reference_date)
 
 
-def validate_symbol(snapshot, symbol, earliest, latest, source_basis):
-    first_date = earliest.astimezone(EXCHANGE_ZONE).date()
-    last_date = latest.astimezone(EXCHANGE_ZONE).date()
+def validate_symbol(snapshot, symbol, earliest, latest, contract):
+    first_date = action_date(earliest, contract.timestamp_convention)
+    last_date = action_date(latest, contract.timestamp_convention)
     if last_date > snapshot.reference_date:
         raise ProcessingError(f"{symbol}: input contains bars after the adjustment reference date.")
-    coverage = [item for item in snapshot.coverage if item.symbol == symbol]
-    if len(coverage) != 1:
+    coverage = snapshot.coverage_for(symbol)
+    if coverage is None:
         raise ProcessingError(f"{symbol}: exactly one corporate-action coverage record is required.")
-    coverage = coverage[0]
     if coverage.status != "complete" or coverage.start > first_date or coverage.end < snapshot.reference_date:
+        detail = f" {coverage.details}" if coverage.status != "complete" and coverage.details else ""
         raise ProcessingError(
-            f"{symbol}: complete event coverage is required from {first_date} through {snapshot.reference_date}."
+            f"{symbol}: complete event coverage is required from {first_date} through {snapshot.reference_date}.{detail}"
         )
-    if coverage.source_basis not in ("unknown", "unadjusted") or (source_basis == "unknown" and coverage.source_basis != "unadjusted"):
+    if (coverage.source_basis not in ("unknown", "unadjusted")
+            or contract.source_basis == "unknown" and coverage.source_basis != "unadjusted"):
         raise ProcessingError(f"{symbol}: verify the source price and volume basis as unadjusted before adjusting.")
     if not coverage.security_id:
         raise ProcessingError(f"{symbol}: verified security_id mapping is required in event coverage.")
-    events = relevant_events(snapshot, symbol, earliest)
+    events = relevant_events(snapshot, symbol, earliest, contract.timestamp_convention)
     seen = set()
     for event in events:
         if event.security_id != coverage.security_id:

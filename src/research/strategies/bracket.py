@@ -47,9 +47,3 @@ class BracketStrategy(Strategy):
         interface, whose default never requests a short entry.
         """
         return None
-
-    def target_weight(self, history: pl.DataFrame) -> float:
-        raise ValueError(
-            "Bracket strategies require shared portfolio execution; "
-            "they do not provide target allocations."
-        )

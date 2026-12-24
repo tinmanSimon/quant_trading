@@ -7,9 +7,9 @@ import pytest
 
 from research import ResearchError
 from research.backtesting import ExecutionSettings
-from research.strategies import MovingAverageCross
+from research import UnifiedStrategy
 from test_portfolio_backtest import BASE, Signals, bars, buys, run
-from test_initial_split import EveryBar, research
+from backtest_helpers import EveryBar, research
 
 
 def slots(frames, signals, **settings):
@@ -87,8 +87,8 @@ def test_api_persists_slot_mode_and_rejects_non_bracket_strategies(research, cap
                               initial_available_holdings=capacity + 1, **kwargs)
     with pytest.raises(ResearchError, match="different"):
         research.compare_runs([saved.run_id, other.run_id])
-    with pytest.raises(ValueError, match="requires stop/target"):
-        research.backtest(["A"], strategies=[MovingAverageCross(1, 2)], allocation_mode="holding_slots", **kwargs)
+    with pytest.raises(ValueError, match="own capital allocation"):
+        research.backtest(["A"], strategies=[UnifiedStrategy(mode="portfolio")], allocation_mode="holding_slots", **kwargs)
 
 
 def test_dashboard_runs_and_remembers_slot_allocation(research, monkeypatch):
@@ -97,8 +97,9 @@ def test_dashboard_runs_and_remembers_slot_allocation(research, monkeypatch):
     app.radio(key="backtest-allocation-mode").set_value("holding_slots").run()
     assert app.number_input(key="backtest-holding-slots").value == 25
     app.number_input(key="backtest-holding-slots").set_value(7).run()
-    assert app.number_input(key="backtest-max-workers").disabled
-    next(f for f in app.multiselect if f.label == "Strategies").set_value([(EveryBar.name, "1")])
+    assert not any(f.label == "Parallel workers" for f in app.number_input)
+    app.radio(key="backtest-strategy-source").set_value("registered").run()
+    app.selectbox(key="backtest-registered").set_value((EveryBar.name, "1"))
     app.multiselect(key="backtest-tickers").set_value(["A", "B"])
     app.date_input(key="backtest-start").set_value(datetime(2024, 1, 3).date())
     app.date_input(key="backtest-end").set_value(datetime(2024, 1, 6).date())

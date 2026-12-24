@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
+from threading import Barrier, Event
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
@@ -76,8 +79,9 @@ def success(call, *, paginate=False):
 @pytest.fixture
 def transport(monkeypatch):
     result = Transport()
-    monkeypatch.setattr(massive.clock, "monotonic", lambda: result.now)
-    monkeypatch.setattr(massive.clock, "sleep", result.sleep)
+    monkeypatch.setattr(massive, "clock", SimpleNamespace(monotonic=lambda: result.now, sleep=result.sleep))
+    # Batch cancellation uses Event.wait instead of time.sleep.
+    monkeypatch.setattr(MassiveProvider, "_pause", lambda self, delay: result.sleep(delay))
     monkeypatch.setattr(requests.Session, "get", lambda session, url, **kw: result.get(url, **kw))
     monkeypatch.delenv("MASSIVE_API_KEY", raising=False)
     return result
@@ -160,7 +164,7 @@ def test_batch_paces_across_failed_tickers_without_mutating_registered_configura
     pipeline = DataPipeline(tmp_path / "data", providers=registry)
     transport.pending = [(0, success), (0, Response({}, status=503)), (0, success)]
     kwargs = dict(start=request_data.start, end=request_data.end, timeframe="1h", provider="massive",
-                  massive_request_interval_seconds=13)
+                  massive_request_interval_seconds=13, massive_workers=1)
     if entrypoint == "pipeline":
         report = pipeline.fetch_many(["AAPL", "BAD", "MSFT"], **kwargs)
     else:
@@ -221,7 +225,8 @@ def test_exhausted_rate_limit_wait_is_retained_for_the_next_ticker(transport, re
     pipeline = DataPipeline(tmp_path / "data", providers=ProviderRegistry({"massive": provider}))
     transport.pending = [(0, Response({}, status=429)), (0, Response({}, status=429)), (0, success)]
     report = pipeline.fetch_many(["BAD", "MSFT"], start=request_data.start, end=request_data.end,
-                                 timeframe="1h", provider="massive", massive_request_interval_seconds=13)
+                                 timeframe="1h", provider="massive", massive_request_interval_seconds=13,
+                                 massive_workers=1)
     assert [outcome.status for outcome in report.outcomes] == ["failed", "saved"]
     assert [call["at"] for call in transport.calls] == [0, 60, 120]
     assert len(pipeline.list_datasets()) == 1
@@ -247,3 +252,143 @@ def test_massive_option_cannot_be_silently_ignored_by_other_providers(transport,
         pipeline.fetch_many(["AAPL"], start=request_data.start, end=request_data.end,
                             provider="yahoo", massive_request_interval_seconds=value)
     assert transport.calls == []
+
+
+def test_waiting_worker_rechecks_429_from_inflight_request(monkeypatch, request_data):
+    # A worker has already started waiting for its normal slot when the first
+    # request hits a rate limit. It must observe the extended cooldown.
+    now = 0.
+    monkeypatch.setattr(massive, "clock", SimpleNamespace(monotonic=lambda: now))
+    provider = MassiveProvider(api_key=SECRET, request_interval_seconds=13, max_retries=0)
+    started, waiting, released = Event(), Event(), Event()
+    starts, sleeps = [], []
+
+    def get(session, url, **kwargs):
+        starts.append(now)
+        if "AAPL" in url:
+            started.set()
+            assert waiting.wait(3)
+            return Response({}, status=429, headers={"Retry-After": "60"})
+        return success({"url": url})
+
+    def pause(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        waiting.set()
+        assert released.wait(3)
+        now += seconds
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(provider, "_pause", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(provider.fetch, request_data)
+        assert started.wait(3)
+        second = pool.submit(provider.fetch, replace(request_data, symbol="MSFT"))
+        try:
+            with pytest.raises(ProviderError, match="rate limit"):
+                first.result(timeout=3)
+        finally:
+            released.set()
+        assert second.result(timeout=3).height == 1
+    assert sleeps == [13., 47.]
+    assert starts == [0., 60.]
+
+
+def test_simultaneous_waiters_claim_distinct_request_slots(monkeypatch, request_data):
+    now = 0.
+    monkeypatch.setattr(massive, "clock", SimpleNamespace(monotonic=lambda: now))
+    provider = MassiveProvider(api_key=SECRET, request_interval_seconds=13)
+    provider._defer_request(13)
+    starts = []
+    first_started = Event()
+
+    def get(session, url, **kwargs):
+        starts.append(now)
+        first_started.set()
+        return success({"url": url})
+
+    def advance():
+        nonlocal now
+        now = 13.
+
+    ready = Barrier(2, action=advance, timeout=3)
+
+    def pause(seconds):
+        nonlocal now
+        assert seconds == 13
+        if not now:
+            ready.wait()
+        else:
+            assert first_started.wait(3)
+            now += seconds
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(provider, "_pause", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(provider.fetch, [request_data, replace(request_data, symbol="MSFT")]))
+    assert all(frame.height == 1 for frame in outcomes)
+    assert starts == [13., 26.]
+
+
+def test_cancel_interrupts_cooldown_and_prevents_more_http(request_data):
+    provider = MassiveProvider(api_key=SECRET)
+    waiting = Event()
+
+    class Cancel(Event):
+        def wait(self, timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+
+    provider.cancel_event = Cancel()
+    provider._defer_request(60)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(provider.fetch, request_data)
+        try:
+            assert waiting.wait(3)
+        finally:
+            provider.cancel_event.set()
+        with pytest.raises(CancelledError):
+            first.result(timeout=3)
+        with pytest.raises(CancelledError):
+            provider.fetch(request_data)
+
+
+def test_progress_observer_counts_each_http_response_once(transport, request_data):
+    provider = MassiveProvider(api_key=SECRET)
+    sizes = []
+
+    def notify(size):
+        sizes.append(size)
+        raise ValueError("An observer error must not trigger extra requests")
+
+    def page(call):
+        response = success(call, paginate=True)
+        response.content = response.text.encode()
+        response.raw = SimpleNamespace(tell=lambda: 27)
+        return response
+
+    def last(call):
+        response = success(call)
+        response.content = b"decoded"
+        return response
+
+    provider.on_response = notify
+    transport.pending = [
+        (0, requests.Timeout()),
+        (0, Response({}, status=429, headers={"Content-Length": "23", "Retry-After": "0"})),
+        (0, page),
+        (0, last),
+    ]
+    assert provider.fetch(request_data).height == 1
+    assert sizes == [23, 27, len(b"decoded")]
+    assert len(transport.calls) == 4
+
+
+def test_cancel_stops_pagination(transport, request_data):
+    provider = MassiveProvider(api_key=SECRET)
+    provider.cancel_event = Event()
+    provider.on_response = lambda size: provider.cancel_event.set()
+    transport.pending = [(0, lambda call: success(call, paginate=True))]
+    with pytest.raises(CancelledError):
+        provider.fetch(request_data)
+    assert len(transport.calls) == 1

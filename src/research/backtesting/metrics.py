@@ -1,12 +1,25 @@
 """Metrics use the initial cash baseline, including all entry costs."""
 
+from dataclasses import dataclass
 from decimal import Decimal, localcontext
 import math
 
 import polars as pl
 
 
-def calculate_metrics(equity: pl.DataFrame, trades: pl.DataFrame) -> dict:
+@dataclass
+class TradeTotals:
+    """Accumulate each fill under the ledger's 800-digit decimal context."""
+
+    count: int = 0
+    fees: Decimal = Decimal(0)
+
+    def add(self, trade):
+        self.count += 1
+        self.fees += Decimal(trade["fees_exact"])
+
+
+def calculate_metrics(equity: pl.DataFrame, trades: pl.DataFrame | TradeTotals) -> dict:
     with localcontext() as context:
         context.prec = 800
         values = [Decimal(value) for value in equity["equity_exact"]]
@@ -16,14 +29,18 @@ def calculate_metrics(equity: pl.DataFrame, trades: pl.DataFrame) -> dict:
         for value in values:
             peak = max(peak, value)
             drawdown = max(drawdown, (peak - value) / peak)
-        fees = sum((Decimal(value) for value in trades["fees_exact"]), Decimal(0))
+        if isinstance(trades, TradeTotals):
+            fees, count = trades.fees, trades.count
+        else:
+            fees = sum((Decimal(value) for value in trades["fees_exact"]), Decimal(0))
+            count = trades.height
         result = {
             "initial_cash": float(initial),
             "final_equity": float(final),
             "final_equity_exact": str(final),
             "total_return": float(final / initial - 1),
             "max_drawdown": float(drawdown),
-            "trade_count": trades.height,
+            "trade_count": count,
             "total_fees": float(fees),
             "total_fees_exact": str(fees),
             "open_shares": equity["holdings"][-1],

@@ -13,7 +13,7 @@ from data_pipeline.processing import ScalePrices
 from research import Research, ResearchError
 from research.backtesting import BacktestResult, ExecutionSettings
 from research.runs import comparison_identity, load_run, save_run
-from research.strategies import MovingAverageCross, builtin_registry
+from research.strategies import builtin_registry
 from research.strategies.bracket import BracketStrategy
 
 
@@ -52,21 +52,26 @@ def _run(research, strategies=None):
                              start=_date(5), end=_date(10), settings=ExecutionSettings(initial_cash=1000))
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_shared_strategy_runs_once_and_retains_roundtrip_details(research, mixed):
-    strategies = [EntryEveryBar()]
-    if mixed:
-        strategies.insert(0, MovingAverageCross(1, 2))
-    run = _run(research, strategies)
-    assert len(run.results) == (3 if mixed else 1)
+def test_identical_strategies_get_separate_accounts_and_share_rank(research):
+    run = _run(research, [EntryEveryBar(), EntryEveryBar()])
+    first, second = run.results
+    assert first is not second
+    assert first.equity.equals(second.equity)
+    assert first.equity["equity"][0] == 1000
+    assert run.comparison["rank"].to_list() == [1, 1]
+    assert run.comparison["strategy"].n_unique() == 2
+
+
+def test_shared_strategy_runs_once_and_retains_roundtrip_details(research):
+    run = _run(research)
+    assert len(run.results) == 1
     portfolio = next(result for result in run.results if result.symbol == "PORTFOLIO")
     assert portfolio.metadata["tickers"] == ["AAPL", "MSFT"]
     assert portfolio.metrics["initial_cash"] == 1000
     assert portfolio.metadata["layer"] == "raw"
     assert portfolio.completed_trades["symbol"].unique().to_list() == ["AAPL"]
     assert portfolio.open_positions["symbol"].to_list() == ["MSFT"]
-    assert run.manifest["account_mode"] == ("mixed_independent_and_shared_usd_accounts" if mixed
-                                             else "shared_long_only_usd_portfolios")
+    assert run.manifest["account_mode"] == "shared_long_only_usd_portfolios"
     restored = research.load_run(run.run_id)
     assert restored.comparison.equals(run.comparison)
     for before, after in zip(run.results, restored.results):
@@ -140,27 +145,27 @@ def test_dashboard_shows_shared_cash_outcomes_and_position_details(research, mon
     assert any("one shared cash account" in caption.value for caption in app.caption)
     assert {metric.label for metric in app.metric} == {
         "Wins", "Losses", "Inconclusive stops", "Realized P&L", "Unrealized P&L", "Total P&L",
+        "Account change (%)",
     }
+    change = run.results[0].metrics["total_pnl"] / float(run.results[0].settings.initial_cash)
+    assert next(m.value for m in app.metric if m.label == "Account change (%)") == f"{change:+.2%}"
     assert any("Completed trades" in item.value for item in app.markdown)
     assert any("Open positions" in item.value for item in app.markdown)
 
 
-def test_dashboard_reports_unsupported_weighted_bracket_without_crashing(research, monkeypatch):
-    import dashboard.app as dashboard
-
-    monkeypatch.setattr(dashboard, "Research", lambda **kwargs: research)
-    app = AppTest.from_string("from dashboard.app import main\nmain()").run()
-    app.sidebar.radio[0].set_value("Backtest").run()
-    next(field for field in app.multiselect if field.label == "Strategies").set_value(
-        [("moving_average_cross", "1"), (EntryEveryBar.name, "1")]
-    ).run()
+def test_dashboard_runs_one_strategy_at_a_time(research, monkeypatch):
+    from test_dashboard_processed_backtest import _open
+    app = _open(monkeypatch, research)
+    assert not any(item.label == "Strategies" for item in app.multiselect)
+    assert not any(item.label == "Also test a weighted combination" for item in app.checkbox)
+    app.radio(key="backtest-strategy-source").set_value("registered").run()
+    app.selectbox(key="backtest-registered").set_value((EntryEveryBar.name, "1")).run()
     app.date_input(key="backtest-start").set_value(_date(5).date())
     app.date_input(key="backtest-end").set_value(_date(10).date())
-    next(field for field in app.checkbox if field.label == "Also test a weighted combination").check().run()
-    next(button for button in app.button if button.label == "Validate all data and run").click().run()
-    assert not app.exception
-    assert any("Backtest aborted:" in item.value and "bracket" in item.value.lower() for item in app.error)
-    assert research.list_runs() == []
+    app.button(key="backtest-submit").click().run()
+    assert not app.exception and not app.error
+    result, = app.session_state["backtest-run"].results
+    assert result.strategy_spec["name"] == EntryEveryBar.name
 
 
 def test_large_mixed_comparison_keeps_portfolio_outcome_metrics():

@@ -12,14 +12,14 @@ from streamlit.testing.v1 import AppTest
 
 from data_pipeline import DataRequest
 from research import Research
-from research.strategies import PrivateStrategyError, StrategyRegistry, load_registry
+from research.strategies import PrivateStrategyError, StrategyRegistry, UnifiedStrategy, load_registry
 from research.strategies import loader
 
 
 STRATEGY_SOURCE = '''
-from research.strategies import Strategy
+from research.strategies import StrategyTemplate, UnifiedStrategy
 
-class Personal(Strategy):
+class Personal(StrategyTemplate):
     name, version = "personal", "1"
 
     def __init__(self, window=2, target=0.5, enabled=True, mode="long", note="", details=None):
@@ -32,8 +32,20 @@ class Personal(Strategy):
     def config(self):
         return dict(self.options)
 
-    def target_weight(self, history):
-        return self.options["target"] if self.options["enabled"] else 0.0
+    def build(self, timeframe):
+        active = self.options["enabled"] and self.options["mode"] == "long"
+        return UnifiedStrategy(
+            execution_timeframe=timeframe,
+            factors=[dict(id="average", name="sma", lookback=self.lookback),
+                     dict(id="volume", name="average_volume", lookback=self.lookback)],
+            rules=[
+                dict(name="leaders", role="filter", condition=dict(
+                    op="top_n", value=1, weights=[dict(factor="average", weight=3),
+                                                  dict(factor="volume", weight=7)])),
+                dict(name="buy", role="entry", depends_on=["leaders"], condition=dict(
+                    op="gt" if active else "lt", factor="average", value=self.options["target"] if active else 0.)),
+            ],
+        )
 '''
 
 REGISTER_SOURCE = '''
@@ -44,7 +56,7 @@ def register_strategies(registry):
         label="Personal test", default_config={"window": 2, "target": 0.5, "enabled": True, "mode": "long", "note": ""},
         parameters={
             "window": {"type": "integer", "minimum": 1, "label": "History bars"},
-            "target": {"type": "number", "minimum": 0, "maximum": 1, "label": "Allocation"},
+            "target": {"type": "number", "minimum": 0, "maximum": 1, "label": "Threshold"},
             "enabled": {"type": "boolean", "label": "Enabled"},
             "mode": {"type": "string", "choices": ["long", "cash"], "label": "Mode"},
             "note": {"type": "string", "label": "Note"},
@@ -78,8 +90,7 @@ def seed(research):
 
 
 def test_absent_private_package_keeps_builtins(tmp_path):
-    assert [item.name for item in load_registry(project_dir=tmp_path).definitions()] == [
-        "moving_average_cross", "momentum", "weighted"]
+    assert [item.name for item in load_registry(project_dir=tmp_path).definitions()] == ["unified"]
 
 
 def test_private_relative_import_discovery_independent_of_cwd(private_project, tmp_path, monkeypatch):
@@ -107,7 +118,7 @@ def test_import_once_but_registries_are_independent(private_project):
     ('import nonexistent_private_dependency\n', "nonexistent_private_dependency"),
     ('def register_strategies(registry):\n    raise RuntimeError("broken hook")\n', "broken hook"),
     ('value = 1\n', "register_strategies"),
-    ('def register_strategies(registry):\n    registry.register("momentum", "1", lambda config: None)\n', "already registered"),
+    ('def register_strategies(registry):\n    registry.register("unified", "1", lambda config: None)\n', "already registered"),
 ])
 def test_present_broken_private_package_is_not_silently_ignored(private_project, source, message):
     (private_project / "private_strategies/register.py").write_text(source)
@@ -171,11 +182,14 @@ def test_invalid_metadata_never_registers_a_partial_entry(kwargs):
     assert registry.definitions() == ()
 
 
-def test_weighted_strategy_can_construct_private_children(private_project):
+def test_private_template_builds_a_shared_weighted_factor_graph(private_project):
     registry = load_registry()
-    composite = registry.load({"name": "weighted", "version": "1", "config": {
-        "strategies": [spec({"target": 1.}), spec({"target": 0.})], "weights": [0.3, 0.7]}})
-    assert composite.target_weight(pl.DataFrame({"close": [1., 2.]})) == 0.3
+    graph = registry.load(spec({"window": 3})).build("15m")
+    assert isinstance(graph, UnifiedStrategy)
+    assert graph.lookbacks == {"15m": 3}
+    screen, buy = graph.rules
+    assert [f["weight"] for f in screen["condition"]["weights"]] == [3, 7]
+    assert buy["depends_on"] == [screen["name"]]
 
 
 def test_real_cli_loads_private_strategy_and_saved_run_needs_no_import(private_project, tmp_path, monkeypatch, capsys):
@@ -198,64 +212,72 @@ def test_real_cli_loads_private_strategy_and_saved_run_needs_no_import(private_p
     fresh = Research(app.pipeline.store.data_dir, app.runs_dir)
     saved = fresh.load_run(fresh.list_runs()[0]["run_id"])
     assert saved.results[0].strategy_spec["name"] == "personal"
+    assert saved.manifest["graph"]["name"] == "unified"
+    assert saved.manifest["graph"]["config"]["execution_timeframe"] == "1d"
     assert saved.results[0].trades.height > 0
     assert all(path.name in {"manifest.json", "manifest.sha256"} or path.suffix == ".parquet" for path in saved.path.iterdir())
 
 
-def test_dashboard_discovers_configures_combines_and_runs_private_strategy(private_project, tmp_path, monkeypatch):
+def test_dashboard_discovers_and_runs_registered_private_strategy(private_project, tmp_path, monkeypatch):
     import dashboard.app as dashboard
     research = Research(tmp_path / "data", tmp_path / "runs")
     seed(research)
     monkeypatch.setattr(dashboard, "Research", lambda **kwargs: research)
     view = AppTest.from_string("from dashboard.app import main\nmain()").run()
     view.sidebar.radio[0].set_value("Backtest").run()
-    selection = next(item for item in view.multiselect if item.label == "Strategies")
+    view.radio(key="backtest-strategy-source").set_value("registered").run()
+    selection = view.selectbox(key="backtest-registered")
     assert any("Personal test" in option for option in selection.options)
-    selection.set_value([("personal", "1"), ("momentum", "1")]).run()
-    next(item for item in view.number_input if item.label == "Momentum lookback (bars)").set_value(1)
-    next(item for item in view.number_input if item.label == "Allocation").set_value(0.25)
-    next(item for item in view.text_input if item.label == "Note").set_value("custom parameters")
-    next(item for item in view.checkbox if item.label == "Also test a weighted combination").check().run()
+    selection.set_value(("personal", "1")).run()
+    assert not any(item.label == "Threshold" for item in view.number_input)
     next(item for item in view.date_input if item.label.startswith("Start date")).set_value(date(2024, 1, 5))
     next(item for item in view.date_input if item.label.startswith("End date")).set_value(date(2024, 1, 10))
     next(item for item in view.button if item.label == "Validate all data and run").click().run(timeout=20)
     assert not view.exception
     assert not view.error
     run = research.load_run(research.list_runs()[0]["run_id"])
-    assert len(run.results) == 3
-    personal = next(item for item in run.results if item.strategy_spec["name"] == "personal")
-    assert personal.strategy_spec["config"]["target"] == 0.25
-    assert personal.strategy_spec["config"]["note"] == "custom parameters"
-    assert run.results[-1].strategy_spec["config"]["weights"] == [0.5, 0.5]
+    personal, = run.results
+    assert personal.strategy_spec["name"] == "personal"
+    assert personal.strategy_spec["config"]["target"] == 0.5
+    assert personal.strategy_spec["config"]["note"] == ""
+    assert run.manifest["graph"]["config"]["rules"][1]["condition"]["value"] == 0.5
 
 
-def test_complex_json_controls_preserve_configuration_and_block_invalid_input(private_project):
+def test_registered_configuration_is_read_only(private_project, tmp_path, monkeypatch):
+    import dashboard.app as dashboard
     path = private_project / "private_strategies/register.py"
     path.write_text('from .implementation import Personal\ndef register_strategies(registry):\n'
                     '    registry.register("personal", "1", lambda config: Personal(**config), '
                     'default_config={"details": {"levels": [1, 2]}})\n')
-    view = AppTest.from_string('from research.strategies import load_registry\n'
-        'from dashboard.strategy_controls import strategy_specs\nimport streamlit as st\n'
-        'specs = strategy_specs(load_registry())\nst.session_state["specs"] = specs\n').run()
-    view.multiselect[0].set_value([("personal", "1")]).run()
-    assert json.loads(view.text_area[0].value) == {"details": {"levels": [1, 2]}}
-    view.text_area[0].set_value('{"details": {"levels": [3, 4]}, "window": 2}').run()
-    assert view.session_state["specs"][0]["config"]["details"] == {"levels": [3, 4]}
-    view.text_area[0].set_value("not json").run()
-    assert view.error
-    assert view.session_state["specs"] is None
-    assert not view.exception
+    research = Research(tmp_path / "data", tmp_path / "runs")
+    seed(research)
+    monkeypatch.setattr(dashboard, "Research", lambda **kwargs: research)
+    view = AppTest.from_string("from dashboard.app import main\nmain()").run()
+    view.sidebar.radio[0].set_value("Backtest").run()
+    view.radio(key="backtest-strategy-source").set_value("registered").run()
+    view.selectbox(key="backtest-registered").set_value(("personal", "1")).run()
+    assert json.loads(view.json[0].value)["details"] == {"levels": [1, 2]}
+    assert not view.text_area
+    assert not view.button(key="backtest-submit").disabled
+    view.date_input(key="backtest-start").set_value(date(2024, 1, 5))
+    view.date_input(key="backtest-end").set_value(date(2024, 1, 10))
+    view.button(key="backtest-submit").click().run(timeout=20)
+    assert not view.error and not view.exception
+    result, = research.load_run(research.list_runs()[0]["run_id"]).results
+    assert result.strategy_spec["config"]["details"] == {"levels": [1, 2]}
 
 
 def test_dashboard_reports_private_import_error(private_project, tmp_path, monkeypatch):
     import dashboard.app as dashboard
     (private_project / "private_strategies/register.py").write_text('raise RuntimeError("private dependency failed")\n')
     research = Research(tmp_path / "data", tmp_path / "runs")
+    seed(research)
     monkeypatch.setattr(dashboard, "Research", lambda **kwargs: research)
     view = AppTest.from_string("from dashboard.app import main\nmain()").run()
     assert not view.error  # Browsing data never imports strategy implementations.
     view.sidebar.radio[0].set_value("Backtest").run()
-    assert "private dependency failed" in view.error[0].value
+    assert any("private dependency failed" in w.value for w in view.warning)
+    assert not view.error and not view.button(key="backtest-submit").disabled
     assert research.list_runs() == []
 
 

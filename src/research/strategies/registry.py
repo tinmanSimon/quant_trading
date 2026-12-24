@@ -5,9 +5,7 @@ from typing import Callable
 
 from .base import Strategy, strategy_spec
 from .definitions import definition
-from .combine import WeightedStrategy
-from .momentum import Momentum
-from .moving_average import MovingAverageCross
+from .unified import UnifiedStrategy
 
 
 class StrategyRegistry:
@@ -53,25 +51,9 @@ class StrategyRegistry:
 
 def builtin_registry() -> StrategyRegistry:
     registry = StrategyRegistry()
-    registry.register("moving_average_cross", "1", lambda config: MovingAverageCross(**config),
-                      label="Moving-average crossover", default_config={"fast": 10, "slow": 30},
-                      parameters={"fast": {"type": "integer", "minimum": 1, "label": "Fast moving average (bars)"},
-                                  "slow": {"type": "integer", "minimum": 2, "label": "Slow moving average (bars)"}})
-    registry.register("momentum", "1", lambda config: Momentum(**config), label="Momentum",
-                      default_config={"lookback": 20},
-                      parameters={"lookback": {"type": "integer", "minimum": 1, "label": "Momentum lookback (bars)"}})
-
-    def weighted(config):
-        if set(config) != {"strategies", "weights"}:
-            raise ValueError("Weighted configuration requires strategies and weights.")
-        return WeightedStrategy([registry.load(spec) for spec in config["strategies"]], config["weights"])
-
-    registry.register("weighted", "1", weighted, label="Weighted combination",
-                      description="Nested strategy specifications and weights can also be edited as JSON.",
-                      default_config={"strategies": [
-                          {"name": "moving_average_cross", "version": "1", "config": {"fast": 10, "slow": 30}},
-                          {"name": "momentum", "version": "1", "config": {"lookback": 20}},
-                      ], "weights": [0.5, 0.5]})
+    registry.register(UnifiedStrategy.name, UnifiedStrategy.version, lambda config: UnifiedStrategy(**config),
+                      label="Alpha factors and rules", default_config=UnifiedStrategy().config,
+                      description="Use factor values for entry and exit signals or portfolio targets.")
     return registry
 
 

@@ -1,23 +1,31 @@
 """Research preflight, simulations and saved runs."""
 
-from dataclasses import replace
+from dataclasses import dataclass
+from copy import deepcopy
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
+from typing import NamedTuple
 
+import numpy as np
 import polars as pl
 
 from data_pipeline import DataPipeline
 
-from .backtesting import ExecutionSettings, run_backtest, run_portfolio_backtest
-from .backtesting.initial_split import run_initial_split_backtests, summarize_initial_split, validate_allocation_options
+from .backtesting import BacktestResult, ExecutionSettings, run_portfolio_backtest
+from .backtesting.compare import strategy_labels
+from .backtesting.engine import _PreflightFrames
 from .backtesting.portfolio import DEFAULT_HOLDING_SLOTS, validate_entry_percentage, validate_holding_slots
-from .datasets import normalize_tickers, prepare_snapshot
+from .batch import run_accounts
+from .checkpoints import account_writer, finish_account, publish, resume_key, workspace
 from .errors import PreflightError, ResearchError
 from .instruments import Instrument
-from .runs import ResearchRun, comparison_identity, list_runs, load_run, save_run
-from .strategies import StrategyRegistry, load_registry, load_strategy, strategy_spec
+from .multi_timeframe import combined_inputs, prepare_multi_snapshot
+from .runs import ResearchRun, _open_run, comparison_identity, list_runs, load_run, save_run
+from .strategies import StrategyRegistry, UnifiedStrategy, load_registry, load_strategy, strategy_spec
 from .strategies.bracket import BracketStrategy
+from .strategies.portfolio import PortfolioStrategy
+from .progress import report_progress
 
 
 def _engine_environment() -> dict:
@@ -32,11 +40,41 @@ def _engine_environment() -> dict:
     }
 
 
-_RETROSPECTIVE_EXCLUSION = {
-    "ticker": "PORTFOLIO", "code": "retrospective_ticker_exclusion",
-    "message": "Skipping problematic tickers removes them from the entire test using full-period data checks. "
-               "A later data problem can therefore change earlier portfolio decisions and introduce selection bias.",
-}
+class _Plan(NamedTuple):
+    worker: object
+    inputs: object
+    allocation: object
+    spec: dict
+
+
+@dataclass(frozen=True)
+class _SingleFeed:
+    execution_timeframe: str
+    lookbacks: dict[str, int]
+    mode: str
+    same_session_entries = False
+
+
+def _record_stale_positions(snapshot, result, manifest):
+    """Report unresolved marks without manufacturing a closing trade."""
+    stale = {}
+    for row in result.open_positions.iter_rows(named=True):
+        symbol = row["symbol"]
+        observed = snapshot.observed[symbol]
+        if observed[-1]:
+            continue
+        last = int(np.flatnonzero(observed)[-1])
+        stamp = snapshot.bars[symbol][last].close.isoformat()
+        age = len(observed) - last - 1
+        value = row["market_value"] if "market_value" in row else row["value"]
+        stale[symbol] = dict(last_close_time=stamp, age_bars=age, market_value=value,
+                             price=snapshot.frames[symbol]["close"][last])
+        manifest["warnings"].append({
+            "ticker": symbol, "code": "stale_valuation",
+            "message": f"Open position valued at {value:,.2f} USD using the last observed close "
+                       f"at {stamp}, {age} execution bars before the end.",
+        })
+    manifest["stale_positions"] = stale
 
 
 def _price_assumptions(manifest: dict) -> dict:
@@ -74,6 +112,7 @@ def _set_result_price_metadata(result, manifest: dict, assumptions: dict) -> Non
         result.metrics["return_basis"] = manifest["return_basis"]
     if manifest["layer"] == "processed":
         result.metadata["pipeline_id"] = manifest["pipeline_id"]
+        result.metadata["pipeline_ids"] = dict(manifest["pipeline_ids"])
 
 
 class Research:
@@ -94,228 +133,253 @@ class Research:
             self.strategies = load_registry()
         return self.strategies
 
-    def _strategies(self, strategies):
-        if isinstance(strategies, (str, bytes, dict)):
-            raise ResearchError("Supply a list of strategy objects or versioned specifications.")
-        loaded = [load_strategy(item, registry=self.strategy_registry) if isinstance(item, dict) else item
-                  for item in strategies]
-        if not loaded:
-            raise ResearchError("Supply at least one strategy.")
-        for item in loaded:
-            strategy_spec(item)
-        return loaded
+    def _plan(self, request, timeframe, portfolio_registry, *, isolate):
+        """Resolve the public specification before accessing a market dataset."""
+        from .strategies import StrategyTemplate
+        from .files import FileStrategy
+        from .timeframes import normalize_timeframe
 
-    def _snapshot(self, tickers, strategies, **kwargs):
-        return prepare_snapshot(self.pipeline, tickers=tickers,
-                                lookback=max(item.lookback for item in strategies),
-                                instruments=self.instruments, **kwargs)
+        if isinstance(request, dict):
+            request = load_strategy(request, registry=self.strategy_registry)
+        # File callbacks may share module globals even across distinct IDs.
+        # Declarative graph state is created inside each simulation. Bracket
+        # workers and portfolio hooks are copied by their respective engines.
+        if isolate and isinstance(request, FileStrategy):
+            request = request.fresh()
+        original = strategy_spec(request)
+        worker = request
+        if isinstance(request, FileStrategy):
+            worker = request.worker
+            if timeframe is not None and normalize_timeframe(timeframe) != request.execution_timeframe:
+                raise ResearchError(f"Choose {request.execution_timeframe} as the execution timeframe for this strategy.")
+            timeframe = request.execution_timeframe
+            if strategy_spec(worker) != original["config"]["worker"]:
+                raise ResearchError("Strategy definition changed after loading. Reload the files.")
+        if isinstance(request, StrategyTemplate):
+            worker = request.build(normalize_timeframe(timeframe or "1d"))
+            if not isinstance(worker, UnifiedStrategy):
+                raise TypeError("A strategy template must build a UnifiedStrategy.")
+        allocation = None
+        if isinstance(worker, UnifiedStrategy):
+            execution = worker.execution_timeframe
+            if timeframe is not None and normalize_timeframe(timeframe) != execution:
+                raise ResearchError(f"Choose {execution} as the execution timeframe for this strategy.")
+            if worker.mode == "portfolio":
+                from .backtesting.factor_engine import portfolio_configuration
+                allocation = portfolio_configuration(worker, portfolio_registry)
+            inputs = worker
+        elif isinstance(worker, (PortfolioStrategy, BracketStrategy)):
+            execution = normalize_timeframe(timeframe or "1d")
+            allowed = getattr(worker, "supported_timeframes", None)
+            if allowed is not None and execution not in allowed:
+                raise ValueError(f"Strategy {worker.name} supports timeframes: {', '.join(allowed)}.")
+            inputs = _SingleFeed(execution, {execution: worker.lookback},
+                                 "custom" if isinstance(worker, PortfolioStrategy) else "signals")
+        else:
+            raise ResearchError("Choose a registered rule graph, strategy template or portfolio hook.")
+        return _Plan(worker, inputs, allocation, original)
 
-    def preflight(self, tickers, *, strategies, start, end, timeframe="1d", provider="yahoo",
-                  calendar="XNYS", as_of=None, layer="raw", pipeline_id=None,
+    def _plans(self, strategies, timeframe, portfolio_registry):
+        if not isinstance(strategies, (list, tuple)) or not strategies:
+            raise ResearchError("Choose at least one strategy.")
+        plans = [self._plan(request, timeframe, portfolio_registry, isolate=len(strategies) > 1)
+                 for request in strategies]
+        return plans, combined_inputs([plan.inputs for plan in plans])
+
+    def _snapshot(self, tickers, inputs, **kwargs):
+        return prepare_multi_snapshot(self.pipeline, tickers=tickers, strategy=inputs,
+                                      timeframe=inputs.execution_timeframe, instruments=self.instruments, **kwargs)
+
+    def preflight(self, tickers, *, strategies, start, end, timeframe=None, provider="yahoo",
+                  calendar="XNYS", as_of=None, layer="raw", pipeline_id=None, pipeline_ids=None,
                   skip_initial_missing_bars=False, skip_problematic_tickers=False, trading_period="regular",
-                  research_mode="strict"):
-        workers = self._strategies(strategies)
+                  research_mode="strict", portfolio_registry=None, fill_isolated_intraday_bars=False,
+                  trade_valid_stretches=False):
+        """Check the same feeds and pipeline selections used by backtest."""
+        _, inputs = self._plans(strategies, timeframe, portfolio_registry)
         try:
-            return self._snapshot(tickers, workers, start=start, end=end, timeframe=timeframe,
-                                  provider=provider, calendar=calendar, as_of=as_of,
-                                  layer=layer, pipeline_id=pipeline_id, research_mode=research_mode,
+            return self._snapshot(tickers, inputs, start=start, end=end,
+                                  provider=provider, calendar=calendar, as_of=as_of, layer=layer,
+                                  pipeline_id=pipeline_id, pipeline_ids=pipeline_ids, research_mode=research_mode,
+                                  fill_isolated_intraday_bars=fill_isolated_intraday_bars,
+                                  trade_valid_stretches=trade_valid_stretches,
                                   skip_initial_missing_bars=skip_initial_missing_bars,
                                   skip_problematic_tickers=skip_problematic_tickers, trading_period=trading_period).report
         except PreflightError as exc:
             return exc.report
 
-    @staticmethod
-    def _factor_configuration(spec, factor_registry=None, portfolio_registry=None):
-        from .factors import FactorBacktestSpec, FactorRegistry, FactorSpec
-        from .portfolio import PortfolioRegistry, validate_schedule
-
-        if isinstance(spec, dict):
-            spec = FactorBacktestSpec.from_dict(spec)
-        if not isinstance(spec, FactorBacktestSpec):
-            raise TypeError("spec must be FactorBacktestSpec or its serialized dictionary.")
-        factor_registry = factor_registry if factor_registry is not None else FactorRegistry()
-        portfolio_registry = portfolio_registry if portfolio_registry is not None else PortfolioRegistry()
-        # Configuration errors must fail before reading historical data or
-        # running any factor/policy, including when no ticker passes preflight.
-        for factor in spec.factors:
-            factor_registry.load(factor)
-        portfolio_registry.load(spec.portfolio)
-        if spec.portfolio.name == "inverse_volatility":
-            column = spec.portfolio.config.get("volatility_factor", "volatility")
-            if column not in {factor.name for factor in spec.factors}:
-                if (not isinstance(column, str) or not column.strip()
-                        or column in {"timestamp", "symbol", "score"} or column.startswith("__")):
-                    raise ValueError("volatility_factor must be a nonreserved factor column name.")
-                factor_registry.load(FactorSpec(
-                    "volatility", lookback=spec.portfolio.config.get("volatility_lookback", 20)))
-        validate_schedule(spec.schedule)
-        return spec, factor_registry, portfolio_registry
-
-    def _factor_snapshot(self, tickers, spec, **kwargs):
-        symbols = normalize_tickers(tickers, provider=kwargs["provider"], start=kwargs["start"],
-                                    end=kwargs["end"], timeframe=kwargs["timeframe"])
-        calendar = kwargs["calendar"]
-        for symbol in symbols:
-            instrument = self.instruments.get(symbol, Instrument(symbol, calendar))
-            if instrument.calendar != calendar:
-                raise ResearchError("Factor portfolios require one common exchange calendar; "
-                                    f"{symbol} uses {instrument.calendar}, but this run uses {calendar}.")
-        return prepare_snapshot(self.pipeline, tickers=symbols, lookback=spec.lookback,
-                                instruments=self.instruments, **kwargs)
-
-    def factor_preflight(self, tickers, *, spec, start, end, timeframe="1d", provider="yahoo",
-                         calendar="XNYS", as_of=None, layer="raw", pipeline_id=None,
-                         skip_initial_missing_bars=False, skip_problematic_tickers=False,
-                         trading_period="regular", factor_registry=None, portfolio_registry=None,
-                         research_mode="strict"):
-        """Validate a factor experiment against pinned local, completed bars.
-
-        No factors or portfolio decisions run during preflight. The optional
-        problematic-ticker filter uses the entire interval, so it is explicitly
-        reported as retrospective universe selection.
-        """
-        spec, _, _ = self._factor_configuration(spec, factor_registry, portfolio_registry)
-        try:
-            report = self._factor_snapshot(
-                tickers, spec, start=start, end=end, timeframe=timeframe, provider=provider,
-                calendar=calendar, as_of=as_of, layer=layer, pipeline_id=pipeline_id, research_mode=research_mode,
-                skip_initial_missing_bars=skip_initial_missing_bars,
-                skip_problematic_tickers=skip_problematic_tickers, trading_period=trading_period,
-            ).report
-        except PreflightError as exc:
-            report = exc.report
-        if skip_problematic_tickers:
-            report = replace(report, warnings=report.warnings + (dict(_RETROSPECTIVE_EXCLUSION),))
-        return report
-
-    def factor_backtest(self, tickers, *, spec, start, end, timeframe="1d", provider="yahoo",
-                        calendar="XNYS", as_of=None, settings: ExecutionSettings | None = None,
-                        layer="raw", pipeline_id=None, skip_initial_missing_bars=False,
-                        skip_problematic_tickers=False, trading_period="regular",
-                        factor_registry=None, portfolio_registry=None, research_mode="strict") -> ResearchRun:
-        """Run a long-only shared-account factor portfolio and save its audits.
-
-        Scores use completed bars and targets execute at a later bar's open.
-        Factor portfolios default to fractional shares with the established
-        $5 minimum purchase budget; explicit ExecutionSettings take precedence.
-        """
-        import exchange_calendars as xcals
-
-        from .backtesting.factor_engine import run_factor_backtest
-
-        spec, factor_registry, portfolio_registry = self._factor_configuration(
-            spec, factor_registry, portfolio_registry)
-        settings = settings if settings is not None else ExecutionSettings(fractional_shares=True)
-        if not isinstance(settings, ExecutionSettings):
-            raise TypeError("settings must be ExecutionSettings.")
-        snapshot = self._factor_snapshot(
-            tickers, spec, start=start, end=end, timeframe=timeframe, provider=provider,
-            calendar=calendar, as_of=as_of, layer=layer, pipeline_id=pipeline_id, research_mode=research_mode,
-            skip_initial_missing_bars=skip_initial_missing_bars,
-            skip_problematic_tickers=skip_problematic_tickers, trading_period=trading_period,
-        )
-        times_by_symbol = {
-            symbol: {bar.timestamp: (bar.open, bar.close) for bar in snapshot.bars[symbol]}
-            for symbol in snapshot.frames
-        }
-        result = run_factor_backtest(
-            snapshot.frames, spec, start=start, end=end, settings=settings,
-            bar_times=times_by_symbol, effective_starts=snapshot.effective_starts,
-            factor_registry=factor_registry, portfolio_registry=portfolio_registry,
-            session_timezone=str(xcals.get_calendar(calendar).tz),
-        )
-        serialized_spec = spec.to_dict()
-        assumptions = {
-            **_price_assumptions(snapshot.manifest),
-            "universe": "User-selected symbols, not a reconstructed point-in-time historical universe.",
-            "selection": ("Full-period problematic-ticker exclusions may introduce selection bias."
-                          if skip_problematic_tickers else "Strict complete-data preflight; no problematic-ticker exclusions."),
-        }
-        manifest = dict(snapshot.manifest)
-        manifest.update(
-            flow="factor", factor_spec=serialized_spec,
-            account_mode="shared_cash_long_only_factor", allocation_mode="factor_targets",
-            execution_settings=settings.to_dict(), assumptions=assumptions,
-            factor_execution={"sale_proceeds": spec.sale_proceeds, "funding": spec.funding,
-                              "unfilled_orders": "expire_after_intended_open"},
-            strategies=[result.strategy_spec], **_engine_environment(),
-        )
-        result.metadata["flow"] = "factor"
-        _set_result_price_metadata(result, manifest, assumptions)
-        if skip_problematic_tickers:
-            manifest["warnings"] = [*manifest.get("warnings", []), dict(_RETROSPECTIVE_EXCLUSION)]
-        return save_run(self.runs_dir, [result], manifest)
-
-    def backtest(self, tickers, *, strategies, start, end, timeframe="1d", provider="yahoo",
+    def backtest(self, tickers, *, strategies, start, end, timeframe=None, provider="yahoo",
                  calendar="XNYS", as_of=None, settings: ExecutionSettings | None = None,
-                 layer="raw", pipeline_id=None, allocation_mode="per_entry", max_workers=1,
+                 layer="raw", pipeline_id=None, pipeline_ids=None, allocation_mode="per_entry",
                  skip_initial_missing_bars=False, skip_problematic_tickers=False, trading_period="regular",
-                 entry_percentage=10, research_mode="strict", initial_available_holdings=DEFAULT_HOLDING_SLOTS) -> ResearchRun:
-        validate_allocation_options(allocation_mode, max_workers)
+                 entry_percentage=10, research_mode="strict", initial_available_holdings=DEFAULT_HOLDING_SLOTS,
+                 portfolio_registry=None, progress=None, fill_isolated_intraday_bars=False,
+                 trade_valid_stretches=False, workers=None, share_alphas=True, resume=True) -> ResearchRun:
+        """Verify the required data once, then simulate one account per strategy.
+
+        For processed data, choose a shared pipeline_id or supply pipeline_ids
+        mapping every timeframe used by the selected strategies to an exact ID.
+        Workers default to automatic sizing. Set workers=1 and share_alphas=False
+        for a sequential reference run without cross-account reuse. By default
+        an interrupted comparison resumes at completed account boundaries after
+        revalidating its inputs. Set resume=False for an independent attempt.
+        """
+        if workers is not None and (type(workers) is not int or workers < 1):
+            raise ResearchError("workers must be a positive integer or None.")
+        if type(share_alphas) is not bool:
+            raise ResearchError("share_alphas must be a boolean.")
+        if type(resume) is not bool:
+            raise ResearchError("resume must be a boolean.")
+        plans, inputs = self._plans(strategies, timeframe, portfolio_registry)
+        modes = {p.inputs.mode for p in plans}
+        if allocation_mode not in ("per_entry", "fixed_tenth", "holding_slots"):
+            raise ResearchError("Choose a shared allocation mode: per_entry, fixed_tenth or holding_slots.")
+        if "signals" not in modes and allocation_mode != "per_entry":
+            raise ValueError("Portfolio strategies own capital allocation. Use allocation_mode='per_entry'.")
         initial_available_holdings = validate_holding_slots(initial_available_holdings)
         entry_percentage = validate_entry_percentage(entry_percentage)
-        workers = self._strategies(strategies)
-        if allocation_mode in ("fixed_tenth", "holding_slots") and any(not isinstance(worker, BracketStrategy) for worker in workers):
-            raise ValueError("This capital allocation requires stop/target strategies with entry signals.")
-        settings = settings if settings is not None else ExecutionSettings()
+        if settings is None:
+            settings = ExecutionSettings(fractional_shares="portfolio" in modes)
         if not isinstance(settings, ExecutionSettings):
             raise TypeError("settings must be ExecutionSettings.")
-        # Finish checking EVERY requested instrument before evaluating any strategy.
-        snapshot = self._snapshot(tickers, workers, start=start, end=end, timeframe=timeframe,
-                                  provider=provider, calendar=calendar, as_of=as_of,
-                                  layer=layer, pipeline_id=pipeline_id, research_mode=research_mode,
+        if progress is not None and not callable(progress):
+            raise TypeError("progress must be callable.")
+        report_progress(progress, "validation")
+        snapshot = self._snapshot(tickers, inputs, start=start, end=end, provider=provider, calendar=calendar,
+                                  as_of=as_of, layer=layer, pipeline_id=pipeline_id, pipeline_ids=pipeline_ids,
+                                  research_mode=research_mode,
+                                  fill_isolated_intraday_bars=fill_isolated_intraday_bars,
+                                  trade_valid_stretches=trade_valid_stretches,
                                   skip_initial_missing_bars=skip_initial_missing_bars,
-                                  skip_problematic_tickers=skip_problematic_tickers, trading_period=trading_period)
-        results = []
-        portfolio_workers = [worker for worker in workers if isinstance(worker, BracketStrategy)]
-        independent_workers = [worker for worker in workers if not isinstance(worker, BracketStrategy)]
-        times_by_symbol = {
-            symbol: {bar.timestamp: (bar.open, bar.close) for bar in snapshot.bars[symbol]}
-            for symbol in snapshot.frames
-        }
-        effective_starts = snapshot.effective_starts
-        if allocation_mode == "initial_split":
-            results = run_initial_split_backtests(
-                snapshot.frames, workers, start=start, end=end, settings=settings,
-                bar_times=times_by_symbol, effective_starts=effective_starts, max_workers=max_workers,
-            )
+                                  skip_problematic_tickers=skip_problematic_tickers,
+                                  trading_period=trading_period, progress=progress)
+        report_progress(progress, "preparation")
+        specs = [plan.spec for plan in plans]
+        labels = strategy_labels(specs)
+        batch = len(plans) > 1
+
+        options = dict(start=start, end=end, settings=settings, portfolio_registry=portfolio_registry,
+                       allocation_mode=allocation_mode, entry_percentage=entry_percentage,
+                       initial_available_holdings=initial_available_holdings)
+        manifest = dict(snapshot.manifest, strategies=specs, execution_settings=settings.to_dict(),
+                        **_engine_environment())
+        if not batch and plans[0].inputs.mode == "custom":
+            # A user-owned execution hook may consume its own engine outputs.
+            result, details = self._simulate(plans[0], snapshot, **options, progress=progress)
+            manifest["warnings"] = [*manifest["warnings"], *details.pop("warnings")]
+            manifest.update(details)
+            report_progress(progress, "saving")
+            saved = save_run(self.runs_dir, [result], manifest)
         else:
-            for symbol, frame in snapshot.frames.items():
-                for worker in independent_workers:
-                    result = run_backtest(frame, worker, start=effective_starts.get(symbol, start), end=end,
-                                          settings=settings, bar_times=times_by_symbol[symbol])
-                    results.append(result)
-            for worker in portfolio_workers:
-                results.append(run_portfolio_backtest(
-                    snapshot.frames, worker, start=start, end=end,
-                    settings=settings, bar_times=times_by_symbol, effective_starts=effective_starts,
-                    allocation_mode=allocation_mode, entry_percentage=entry_percentage,
-                    initial_available_holdings=initial_available_holdings,
-                ))
-        assumptions = _price_assumptions(snapshot.manifest)
-        for result in results:
-            _set_result_price_metadata(result, snapshot.manifest, assumptions)
-        manifest = dict(snapshot.manifest)
-        manifest["assumptions"] = assumptions
-        manifest["allocation_mode"] = allocation_mode
-        if allocation_mode == "holding_slots":
-            manifest["initial_available_holdings"] = initial_available_holdings
-        if allocation_mode == "fixed_tenth":
-            manifest["entry_percentage"] = format(entry_percentage.normalize(), "f")
-        manifest["max_workers"] = max_workers if allocation_mode == "initial_split" else 1
-        if allocation_mode == "initial_split":
-            manifest["account_mode"] = "initial_capital_split_among_independent_ticker_accounts"
-            manifest["allocation_summary"] = summarize_initial_split(results)
-        elif portfolio_workers:
-            short_enabled = any(result.metadata.get("account_model", "").startswith("shared_cash_long_short")
-                                for result in results)
-            manifest["account_mode"] = ("mixed_independent_and_shared_usd_accounts" if independent_workers
-                                        else "shared_long_short_usd_portfolios" if short_enabled
-                                        else "shared_long_only_usd_portfolios")
-        manifest["execution_settings"] = settings.to_dict()
-        manifest["strategies"] = [strategy_spec(worker) for worker in workers]
-        manifest.update(_engine_environment())
-        return save_run(self.runs_dir, results, manifest)
+            key = (resume_key(manifest, plans, options, as_of=as_of, share_alphas=share_alphas)
+                   if batch and resume else None)
+            with workspace(self.runs_dir, key) as work:
+                stats = None
+                if batch:
+                    stats = run_accounts(labels, plans, snapshot, self._simulate, options, progress,
+                                         workers=workers, share_alphas=share_alphas, work=work)
+                    if resume and key is None:
+                        stats["resume_unavailable"] = "A custom callback could not be fingerprinted."
+                else:
+                    with account_writer(work, 0, stream=True) as (directory, written):
+                        result, details = self._simulate(plans[0], snapshot, **options, progress=progress)
+                    finish_account(directory, 0, written, result, details)
+                del snapshot
+                report_progress(progress, "saving")
+                final, document = publish(work, manifest, stats=stats)
+            # Removing the private hard links updates ctime. Capture file
+            # identities only after cleanup so lazy readers can detect edits.
+            saved = _open_run(final, document, verified=True)
+        report_progress(progress, "complete", completed=1, total=1)
+        return saved
+
+    @staticmethod
+    def _simulate(plan, snapshot, *, start, end, settings, portfolio_registry, allocation_mode,
+                  entry_percentage, initial_available_holdings, progress, alpha_cache=None):
+        """Keep all decisions, account state and valuation warnings local to this strategy."""
+        worker, inputs, allocation, original = plan
+        trade_valid_stretches = snapshot.manifest.get("trade_valid_stretches", False)
+        skip_problematic_tickers = snapshot.manifest.get("skip_problematic_tickers", False)
+        manifest = dict(mode=inputs.mode, allocation_mode=allocation_mode, warnings=[])
+        if original["name"] == "file_strategy":
+            manifest["strategy_files"] = {key: original["config"][key] for key in
+                                          ("alpha_file", "strategy_file", "strategy_id", "fingerprints")}
+        common = dict(start=start, end=end, settings=settings, effective_starts=dict(snapshot.effective_starts))
+        frames = _PreflightFrames(snapshot.frames)
+        if isinstance(worker, UnifiedStrategy):
+            from .strategies.rules import prepare_portfolio, prepare_signals
+            feeds = {inputs.execution_timeframe: snapshot, **snapshot.additional_feeds}
+            times = snapshot.bars
+            manifest["graph"] = strategy_spec(worker)
+        else:
+            times = {symbol: {bar.timestamp: (bar.open, bar.close) for bar in bars}
+                     for symbol, bars in snapshot.bars.items()}
+        if inputs.mode == "portfolio":
+            from .backtesting.factor_engine import run_target_portfolio
+            if trade_valid_stretches:
+                common["observed"] = snapshot.observed
+            features = prepare_portfolio(worker, feeds, progress=progress, alpha_cache=alpha_cache)
+            result = run_target_portfolio(frames, allocation, features=features, strategy=worker,
+                                          bar_times=times, portfolio_registry=portfolio_registry,
+                                          progress=progress, **common)
+            manifest.update(allocation_mode="factor_targets",
+                            factor_execution={"sale_proceeds": allocation.sale_proceeds,
+                                              "funding": allocation.funding,
+                                              "unfilled_orders": "expire_after_intended_open"})
+        elif inputs.mode == "custom":
+            isolated = deepcopy(worker)
+            isolated._progress_callback = progress
+            result = isolated.run_backtest({s: f.clone() for s, f in snapshot.frames.items()},
+                                           bar_times=times, **common)
+            if not isinstance(result, BacktestResult):
+                raise TypeError("Portfolio strategy must return a BacktestResult.")
+            if (result.symbol != "PORTFOLIO" or result.strategy_spec != strategy_spec(worker)
+                    or strategy_spec(isolated) != strategy_spec(worker) or result.settings != settings):
+                raise ValueError("Portfolio strategy returned an inconsistent symbol, specification, or settings.")
+            result.metadata["strategy_owned_execution"] = True
+        else:
+            signals = (prepare_signals(worker, feeds, progress=progress, alpha_cache=alpha_cache)
+                       if isinstance(worker, UnifiedStrategy) else None)
+            if trade_valid_stretches:
+                common.update(entry_readiness=snapshot.entry_readiness, availability=snapshot.availability,
+                              observed=snapshot.observed)
+            result = run_portfolio_backtest(frames, worker, bar_times=times, signals=signals,
+                                            allocation_mode=allocation_mode, entry_percentage=entry_percentage,
+                                            initial_available_holdings=initial_available_holdings,
+                                            progress=progress, **common)
+            if allocation_mode == "holding_slots":
+                manifest["initial_available_holdings"] = initial_available_holdings
+            if allocation_mode == "fixed_tenth":
+                manifest["entry_percentage"] = format(entry_percentage.normalize(), "f")
+        assumptions = dict(_price_assumptions(snapshot.manifest),
+                           universe="User-selected symbols without historical membership reconstruction.",
+                           selection=("Full-period exclusions may introduce selection bias."
+                                      if skip_problematic_tickers else "Complete grid required after warm-up."))
+        if snapshot.manifest.get("fill_isolated_intraday_bars"):
+            assumptions["intraday_gaps"] = (
+                "Isolated missing intraday bars use the prior close for OHLC and zero volume. "
+                "These bars count toward indicator history and cannot fill orders."
+            )
+        if trade_valid_stretches:
+            assumptions["selection"] = (
+                "Each feed must rebuild consecutive history after gaps. Only observed closes can trigger signals. "
+                "Existing holdings remain marked at the last observed price until data resumes."
+            )
+            if skip_problematic_tickers:
+                assumptions["selection"] += " Full-period validation exclusions may introduce selection bias."
+            if inputs.mode == "signals" and isinstance(worker, UnifiedStrategy):
+                assumptions["pending_exits"] = (
+                    "Signal and screen exits rejected for zero volume wait for the next positive-volume open. "
+                    "Protective and mandatory exits retain priority."
+                )
+            _record_stale_positions(snapshot, result, manifest)
+        result.strategy_spec = original
+        result.metadata.update(flow="unified", mode=inputs.mode)
+        _set_result_price_metadata(result, snapshot.manifest, assumptions)
+        short = result.metadata.get("account_model", "").startswith("shared_cash_long_short")
+        manifest.update(account_mode="shared_long_short_usd_portfolios" if short else "shared_long_only_usd_portfolios",
+                        assumptions=assumptions)
+        return result, manifest
 
     def list_runs(self):
         return list_runs(self.runs_dir)
@@ -326,10 +390,15 @@ class Research:
     def compare_runs(self, run_ids) -> pl.DataFrame:
         if isinstance(run_ids, (str, bytes)):
             raise ResearchError("Supply a list of run IDs.")
-        runs = [self.load_run(run_id) for run_id in run_ids]
-        if not runs:
+        comparisons = []
+        for run_id in run_ids:
+            run = self.load_run(run_id)
+            if not comparisons:
+                identity = comparison_identity(run.manifest)
+            elif comparison_identity(run.manifest) != identity:
+                raise ResearchError("Runs use different data revisions, periods, warm-up, calendars, execution rules or engine environments.")
+            comparisons.append(run.comparison.with_columns(pl.lit(run.run_id).alias("run_id")))
+            del run
+        if not comparisons:
             raise ResearchError("Select at least one run.")
-        identity = comparison_identity(runs[0].manifest)
-        if any(comparison_identity(run.manifest) != identity for run in runs[1:]):
-            raise ResearchError("Runs use different data revisions, periods, warm-up, calendars, execution rules or engine environments.")
-        return pl.concat([run.comparison.with_columns(pl.lit(run.run_id).alias("run_id")) for run in runs])
+        return pl.concat(comparisons, how="diagonal_relaxed")

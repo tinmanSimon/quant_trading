@@ -7,28 +7,14 @@ import math
 import polars as pl
 import pytest
 
-from research.backtesting import ExecutionSettings, compare_results, run_backtest
-from research.strategies import Momentum, Strategy, WeightedStrategy
+from backtest_helpers import EveryBar
+from research.backtesting import ExecutionSettings, compare_results, run_portfolio_backtest
+from research.backtesting.execution import rebalance
+from research.strategies import UnifiedStrategy
+from research.strategies.rules import prepare_signals
+from signal_examples import always, momentum, simulate, snapshot
 
 BASE = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
-
-
-class Targets(Strategy):
-    name = "test_targets"
-    lookback = 1
-
-    def __init__(self, targets=(1.0,)):
-        self.targets = tuple(targets)
-        self.calls = 0
-
-    @property
-    def config(self):
-        return {"targets": list(self.targets)}
-
-    def target_weight(self, history):
-        value = self.targets[min(self.calls, len(self.targets) - 1)]
-        self.calls += 1
-        return value
 
 
 def bars(opens, closes=None):
@@ -48,7 +34,13 @@ def bars(opens, closes=None):
 
 
 def run(frame, strategy=None, **kwargs):
-    return run_backtest(frame, strategy if strategy is not None else Targets(), start=BASE + timedelta(hours=1), end=BASE + timedelta(hours=frame.height), **kwargs)
+    return simulate({"AAPL": frame}, strategy or always(), start=BASE + timedelta(hours=1),
+                    end=BASE + timedelta(hours=frame.height), **kwargs)
+
+
+def run_hook(frame, strategy):
+    return run_portfolio_backtest({"AAPL": frame}, strategy, start=BASE + timedelta(hours=1),
+                                  end=BASE + timedelta(hours=frame.height))
 
 
 def test_gap_up_uses_actual_open_and_includes_fee_in_affordability():
@@ -66,7 +58,7 @@ def test_gap_up_uses_actual_open_and_includes_fee_in_affordability():
 
 
 def test_buy_reduced_for_fees_and_slippage_then_sell_correctly():
-    result = run(bars([10, 10, 12]), Targets([1.0, 0.0]), settings=ExecutionSettings(initial_cash=100, commission_fixed=1, commission_bps=100, slippage_bps=100))
+    result = run(bars([10, 10, 12]), always(exit_next=True), settings=ExecutionSettings(initial_cash=100, commission_fixed=1, commission_bps=100, slippage_bps=100))
     buy, sell = result.trades.to_dicts()
     assert buy["price_exact"] == "10.100"
     assert buy["quantity"] == 9
@@ -83,7 +75,8 @@ def test_buy_reduced_for_fees_and_slippage_then_sell_correctly():
 def test_no_warmup_trades_and_next_open_only():
     result = run(bars([10, 20, 30]))
     assert result.trades["timestamp"][0] == BASE + timedelta(hours=1)
-    assert result.trades["decision_timestamp"][0] == BASE
+    assert result.trades["decision_bar_timestamp"][0] == BASE
+    assert result.trades["decision_timestamp"][0] == BASE + timedelta(hours=1)
     assert result.trades["price"][0] == 20
     assert result.equity["phase"].to_list() == ["initial", "close", "close"]
     assert result.metrics["open_shares"] > 0
@@ -91,7 +84,7 @@ def test_no_warmup_trades_and_next_open_only():
 
 
 def test_exact_cash_does_not_accumulate_binary_float_error():
-    result = run(bars([0.1, 0.1, 0.1]), Targets([1.0, 0.0]), settings=ExecutionSettings(initial_cash=0.3))
+    result = run(bars([0.1, 0.1, 0.1]), always(exit_next=True), settings=ExecutionSettings(initial_cash=0.3))
     assert result.trades["quantity"].to_list() == [3, 3]
     assert Decimal(result.trades["cash_exact"][0]) == 0
     assert Decimal(result.trades["cash_exact"][1]) == Decimal("0.3")
@@ -113,7 +106,7 @@ def test_buy_rejection_is_recorded_and_empty_trades_have_schema():
 
 
 def test_sale_that_cannot_pay_fee_is_rejected_not_negative():
-    result = run(bars([10, 10, 0.01]), Targets([1.0, 0.0]), settings=ExecutionSettings(initial_cash=21, commission_fixed=10))
+    result = run(bars([10, 10, 0.01]), always(exit_next=True), settings=ExecutionSettings(initial_cash=21, commission_fixed=10))
     assert result.trades.height == 1
     assert result.orders["reason"][-1] == "sale_proceeds_cannot_cover_fees"
     assert result.equity["cash"][-1] == 1
@@ -121,25 +114,25 @@ def test_sale_that_cannot_pay_fee_is_rejected_not_negative():
 
 
 def test_all_cash_no_trade_is_valid_and_comparable():
-    result = run(bars([10, 20]), Targets([0.0]))
+    no_entry = UnifiedStrategy(execution_timeframe="1h",
+                               factors=[dict(id="price", name="close", lookback=1)],
+                               rules=[dict(name="buy", role="entry", condition=dict(op="lt", factor="price", value=0))])
+    result = run(bars([10, 20]), no_entry)
     assert result.metrics["total_return"] == 0
     assert result.metrics["max_drawdown"] == 0
     assert result.orders.is_empty()
-    assert compare_results([result])["symbol"].to_list() == ["AAPL"]
+    assert compare_results([result])["symbol"].to_list() == ["PORTFOLIO"]
 
 
-@pytest.mark.parametrize("value", [-1.0, 1.01, float("inf"), float("nan"), True, "0.5"])
-def test_invalid_signal_never_executes(value):
-    class Bad(Targets):
-        @property
-        def config(self):
-            return {}
-
-        def target_weight(self, history):
-            return value
-
-    with pytest.raises(ValueError, match="weight"):
-        run(bars([10, 20]), Bad())
+@pytest.mark.parametrize("values", [[-1., 0.], [1.01, 0.], [math.inf, 0.], [math.nan, 0.], [True], ["0.5", "1.0"]])
+def test_invalid_signal_never_executes(values):
+    data = snapshot({"AAPL": bars([10, 20])})
+    strategy = always()
+    signals = prepare_signals(strategy, {"1h": data})
+    signals["AAPL"].long_entry = values
+    with pytest.raises(ValueError, match="one boolean per execution bar"):
+        run_portfolio_backtest(data.frames, strategy, bar_times=data.bars, signals=signals,
+                               start=BASE + timedelta(hours=1), end=BASE + timedelta(hours=2))
 
 
 @pytest.mark.parametrize("kwargs", [{"initial_cash": 0}, {"initial_cash": -1}, {"initial_cash": True}, {"commission_fixed": -1}, {"commission_bps": math.nan}, {"slippage_bps": math.inf}, {"slippage_bps": 10000}])
@@ -152,34 +145,40 @@ def test_future_prices_do_not_change_earlier_orders_or_trades():
     original = bars([10, 11, 12, 13, 14, 15, 16])
     changed = bars([10, 11, 12, 13, 14, 999, 3])
     kwargs = {"start": BASE + timedelta(hours=2), "end": BASE + timedelta(hours=7), "settings": ExecutionSettings(initial_cash=1000)}
-    first = run_backtest(original, Momentum(1), **kwargs)
-    second = run_backtest(changed, Momentum(1), **kwargs)
+    first = simulate({"AAPL": original}, momentum(), **kwargs)
+    second = simulate({"AAPL": changed}, momentum(), **kwargs)
     boundary = BASE + timedelta(hours=5)
     assert first.trades.filter(pl.col("timestamp") < boundary).equals(second.trades.filter(pl.col("timestamp") < boundary))
     assert first.orders.filter(pl.col("timestamp") < boundary).equals(second.orders.filter(pl.col("timestamp") < boundary))
 
 
 def test_strategy_never_receives_execution_bar_or_future_rows():
-    class Inspect(Targets):
-        def target_weight(self, history):
-            assert history.height == self.calls + 1
-            assert history["timestamp"][-1] == BASE + timedelta(hours=self.calls)
-            return super().target_weight(history)
+    observed = []
 
-    run(bars([10, 20, 30, 40]), Inspect())
+    class Inspect(EveryBar):
+        def entry_signal(self, history):
+            observed.append(history["timestamp"].to_list())
+            return False
+
+    frame = bars([10, 20, 30, 40])
+    run_hook(frame, Inspect())
+    assert observed == [frame["timestamp"][:i].to_list() for i in range(1, frame.height)]
 
 
 def test_strategy_mutation_does_not_change_prices_or_other_run():
-    class Mutate(Targets):
-        def target_weight(self, history):
+    class Mutate(EveryBar):
+        calls = 0
+
+        def entry_signal(self, history):
+            self.calls += 1
             history.replace_column(history.get_column_index("close"), pl.Series("close", [999.0] * history.height))
-            return super().target_weight(history)
+            return True
 
     source = bars([10, 20, 30])
     saved = source.clone()
     strategy = Mutate()
-    first = run(source, strategy)
-    second = run(source, strategy)
+    first = run_hook(source, strategy)
+    second = run_hook(source, strategy)
     assert source.equals(saved)
     assert first.equity.equals(second.equity)
     assert strategy.calls == 0
@@ -187,38 +186,55 @@ def test_strategy_mutation_does_not_change_prices_or_other_run():
 
 
 def test_mutating_declared_config_is_rejected():
-    class MutateConfig(Targets):
-        def target_weight(self, history):
-            self.targets = (0.0,)
-            return 1.0
+    class MutateConfig(EveryBar):
+        def entry_signal(self, history):
+            self.config = {"changed": True}
+            return True
 
     with pytest.raises(ValueError, match="configuration"):
-        run(bars([10, 20]), MutateConfig())
+        run_hook(bars([10, 20]), MutateConfig())
 
 
 def test_insufficient_warmup_and_multiple_symbols_fail():
     with pytest.raises(ValueError, match="warm-up"):
-        run(bars([10, 20, 30]), Momentum(2))
+        run(bars([10, 20, 30]), momentum(2))
     mixed = bars([10, 20]).with_columns(pl.Series("symbol", ["AAPL", "MSFT"]))
-    with pytest.raises(ValueError, match="one symbol"):
+    with pytest.raises(ValueError, match="keyed ticker"):
         run(mixed)
 
 
 def test_many_rebalances_keep_ledger_nonnegative_and_accounting_exact():
-    opens = [10.0 + ((i * 17) % 31) for i in range(100)]
-    closes = [price * (0.95 if i % 2 else 1.05) for i, price in enumerate(opens)]
-    result = run(bars(opens, closes), Targets([0.0, 0.5, 1.0, 0.2] * 25), settings=ExecutionSettings(initial_cash=1000, commission_fixed=0.37, commission_bps=7, slippage_bps=13))
-    for row in result.equity.to_dicts():
-        cash = Decimal(row["cash_exact"])
-        assert cash >= 0 and row["holdings"] >= 0
-        if row["price"] is not None:
-            assert Decimal(row["equity_exact"]) == cash + row["holdings"] * Decimal(str(row["price"]))
-    assert (result.trades["quantity"] > 0).all()
+    settings = ExecutionSettings(initial_cash=1000, commission_fixed=0.37, commission_bps=7, slippage_bps=13)
+    cash, holdings = settings.initial_cash, 0
+    for i, allocation in enumerate([0.0, 0.5, 1.0, 0.2] * 25):
+        price = Decimal(10 + (i * 17) % 31)
+        before = cash + holdings * price
+        fill = rebalance(cash, holdings, price, allocation, settings)
+        if fill is None:
+            continue
+        cash, holdings = fill.cash, fill.holdings
+        assert cash >= 0 and holdings >= 0
+        assert fill.quantity > 0
+        slippage = fill.quantity * abs(fill.price - price)
+        assert cash + holdings * price == before - fill.fees - slippage
 
 
-def test_combined_strategies_use_single_capital_ledger():
-    combined = WeightedStrategy([Targets([1.0]), Targets([0.0])], [0.5, 0.5])
-    result = run(bars([10, 10]), combined, settings=ExecutionSettings(initial_cash=100))
+def test_repeated_trades_mark_to_market_at_each_actual_close():
+    frame = bars([10, 11, 12, 13, 14, 15], [10, 9.5, 12.5, 14, 14, 12])
+    result = run(frame, always(exit_next=True), settings=ExecutionSettings(initial_cash=1000, commission_fixed=0.37))
+    assert result.trades["side"].to_list() == ["buy", "sell", "buy", "sell", "buy"]
+    for row, mark in zip(result.equity.to_dicts(), frame["close"], strict=True):
+        assert Decimal(row["cash_exact"]) >= 0 and row["holdings"] >= 0
+        assert Decimal(row["equity_exact"]) == Decimal(row["cash_exact"]) + row["holdings"] * Decimal(str(mark))
+
+
+def test_simultaneous_entry_rules_share_one_capital_allocation():
+    combined = UnifiedStrategy(execution_timeframe="1h", factors=[],
+                               rules=[dict(name=name, role="entry", condition=dict(op="always"))
+                                      for name in ("buy_a", "buy_b")])
+    result = run(bars([10, 10]), combined, settings=ExecutionSettings(initial_cash=100),
+                 allocation_mode="fixed_tenth", entry_percentage=50)
+    assert result.trades.height == 1
     assert result.trades["quantity"][0] == 5
     assert result.trades["cash"][0] == 50
 
@@ -227,7 +243,7 @@ def test_actual_calendar_times_for_daily_labels():
     labels = [datetime(2025, 1, day, tzinfo=UTC) for day in (2, 3)]
     frame = bars([10, 20]).with_columns(pl.Series("timestamp", labels, dtype=pl.Datetime("ms", "UTC")))
     times = {label: (label + timedelta(hours=14, minutes=30), label + timedelta(hours=21)) for label in labels}
-    result = run_backtest(frame, Targets(), start=labels[1], end=labels[1] + timedelta(days=1), bar_times=times)
+    result = simulate({"AAPL": frame}, always("1d"), start=labels[1], end=labels[1] + timedelta(days=1), intervals=times)
     fill = result.trades.row(0, named=True)
     assert fill["timestamp"] == times[labels[1]][0]
     assert fill["decision_timestamp"] == times[labels[0]][1]
@@ -238,16 +254,16 @@ def test_actual_calendar_times_for_daily_labels():
 def test_calendar_rejects_incomplete_or_overlapping_bar():
     frame = bars([10, 20])
     times = {BASE: (BASE, BASE + timedelta(hours=1)), BASE + timedelta(hours=1): (BASE + timedelta(hours=1), BASE + timedelta(hours=3))}
-    with pytest.raises(ValueError, match="incomplete"):
-        run(frame, bar_times=times)
+    with pytest.raises(ValueError, match="complete"):
+        run(frame, intervals=times)
     times[BASE] = (BASE, BASE + timedelta(hours=2))
     with pytest.raises(ValueError, match="overlap"):
-        run(frame, bar_times=times)
+        run(frame, intervals=times)
 
 
 def test_fine_query_boundaries_do_not_truncate():
     frame = bars([10, 20, 30])
-    result = run_backtest(frame, Targets(), start=BASE + timedelta(hours=1, microseconds=1), end=BASE + timedelta(hours=3))
+    result = simulate({"AAPL": frame}, always(), start=BASE + timedelta(hours=1, microseconds=1), end=BASE + timedelta(hours=3))
     assert result.trades["timestamp"][0] == BASE + timedelta(hours=2)
 
 
@@ -255,7 +271,7 @@ def test_extreme_share_count_and_nonfinite_output_rejected():
     with pytest.raises(ValueError, match="share count"):
         run(bars([1, 1e-300]))
     with pytest.raises(ValueError, match="display range"):
-        run(bars([1, 1, 1e308]), Targets([1.0, 1.0]), settings=ExecutionSettings(initial_cash=100))
+        run(bars([1, 1, 1e308]), always(), settings=ExecutionSettings(initial_cash=100))
 
 
 def test_execution_settings_bound_decimal_precision():
@@ -274,7 +290,7 @@ def test_zero_volume_prevents_buy_execution():
 
 def test_zero_volume_prevents_sell_but_marks_position_to_market():
     frame = bars([10, 10, 20]).with_columns(pl.Series("volume", [100.0, 100.0, 0.0]))
-    result = run(frame, Targets([1.0, 0.0]), settings=ExecutionSettings(initial_cash=100))
+    result = run(frame, always(exit_next=True), settings=ExecutionSettings(initial_cash=100))
     assert result.trades.height == 1
     assert result.orders["reason"][-1] == "no_reported_volume"
     assert result.equity["holdings"][-1] == 10

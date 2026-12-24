@@ -1,4 +1,4 @@
-"""Physical, non-cascading range deletion with recoverable filesystem cleanup.
+"""Physical, non-cascading range and processed-pipeline deletion with recoverable filesystem cleanup.
 
 The catalog transaction is the visibility boundary. Surviving rows are verified
 before publication; old files are removed only after tombstones and the cleanup
@@ -8,7 +8,8 @@ in the store's publication, staging, or quarantine directories.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
@@ -27,7 +28,7 @@ from ..exceptions import (
 from ..models import DataQuery, DataRequest
 from . import catalog
 from .layout import contained_path, relative_path
-from .models import StoredDataset
+from .recipes import compact_metadata
 
 
 class DeletionPlanStaleError(StorageError):
@@ -66,9 +67,18 @@ class _CleanupFile:
 
 
 @dataclass(frozen=True)
+class ProcessedPipelines:
+    """A fixed set of exact pipeline IDs under one provider. No wildcard scope."""
+
+    provider: str
+    pipeline_ids: tuple[str, ...]
+    layer: str = field(default="processed", init=False)
+
+
+@dataclass(frozen=True)
 class DeletionPlan:
     operation_id: str
-    query: DataQuery
+    query: DataQuery | ProcessedPipelines
     data_root: str
     created_at: datetime
     fingerprint: str
@@ -132,6 +142,17 @@ def _query(query: DataQuery) -> DataQuery:
     return replace(query, include_history=True)
 
 
+def _processed_query(provider, pipeline_ids):
+    if not isinstance(provider, str) or not provider.strip():
+        raise RequestDataMismatchError("Processed pipeline deletion requires one provider.")
+    if isinstance(pipeline_ids, str) or not isinstance(pipeline_ids, Iterable):
+        raise RequestDataMismatchError("Supply a collection of exact pipeline IDs.")
+    ids = tuple(pipeline_ids)
+    if not ids or any(not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key) for key in ids):
+        raise RequestDataMismatchError("Select at least one full processed pipeline ID.")
+    return ProcessedPipelines(provider.strip().lower(), tuple(sorted(set(ids))))
+
+
 def _json(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
                       default=lambda item: item.isoformat(), allow_nan=False)
@@ -156,23 +177,38 @@ def _safe_file(root: Path, relative: str) -> Path:
 def _snapshot(store, connection, query, *, operation_id, created_at):
     from .store import _checksum
 
-    candidates = [] if connection is None else catalog.select(connection, query)
+    whole = isinstance(query, ProcessedPipelines)
+    queries = [DataQuery(layer="processed", provider=query.provider, pipeline_id=key, include_history=True)
+               for key in query.pipeline_ids] if whole else [query]
     entries, cleanup, affected, fingerprint_data = [], [], {}, []
-    for item in candidates:
+    candidates = ((selection, item) for selection in queries
+                  for item in catalog.select(connection, selection)) if connection is not None else ()
+    for selection, item in candidates:
         expected = str(relative_path(item.request, item.layer, item.dataset_id, item.first_timestamp.year))
-        if item.relative_path != expected or (
-            item.layer, item.request.provider, item.request.symbol, item.request.timeframe, item.pipeline_id
-        ) != (query.layer, query.provider, query.symbol, query.timeframe, query.pipeline_id or ""):
+        if (item.relative_path != expected or item.layer != selection.layer
+                or item.request.provider != selection.provider or item.pipeline_id != (selection.pipeline_id or "")
+                or (not whole and (item.request.symbol, item.request.timeframe) != (query.symbol, query.timeframe))):
             raise DataIntegrityError(f"Deletion source identity or path mismatch: {item.dataset_id}")
         path = _safe_file(store.data_dir, item.relative_path)
-        frame = store._read_verified(item)
-        before, after = _range_frames(frame, query)
-        removed = frame.height - before.height - after.height
-        fingerprint_data.append(item.to_json())
+        if whole:
+            # There are no survivors. Verify the complete file's digest and
+            # schema, then read only the timestamp column to confirm its size.
+            stamps = pl.read_parquet(store._verified_path(item), columns=["timestamp"],
+                                     hive_partitioning=False)["timestamp"]
+            if (len(stamps), stamps.min(), stamps.max()) != (
+                    item.row_count, item.first_timestamp, item.last_timestamp):
+                raise DataIntegrityError(f"Deletion source bounds or count mismatch: {item.dataset_id}")
+            removed, before_rows, after_rows = item.row_count, 0, 0
+        else:
+            frame = store._read_verified(item)
+            before, after = _range_frames(frame, query)
+            before_rows, after_rows = before.height, after.height
+            removed = frame.height - before_rows - after_rows
+        fingerprint_data.append(compact_metadata(item))
         if not removed:
             continue
         entry = DeletionItem(item.dataset_id, item.active, removed,
-                             before.height + after.height, before.height, after.height,
+                             before_rows + after_rows, before_rows, after_rows,
                              path.stat().st_size, item.relative_path, item.checksum_sha256)
         entries.append(entry)
         affected[item.dataset_id] = item
@@ -196,16 +232,29 @@ def _snapshot(store, connection, query, *, operation_id, created_at):
         "metadata": fingerprint_data, "cleanup": [asdict(item) for item in cleanup],
     }).encode()).hexdigest()
     return DeletionPlan(operation_id, query, str(store.data_dir), created_at,
-                        fingerprint, tuple(entries), tuple(cleanup))
+                        fingerprint, tuple(entries), tuple(cleanup)), affected
 
 
 def plan_delete(store, query: DataQuery) -> DeletionPlan:
     """Preview deletion across all revisions of one explicitly selected series."""
-    query = _query(query)
+    return _preview(store, _query(query))
+
+
+def plan_delete_processed(store, *, provider: str, pipeline_ids: Iterable[str]) -> DeletionPlan:
+    """Preview all processed revisions in the selected pipelines, across bar sizes."""
+    return _preview(store, _processed_query(provider, pipeline_ids))
+
+
+def _preview(store, query):
     with store._session(create=False) as connection:
         if connection is not None:
             _require_clean_journal(connection)
-        return _snapshot(store, connection, query, operation_id=uuid4().hex, created_at=datetime.now(UTC))
+        plan, affected = _snapshot(store, connection, query, operation_id=uuid4().hex, created_at=datetime.now(UTC))
+        if isinstance(query, ProcessedPipelines):
+            missing = set(query.pipeline_ids) - {item.pipeline_id for item in affected.values()}
+            if missing:
+                raise RequestDataMismatchError(f"No processed data for {query.provider} in {sorted(missing)}.")
+        return plan
 
 
 def _require_clean_journal(connection):
@@ -365,7 +414,7 @@ def _finish_cleanup(store, connection, payload):
             "SELECT dataset_id, metadata_json FROM deleted_datasets WHERE operation_id=?", [operation_id],
         ).fetchall():
             fields = json.loads(value)
-            item = StoredDataset.from_json(value, active=fields["active"])
+            item = catalog.decode(connection, value, active=fields["active"])
             if item.dataset_id != dataset_id or item.relative_path != str(
                 relative_path(item.request, item.layer, item.dataset_id, item.first_timestamp.year)
             ):
@@ -377,6 +426,12 @@ def _finish_cleanup(store, connection, payload):
         if (len(cleanup_paths) != len(set(cleanup_paths))
                 or not {old.relative_path for old in originals.values()} <= set(cleanup_paths)):
             raise DataIntegrityError("Deletion cleanup journal omits or repeats source paths.")
+        # No writer can publish under the store lock. Check the entire
+        # journal against live paths before unlinking the first file.
+        if cleanup_paths and connection.execute(
+            "SELECT 1 FROM datasets WHERE relative_path IN (SELECT unnest(?)) LIMIT 1", [cleanup_paths]
+        ).fetchone():
+            raise DataIntegrityError("Cleanup path is still referenced by a dataset.")
         for entry in payload["cleanup_files"]:
             relative = Path(entry["relative_path"])
             old = originals.get(relative.stem)
@@ -389,10 +444,6 @@ def _finish_cleanup(store, connection, payload):
             if path.exists():
                 if not path.is_file() or _checksum(path) != entry["checksum_sha256"]:
                     raise DataIntegrityError(f"Cleanup file changed: {entry['relative_path']}")
-                # Never trust the journal alone to remove another live file.
-                if connection.execute("SELECT 1 FROM datasets WHERE relative_path=?",
-                                      [entry["relative_path"]]).fetchone():
-                    raise DataIntegrityError("Cleanup path is still referenced by a dataset.")
                 _remove_file(path)
             if path.parent.exists():
                 _sync_directory(path.parent)
@@ -401,6 +452,23 @@ def _finish_cleanup(store, connection, payload):
     except Exception as error:
         raise DeletionCleanupError(operation_id, str(error)) from error
     return _report(payload, "completed")
+
+
+def _retire_pipelines(connection, plan, originals):
+    # One transaction and one tombstone per exact revision. Encode in pipeline
+    # order so the shared recipe is checked once, even for thousands of tickers.
+    metadata = [catalog.encode(connection, item) for item in originals]
+    ids = [item.dataset_id for item in originals]
+    connection.execute("""INSERT INTO deleted_datasets
+        SELECT unnest(?), ?, ?, unnest(?)""",
+        [ids, plan.operation_id, datetime.now(UTC), metadata])
+    removed = connection.execute("""DELETE FROM datasets
+        WHERE layer='processed' AND provider=? AND pipeline_id IN (SELECT unnest(?))
+          AND dataset_id IN (SELECT unnest(?))
+        RETURNING dataset_id, relative_path""",
+        [plan.query.provider, list(plan.query.pipeline_ids), ids]).fetchall()
+    if set(removed) != {(item.dataset_id, item.relative_path) for item in originals}:
+        raise DataIntegrityError("Catalog scope does not match the confirmed processed revisions.")
 
 
 def execute_delete(store, plan: DeletionPlan, *, confirm: str) -> DeletionReport:
@@ -413,7 +481,8 @@ def execute_delete(store, plan: DeletionPlan, *, confirm: str) -> DeletionReport
         raise DeletionPlanStaleError("Deletion plan belongs to a different data root.")
     if not re.fullmatch(r"[0-9a-f]{32}", plan.operation_id):
         raise RequestDataMismatchError("Invalid deletion operation identity.")
-    query = _query(plan.query)
+    query = (_processed_query(plan.query.provider, plan.query.pipeline_ids)
+             if isinstance(plan.query, ProcessedPipelines) else _query(plan.query))
     with store._session() as connection:
         existing = connection.execute("SELECT 1 FROM deletion_operations WHERE operation_id=?",
                                       [plan.operation_id]).fetchone()
@@ -424,7 +493,8 @@ def execute_delete(store, plan: DeletionPlan, *, confirm: str) -> DeletionReport
             return _report(payload, status) if status == "completed" else _finish_cleanup(store, connection, payload)
         _discard_preparation(store, connection, plan.operation_id)
         _require_clean_journal(connection)
-        current = _snapshot(store, connection, query, operation_id=plan.operation_id, created_at=plan.created_at)
+        current, affected = _snapshot(store, connection, query, operation_id=plan.operation_id,
+                                      created_at=plan.created_at)
         if current != plan:
             raise DeletionPlanStaleError("Selected storage changed after preview; create a new deletion plan.")
         replacements, originals = [], []
@@ -436,6 +506,9 @@ def execute_delete(store, plan: DeletionPlan, *, confirm: str) -> DeletionReport
             connection.execute("INSERT INTO deletion_preparations VALUES (?,?)",
                                [plan.operation_id, _json({"data_root": str(store.data_dir), "files": []})])
             for entry in plan.items:
+                if isinstance(query, ProcessedPipelines):
+                    originals.append(affected[entry.dataset_id])
+                    continue
                 old = catalog.get(connection, entry.dataset_id)
                 before, after = _range_frames(store._read_verified(old), query)
                 originals.append(old)
@@ -458,10 +531,14 @@ def execute_delete(store, plan: DeletionPlan, *, confirm: str) -> DeletionReport
             }
             connection.execute("BEGIN TRANSACTION")
             transaction = True
-            for old in originals:
-                connection.execute("INSERT INTO deleted_datasets VALUES (?,?,?,?)",
-                                   [old.dataset_id, plan.operation_id, datetime.now(UTC), old.to_json()])
-                connection.execute("DELETE FROM datasets WHERE dataset_id=?", [old.dataset_id])
+            if isinstance(query, ProcessedPipelines):
+                _retire_pipelines(connection, plan, originals)
+            else:
+                for old in originals:
+                    connection.execute("INSERT INTO deleted_datasets VALUES (?,?,?,?)",
+                                       [old.dataset_id, plan.operation_id, datetime.now(UTC),
+                                        catalog.encode(connection, old)])
+                    connection.execute("DELETE FROM datasets WHERE dataset_id=?", [old.dataset_id])
             for item in replacements:
                 catalog.insert(connection, item)
             connection.execute("INSERT INTO deletion_operations VALUES (?,?,?)",

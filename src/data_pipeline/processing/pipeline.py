@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Set
+from dataclasses import dataclass, field
 import hashlib
 import json
 from typing import Protocol, runtime_checkable
 
 import polars as pl
 
+from ..corporate_actions.models import ActionSnapshot
 from ..exceptions import ProcessingError
 from ._config import JSONValue, canonical_json, require_identifier, snapshot_config
 from .contracts import DataContract, ProcessingResult
+from .processors.price_adjustment import AdjustCorporateActions
 
 
 @runtime_checkable
@@ -48,6 +51,34 @@ def _identity(processor: Processor) -> dict[str, JSONValue]:
     return {"name": name, "version": version, "config": config}
 
 
+@dataclass(frozen=True, slots=True)
+class _Identity:
+    name: str
+    version: str
+    encoded: str
+    snapshot: ActionSnapshot | None = field(compare=False, repr=False)
+
+    def label(self, index: int) -> str:
+        return f"Processor {self.name!r} version {self.version!r} at index {index}"
+
+    def check(self, processor: Processor) -> None:
+        # Only this exact built-in has a config consisting entirely of a
+        # frozen action snapshot. Its serialized form can be tens of MB.
+        # Custom processors and subclasses still receive both full checks.
+        if self.snapshot is not None:
+            matches = (type(processor) is AdjustCorporateActions
+                       and processor.snapshot is self.snapshot
+                       and processor.name == self.name and processor.version == self.version
+                       and callable(processor.transform))
+        else:
+            matches = canonical_json(_identity(processor)) == self.encoded
+        if not matches:
+            raise ValueError(
+                "Processor identity/config changed after the pipeline snapshot; "
+                "construct a new pipeline."
+            )
+
+
 class Pipeline:
     """Snapshot and execute processors in the supplied order.
 
@@ -68,19 +99,22 @@ class Pipeline:
         except Exception as exc:
             raise ProcessingError(f"Invalid processor sequence: {exc}") from exc
 
-        identity_json = []
+        identities = []
         for index, processor in enumerate(self._processors):
             label = f"Processor at index {index}"
             try:
                 name = require_identifier(processor.name, "name")
                 label = f"Processor {name!r} at index {index}"
-                identity_json.append(canonical_json(_identity(processor)))
+                spec = _identity(processor)
+                snapshot = (processor.snapshot if type(processor) is AdjustCorporateActions
+                            and type(processor.snapshot) is ActionSnapshot else None)
+                identities.append(_Identity(spec["name"], spec["version"], canonical_json(spec), snapshot))
             except Exception as exc:
                 raise ProcessingError(f"{label} has invalid identity/config: {exc}") from exc
 
-        self._canonical_json = "[" + ",".join(identity_json) + "]"
+        self._canonical_json = "[" + ",".join(identity.encoded for identity in identities) + "]"
         self._fingerprint = hashlib.sha256(self._canonical_json.encode("utf-8")).hexdigest()
-        self._identity_json = tuple(identity_json)
+        self._identities = tuple(identities)
 
     @property
     def identities(self) -> list[dict[str, JSONValue]]:
@@ -94,6 +128,21 @@ class Pipeline:
     @property
     def fingerprint(self) -> str:
         return self._fingerprint
+
+    def prepend(self, processor: Processor) -> "Pipeline":
+        """Insert a step without changing the saved identities of downstream steps."""
+        combined = Pipeline((processor, *self._processors))
+        if combined._identities[1:] != self._identities:
+            raise ProcessingError("Processor identity/config changed after the pipeline snapshot.")
+        return combined
+
+    def verify_identities(self) -> None:
+        """Check the live processor configuration before reusing a saved output."""
+        for index, (processor, identity) in enumerate(zip(self._processors, self._identities, strict=True)):
+            try:
+                identity.check(processor)
+            except Exception as exc:
+                raise ProcessingError(f"{identity.label(index)} failed: {exc}") from exc
 
     def run(self, frame: pl.DataFrame, contract: DataContract) -> ProcessingResult:
         """Chain processor results; contracts are explicit even for an empty pipeline.
@@ -113,16 +162,9 @@ class Pipeline:
                 current = contract.validate(current)
             except Exception as exc:
                 raise ProcessingError(f"Input failed contract validation: {exc}") from exc
-        for index, (processor, identity_json) in enumerate(
-            zip(self._processors, self._identity_json, strict=True)
-        ):
-            identity = json.loads(identity_json)
-            label = (
-                f"Processor {identity['name']!r} version {identity['version']!r} "
-                f"at index {index}"
-            )
+        for index, (processor, identity) in enumerate(zip(self._processors, self._identities, strict=True)):
             try:
-                self._check_identity(processor, identity_json)
+                identity.check(processor)
                 current = contract.validate(current)
                 result = processor.transform(current.clone(), contract)
                 if not isinstance(result, ProcessingResult):
@@ -130,21 +172,13 @@ class Pipeline:
                 if not isinstance(result.contract, DataContract):
                     raise TypeError("ProcessingResult.contract must be a DataContract.")
                 output = result.contract.validate(result.frame)
-                self._check_identity(processor, identity_json)
+                identity.check(processor)
                 current = output
                 contract = result.contract
             except Exception as exc:
-                raise ProcessingError(f"{label} failed: {exc}") from exc
+                raise ProcessingError(f"{identity.label(index)} failed: {exc}") from exc
         return ProcessingResult(current, contract)
 
     def transform(self, frame: pl.DataFrame, *, contract: DataContract) -> pl.DataFrame:
         """Return only the data; use run() when the output contract is also needed."""
         return self.run(frame, contract).frame
-
-    @staticmethod
-    def _check_identity(processor: Processor, expected: str) -> None:
-        if canonical_json(_identity(processor)) != expected:
-            raise ValueError(
-                "Processor identity/config changed after the pipeline snapshot; "
-                "construct a new pipeline."
-            )

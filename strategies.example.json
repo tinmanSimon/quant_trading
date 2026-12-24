@@ -1,11 +1,83 @@
 [
-  {"name": "moving_average_cross", "version": "1", "config": {"fast": 10, "slow": 30}},
-  {"name": "momentum", "version": "1", "config": {"lookback": 20}},
-  {"name": "weighted", "version": "1", "config": {
-    "strategies": [
-      {"name": "moving_average_cross", "version": "1", "config": {"fast": 10, "slow": 30}},
-      {"name": "momentum", "version": "1", "config": {"lookback": 20}}
-    ],
-    "weights": [0.5, 0.5]
-  }}
+  {
+    "name": "unified",
+    "version": "1",
+    "config": {
+      "allow_overnight": true,
+      "enable_shorts": false,
+      "execution_timeframe": "1d",
+      "exit_on_screen_failure": null,
+      "factors": [
+        {
+          "config": {},
+          "id": "momentum",
+          "lookback": 20,
+          "name": "momentum",
+          "timeframe": "1d",
+          "version": "1"
+        },
+        {
+          "config": {},
+          "id": "distance",
+          "lookback": 20,
+          "name": "sma_distance",
+          "timeframe": "1d",
+          "version": "1"
+        }
+      ],
+      "max_holding_days": null,
+      "mode": "signals",
+      "portfolio": null,
+      "rules": [
+        {
+          "condition": {
+            "op": "top_n",
+            "value": 20,
+            "weights": [
+              {
+                "direction": 1,
+                "factor": "momentum",
+                "weight": 1.0
+              }
+            ]
+          },
+          "depends_on": [],
+          "match": "all",
+          "name": "leaders",
+          "role": "filter",
+          "timeframe": "1d"
+        },
+        {
+          "condition": {
+            "factor": "distance",
+            "op": "gt",
+            "value": 0.0
+          },
+          "depends_on": [
+            "leaders"
+          ],
+          "match": "all",
+          "name": "buy",
+          "role": "entry",
+          "timeframe": "1d"
+        },
+        {
+          "condition": {
+            "factor": "distance",
+            "op": "lt",
+            "value": 0.0
+          },
+          "depends_on": [],
+          "match": "all",
+          "name": "sell",
+          "role": "exit",
+          "timeframe": "1d"
+        }
+      ],
+      "selection": null,
+      "stop_loss": null,
+      "take_profit": null,
+      "weights": null
+    }
+  }
 ]

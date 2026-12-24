@@ -76,6 +76,28 @@ def test_adjusted_mode_accepts_pinned_future_events_and_preserves_lineage(histor
     assert not discover_processors().definition(adjuster.name, adjuster.version).causal
 
 
+@pytest.mark.parametrize("timeframe", ["15m", "1d"])
+def test_native_adjusted_bars_keep_raw_files_and_research_lineage(history, timeframe):
+    pipeline, minutes, adjuster, _ = history
+    source = pipeline.read_dataset(minutes.dataset_id).gather_every(15 if timeframe == "15m" else 390)
+    if timeframe == "1d":
+        source = source.with_columns(pl.col("timestamp").dt.truncate("1d"))
+    request = DataRequest("AAPL", day(2), day(5), timeframe=timeframe, provider="massive")
+    raw = pipeline.ingest_frame(request, source).raw
+    path = pipeline.store.data_dir / raw.relative_path
+    original = path.read_bytes()
+    output = pipeline.process(raw.dataset_id, processors=[adjuster])
+    assert output.layer == "processed" and output.contract.timeframe == timeframe
+    assert path.read_bytes() == original
+    selected = prepare_snapshot(
+        pipeline, tickers=["AAPL"], start=day(2), end=day(5), timeframe=timeframe, lookback=0,
+        layer="processed", pipeline_id=output.pipeline_id, provider="massive", research_mode="adjusted_price",
+    )
+    assert selected.report.ok
+    assert selected.frames["AAPL"]["open"].to_list() == pytest.approx([49.] * source.height)
+    assert selected.manifest["parent_sources"]["AAPL"][0]["dataset_id"] == raw.dataset_id
+
+
 @pytest.mark.parametrize("mode", [None, True, "permissive", "adjusted", []])
 def test_invalid_research_modes_reject_before_dataset_selection(tmp_path, mode):
     pipeline = DataPipeline(tmp_path / "data")

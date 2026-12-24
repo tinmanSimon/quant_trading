@@ -1,0 +1,68 @@
+[
+  {
+    "name": "unified",
+    "version": "1",
+    "config": {
+      "allow_overnight": true,
+      "enable_shorts": false,
+      "execution_timeframe": "15m",
+      "exit_on_screen_failure": null,
+      "factors": [
+        {
+          "config": {},
+          "id": "momentum",
+          "lookback": 20,
+          "name": "momentum",
+          "timeframe": "1d",
+          "version": "1"
+        },
+        {
+          "config": {},
+          "id": "volatility",
+          "lookback": 20,
+          "name": "volatility",
+          "timeframe": "1d",
+          "version": "1"
+        }
+      ],
+      "max_holding_days": null,
+      "mode": "portfolio",
+      "portfolio": {
+        "cash_reserve": 0.05,
+        "funding": "pro_rata",
+        "max_position_weight": 0.1,
+        "max_turnover": 1.0,
+        "min_weight_change": 0.0,
+        "portfolio": {
+          "config": {
+            "top_n": 10
+          },
+          "name": "equal_weight",
+          "version": "1"
+        },
+        "sale_proceeds": "same_open",
+        "schedule": {
+          "config": {},
+          "name": "daily",
+          "version": "1"
+        }
+      },
+      "rules": [],
+      "selection": null,
+      "stop_loss": null,
+      "take_profit": null,
+      "weights": [
+        {
+          "direction": 1,
+          "factor": "momentum",
+          "weight": 1.0
+        },
+        {
+          "direction": -1,
+          "factor": "volatility",
+          "weight": 1.0
+        }
+      ]
+    }
+  }
+]

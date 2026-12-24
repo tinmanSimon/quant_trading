@@ -16,9 +16,10 @@ INTRADAY_DURATIONS = MappingProxyType({
     "30m": timedelta(minutes=30),
     "1h": timedelta(hours=1),
     "90m": timedelta(minutes=90),
+    "4h": timedelta(hours=4),
 })
 # Keep the existing daily default in interactive controls.
-BACKTEST_TIMEFRAMES = ("1d", "1h", "1m", "2m", "5m", "15m", "30m", "90m")
+BACKTEST_TIMEFRAMES = ("1d", "1h", "1m", "2m", "5m", "15m", "30m", "90m", "4h")
 
 
 def normalize_timeframe(value: str) -> str:

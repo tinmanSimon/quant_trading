@@ -11,6 +11,7 @@ import duckdb
 from ..exceptions import DataIntegrityError, DatasetNotFoundError
 from ..models import DataQuery
 from .models import StoredDataset
+from .recipes import decode, encode, recipe_session
 
 
 @contextmanager
@@ -61,18 +62,19 @@ def connect(path: Path):
                     if table not in tables:
                         raise DataIntegrityError(f"Incomplete catalog schema: missing {table}.")
                     _validate_schema(connection, table, columns)
-        yield connection
+        with recipe_session():
+            yield connection
     finally:
         connection.close()
 
 
 def get(connection, dataset_id: str) -> StoredDataset:
     row = connection.execute(
-        "SELECT metadata_json, active FROM datasets WHERE dataset_id=?", [dataset_id]
+        "SELECT metadata_json, active, pipeline_id FROM datasets WHERE dataset_id=?", [dataset_id]
     ).fetchone()
     if row is None:
         raise DatasetNotFoundError(f"Dataset {dataset_id!r} was not found.")
-    return StoredDataset.from_json(row[0], active=row[1])
+    return decode(connection, row[0], active=row[1], pipeline_id=row[2])
 
 
 def select(connection, query: DataQuery) -> list[StoredDataset]:
@@ -98,10 +100,12 @@ def select(connection, query: DataQuery) -> list[StoredDataset]:
         conditions.append("first_timestamp < ?")
         values.append(query.end)
     rows = connection.execute(
-        "SELECT metadata_json, active FROM datasets WHERE " + " AND ".join(conditions)
+        "SELECT metadata_json, active, pipeline_id FROM datasets WHERE " + " AND ".join(conditions)
         + " ORDER BY symbol, first_timestamp, dataset_id", values,
     ).fetchall()
-    return [StoredDataset.from_json(row[0], active=row[1]) for row in rows]
+    with recipe_session():
+        return [decode(connection, text, active=active, pipeline_id=pipeline_id)
+                for text, active, pipeline_id in rows]
 
 
 def insert(connection, item: StoredDataset) -> None:
@@ -109,7 +113,7 @@ def insert(connection, item: StoredDataset) -> None:
     connection.execute("INSERT INTO datasets VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
         item.dataset_id, item.layer, request.dataset, request.provider,
         request.symbol, request.timeframe, item.first_timestamp, item.last_timestamp,
-        item.pipeline_id, item.active, item.relative_path, item.to_json(),
+        item.pipeline_id, item.active, item.relative_path, encode(connection, item),
     ])
 
 

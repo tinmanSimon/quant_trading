@@ -51,20 +51,20 @@ def _adjusted_source(research):
     return research.pipeline.process(raw.dataset_id, processors=[AdjustCorporateActions(snapshot), daily])
 
 
-def _open(monkeypatch, research):
+def _open(monkeypatch, research, *, allow_invalid=False):
     import dashboard.app as dashboard
     monkeypatch.setattr(dashboard, "Research", lambda **kwargs: research)
     app = AppTest.from_string("from dashboard.app import main\nmain()").run()
     app.sidebar.radio[0].set_value("Backtest").run()
-    assert not app.exception and not app.error
+    assert not app.exception and (allow_invalid or not app.error)
     return app
 
 
 def _small_strategy(app):
     app.date_input(key="backtest-start").set_value(date(2024, 1, 5))
     app.date_input(key="backtest-end").set_value(date(2024, 1, 10))
-    next(field for field in app.number_input if field.label == "Fast moving average (bars)").set_value(1)
-    next(field for field in app.number_input if field.label == "Slow moving average (bars)").set_value(2)
+    from dashboard_files import library
+    library(app, "1d")
 
 
 def test_dashboard_uses_exact_processed_prices_and_clears_old_run(tmp_path, monkeypatch):
@@ -82,7 +82,7 @@ def test_dashboard_uses_exact_processed_prices_and_clears_old_run(tmp_path, monk
     assert run.manifest["layer"] == "processed"
     assert run.manifest["pipeline_id"] == twice.pipeline_id
     assert run.manifest["sources"]["AAPL"][0]["dataset_id"] == twice.dataset_id
-    assert run.results[0].equity["price"][-1] == 212.
+    assert run.results[0].open_positions["last_price"][-1] == 212.
     assert any("transformed price units" in info.value for info in app.info)
     app.selectbox(key="backtest-pipeline").set_value(three.pipeline_id).run()
     assert "backtest-run" not in app.session_state
@@ -104,7 +104,7 @@ def test_pipeline_menu_scopes_symbols_by_provider_and_rejects_missing_processed_
     app.selectbox(key="backtest-provider").set_value("yahoo").run()
     app.selectbox(key="backtest-pipeline").set_value(twice.pipeline_id).run()
     assert app.multiselect(key="backtest-tickers").options == ["AAPL"]
-    assert app.selectbox(key="backtest-timeframe").options == ["1d"]
+    assert any("Execution interval · 1d" in item.value for item in app.caption)
     app.selectbox(key="backtest-pipeline").set_value(three.pipeline_id).run()
     assert app.multiselect(key="backtest-tickers").options == ["MSFT"]
     app.selectbox(key="backtest-provider").set_value("other").run()
@@ -152,7 +152,7 @@ def test_intraday_backtest_times_persist_and_empty_processed_store_has_no_run_fo
     research = Research(tmp_path / "data", tmp_path / "runs")
     _source(research)
     app = _open(monkeypatch, research)
-    app.selectbox(key="backtest-timeframe").set_value("1h").run()
+    app.selectbox(key="backtest-strategy").set_value("hourly").run()
     app.time_input(key="backtest-start-time").set_value(time(14, 30))
     app.time_input(key="backtest-end-time").set_value(time(21)).run()
     app.sidebar.radio[0].set_value("Saved runs").run()
@@ -182,7 +182,7 @@ def test_adjusted_research_mode_runs_adjusted_pipeline_and_invalidates_strict_re
     run = app.session_state["backtest-run"]
     assert run.manifest["research_mode"] == "adjusted_price"
     assert run.manifest["pipeline_id"] == processed.pipeline_id
-    assert run.results[0].equity["price"][-1] == 106. * .5 * .98
+    assert run.results[0].open_positions["last_price"][-1] == 106. * .5 * .98
     assert any("Research mode: Adjusted-price research" in item.value for item in app.caption)
     assert any("without additional cash credits" in item.value for item in app.info)
     assert not any("returns exclude dividends" in item.value for item in app.caption)

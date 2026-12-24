@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from numbers import Real
 
+import numpy as np
 import polars as pl
 
 from .models import FactorSpec, json_config, finite_number
@@ -88,18 +90,59 @@ class _PriceFactor:
     def calculate(self, frame):
         lookback = self.spec.lookback
         close = pl.col("close").cast(pl.Float64)
-        if self.spec.name == "momentum":
+        name = self.spec.name
+        if name in {"open", "high", "low", "close", "volume"}:
+            value = pl.col(name)
+        elif name == "momentum":
             value = close / close.shift(lookback) - 1
-        elif self.spec.name == "volatility":
+        elif name == "volatility":
             returns = close / close.shift(1) - 1
             value = returns.rolling_std(lookback, min_samples=lookback, ddof=0)
-        else:
+        elif name in {"sma", "sma_distance"}:
+            from research.analysis.indicators import moving_average
+            prices = frame["close"].cast(pl.Float64)
+            mean = prices if lookback == 1 else moving_average(frame, period=lookback).frame["value"]
+            return (mean if name == "sma" else prices / mean - 1).alias(name)
+        elif name == "average_volume":
+            value = pl.col("volume").rolling_mean(lookback)
+        elif name == "rsi":
+            changes = close.diff()
+            up = changes.clip(lower_bound=0).rolling_sum(lookback)
+            total = changes.abs().rolling_sum(lookback)
+            value = pl.when(total == 0).then(50.).otherwise(100 * up / total)
+        elif name == "wilder_rsi":
+            from research.analysis.indicators import rsi
+            return rsi(frame, period=lookback).frame["value"].alias(name)
+        elif name == "breakout":
+            value = close / pl.col("high").shift().rolling_max(lookback) - 1
+        elif name == "breakdown":
+            value = close / pl.col("low").shift().rolling_min(lookback) - 1
+        elif name == "red_bar_high_percentage":
             red = pl.col("close") < pl.col("open")
             count = red.cast(pl.Float64).rolling_sum(lookback, min_samples=lookback)
             total = pl.when(red).then((pl.col("high") - pl.col("open")) / pl.col("high")).otherwise(0).rolling_sum(
                 lookback, min_samples=lookback)
             value = pl.when(count > 0).then(total / count).otherwise(None)
-        return frame.select(value.alias(self.spec.name)).to_series()
+        else:
+            raise ValueError(f"No price formula for {name!r}.")
+        return frame.select(value.cast(pl.Float64).alias(name)).to_series()
+
+
+class _WindowFactor:
+    """Only hand a custom calculation its declared completed history window."""
+
+    def __init__(self, spec, callback):
+        self.spec, self.callback = spec, callback
+
+    def calculate(self, frame):
+        n = self.spec.lookback
+        values = [None] * min(frame.height, n - 1)
+        for i in range(n, frame.height + 1):
+            result = self.callback(frame.slice(i - n, n).clone(), **self.spec.config)
+            if result is not None and not isinstance(result, (Real, np.bool_)):
+                raise ValueError(f"{self.spec.name} must return a numeric value, boolean or None.")
+            values.append(None if result is None else float(result))
+        return pl.Series(self.spec.name, values, dtype=pl.Float64)
 
 
 class FactorRegistry(_Registry):
@@ -114,22 +157,51 @@ class FactorRegistry(_Registry):
 
     def __init__(self, *, include_builtins=True):
         super().__init__()
+        self._file_sources = {}
         if include_builtins:
             for name, label, description in (
                 ("momentum", "Momentum", "Close-to-close return over lookback bars."),
                 ("volatility", "Volatility", "Population standard deviation of lookback one-bar returns."),
                 ("red_bar_high_percentage", "Red-bar high percentage", "Mean (high-open)/high over red bars in the lookback window."),
+                ("sma", "SMA", "Mean close over the most recent N bars."),
+                ("sma_distance", "SMA distance", "Fractional deviation of the close from its N-bar moving average."),
+                ("rsi", "RSI", "Simple-window RSI over N price changes. Flat prices produce 50."),
+                ("wilder_rsi", "Wilder RSI", "Wilder-smoothed RSI seeded with N changes. Requires at least two periods."),
+                ("average_volume", "Average volume", "Mean volume over the most recent N bars."),
+                ("breakout", "Breakout", "Fractional distance above the previous N bars’ highest high."),
+                ("breakdown", "Breakdown", "Fractional distance from the previous N bars’ lowest low."),
+                *((col, col.title(), f"The current completed bar’s {col}.") for col in ("open", "high", "low", "close", "volume")),
             ):
                 self.register(name, "1", _PriceFactor, label=label, description=description)
 
-    def load(self, spec):
+    def _pin_file_sources(self, source):
+        """Identify independent imports of the same local alpha library."""
+        self._file_sources = {key: source for key, factory in self._factories.items()
+                              if factory is not _PriceFactor}
+
+    def calculation_identity(self, spec):
+        """Batch-local identity, resolved while all factories live in the parent."""
+        key = spec.name, spec.version
+        return self._file_sources.get(key, id(self._factories[key]))
+
+    def register_window(self, name, version, callback, **metadata):
+        """Register a scalar callback(window, **config). Booleans map to 0/1."""
+        if not callable(callback):
+            raise TypeError("Window factor callback must be callable.")
+        self.register(name, version, lambda spec: _WindowFactor(spec, callback), **metadata)
+
+    def resolve(self, spec):
+        """Return the effective specification with all parameter defaults materialized."""
         if isinstance(spec, dict):
             spec = FactorSpec.from_dict(spec)
         if not isinstance(spec, FactorSpec):
             raise ValueError("Factor registry requires a FactorSpec.")
-        factory, config = self._resolve(spec)
-        resolved = FactorSpec(spec.name, spec.lookback, spec.weight, spec.direction, spec.version, config)
-        result = factory(resolved)
+        _, config = self._resolve(spec)
+        return FactorSpec(spec.name, spec.lookback, spec.weight, spec.direction, spec.version, config)
+
+    def load(self, spec):
+        resolved = self.resolve(spec)
+        result = self._factories[resolved.name, resolved.version](resolved)
         if not callable(getattr(result, "calculate", None)):
             raise TypeError("Factor factory must return an object with calculate(frame).")
         return result

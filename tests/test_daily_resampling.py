@@ -16,7 +16,7 @@ from data_pipeline.processing.processors.intraday import ResamplingWarning
 from data_pipeline.schemas import OHLCV_SCHEMA
 from research import Research
 from research.instruments import Instrument, expected_bars
-from research.strategies import MovingAverageCross
+from backtest_helpers import rising
 
 
 def midnight(day):
@@ -268,7 +268,7 @@ def test_split_raw_batches_save_daily_contract_and_work_in_research(tmp_path, pr
                        processor.transform(source, DataContract("1m")).frame)
     for parent, chunk in zip(parents, chunks, strict=True):
         assert_frame_equal(restarted.read_dataset(parent.dataset_id), chunk)
-    report = research.preflight(["AAPL"], strategies=[MovingAverageCross(1, 2)], timeframe="1d",
+    report = research.preflight(["AAPL"], strategies=[rising()], timeframe="1d",
         start=midnight(date(2024, 1, 4)), end=midnight(date(2024, 1, 5)),
         layer="processed", pipeline_id=output.pipeline_id)
     assert report.ok, report.issues

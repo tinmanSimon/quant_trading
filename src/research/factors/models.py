@@ -146,17 +146,6 @@ class FactorBacktestSpec:
         if not isinstance(self.funding, str) or self.funding not in {"pro_rata", "score_priority"}:
             raise ValueError("funding must be pro_rata or score_priority.")
 
-    @property
-    def lookback(self):
-        """Required observations, including the first return's starting price."""
-        required = max(factor.lookback + 1 for factor in self.factors)
-        if self.portfolio.name == "inverse_volatility":
-            column = self.portfolio.config.get("volatility_factor", "volatility")
-            if column not in {factor.name for factor in self.factors}:
-                required = max(required, positive_integer(
-                    self.portfolio.config.get("volatility_lookback", 20), "volatility_lookback") + 1)
-        return required
-
     def to_dict(self):
         return {"factors": [factor.to_dict() for factor in self.factors],
                 "portfolio": self.portfolio.to_dict(), "schedule": self.schedule.to_dict(),

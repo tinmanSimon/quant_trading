@@ -8,10 +8,10 @@ import polars as pl
 import pytest
 
 from research import Research
-from research.backtesting import ExecutionSettings, run_backtest
+from research.backtesting import ExecutionSettings
 from research.errors import ResearchError
 from research.runs import comparison_identity, list_runs, load_run, save_run
-from research.strategies import Momentum
+from signal_examples import momentum, simulate
 
 
 def result():
@@ -25,7 +25,7 @@ def result():
         "close": [10.0, 11.0, 12.0, 13.0],
         "volume": [100.0] * 4,
     }).with_columns(pl.col("timestamp").cast(pl.Datetime("ms", "UTC")))
-    return run_backtest(frame, Momentum(1), start=base + timedelta(hours=2), end=base + timedelta(hours=4), settings=ExecutionSettings(initial_cash=100, commission_fixed=0.07))
+    return simulate({"AAPL": frame}, momentum(), start=base + timedelta(hours=2), end=base + timedelta(hours=4), settings=ExecutionSettings(initial_cash=100, commission_fixed=0.07))
 
 
 def manifest():
@@ -34,7 +34,9 @@ def manifest():
         "start": "2025-01-02T16:30:00+00:00", "end": "2025-01-02T18:30:00+00:00",
         "instruments": {"AAPL": {"calendar": "XNYS", "currency": "USD"}},
         "calendar_version": "test", "price_basis": "vendor_unadjusted", "return_basis": "price_return_no_dividend_credit",
-        "account_mode": "independent_long_only_usd_accounts", "execution_settings": result().settings.to_dict(),
+        "flow": "unified", "mode": "signals", "lookbacks": {"1h": 2}, "additional_feeds": {},
+        "alignment": "completed_signals_frozen_daily_screen_v1",
+        "account_mode": "shared_long_only_usd_portfolios", "execution_settings": result().settings.to_dict(),
         "engine_sha256": "a" * 64,
         "sources": {"AAPL": [{"dataset_id": "b" * 32, "checksum_sha256": "c" * 64}]},
     }
@@ -149,7 +151,10 @@ def test_symlink_run_directory_rejected(tmp_path):
 
 
 @pytest.mark.parametrize(("key", "value"), [
-    ("allocation_mode", "initial_split"),
+    ("allocation_mode", "fixed_tenth"),
+    ("lookbacks", {"1h": 2, "1d": 5}),
+    ("additional_feeds", {"1d": {"sources": {"AAPL": ["another revision"]}}}),
+    ("mode", "portfolio"),
     ("skip_initial_missing_bars", True),
     ("effective_starts", {"AAPL": "2025-01-03T16:30:00+00:00"}),
     ("requested_tickers", ["AAPL", "NEW"]),

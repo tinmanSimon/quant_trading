@@ -16,7 +16,13 @@ _EXPORTS = {
     "PreflightReport": (".datasets", "PreflightReport"),
     "DataIssue": (".datasets", "DataIssue"),
     "Instrument": (".instruments", "Instrument"),
-    "FactorBacktestSpec": (".factors", "FactorBacktestSpec"),
+    "UnifiedStrategy": (".strategies", "UnifiedStrategy"),
+    "FactorRegistry": (".factors", "FactorRegistry"),
+    "AlphaLibrary": (".files", "AlphaLibrary"),
+    "StrategyLibrary": (".files", "StrategyLibrary"),
+    "Strategy": (".files", "Strategy"),
+    "load_files": (".files", "load_files"),
+    "discover_files": (".files", "discover_files"),
 }
 __all__ = list(_EXPORTS)
 

@@ -14,7 +14,7 @@ def other_events_report(snapshot: ActionSnapshot, tickers: Iterable[str]) -> lis
                 'supported_events_coverage': cov.status if cov else 'unknown',
                 'checked_start': cov.start.isoformat() if cov else '',
                 'checked_end': cov.end.isoformat() if cov else '', 'source': snapshot.source}
-        events = [e for e in snapshot.events if e.symbol == symbol and e.event_type not in SUPPORTED_TYPES
+        events = [e for e in snapshot.events_for(symbol) if e.event_type not in SUPPORTED_TYPES
                   and e.effective_at.astimezone(ZoneInfo('America/New_York')).date() <= snapshot.reference_date]
         for event in events:
             rows.append({**base, 'effective_date': event.effective_at.astimezone(ZoneInfo('America/New_York')).date().isoformat(),

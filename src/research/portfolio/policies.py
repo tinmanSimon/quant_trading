@@ -62,9 +62,7 @@ class PortfolioRegistry(_Registry):
                 parameters = {"top_n": {"type": "integer", "minimum": 1}}
                 if name == "inverse_volatility":
                     defaults["volatility_factor"] = "volatility"
-                    defaults["volatility_lookback"] = 20
                     parameters["volatility_factor"] = {"type": "string"}
-                    parameters["volatility_lookback"] = {"type": "integer", "minimum": 1}
                 self.register(name, "1", lambda config, name=name: _RankedPolicy(name, config), label=label,
                               default_config=defaults, parameters=parameters)
 
@@ -136,10 +134,14 @@ def build_targets(scores, snapshot, spec: FactorBacktestSpec, registry=None, *, 
         raise ValueError("Portfolio policy returned unknown or unheld symbols.")
     if proposal.no_change:
         return TargetPortfolio(weights=current, proposed_weights=current, reasons=proposal.reasons, no_change=True)
-    frozen_set = {symbol for symbol, weight in current.items() if weight > 0 and symbol not in valid} | set(proposal.frozen_symbols)
+    excluded = set(scores.filter(~pl.col("__selected"))["symbol"]) if "__selected" in scores.columns else set()
+    frozen_set = {symbol for symbol, weight in current.items()
+                  if weight > 0 and symbol not in valid and symbol not in excluded} | set(proposal.frozen_symbols)
     frozen = tuple(sorted(frozen_set))
     unfrozen = tuple(symbol for symbol in known if symbol not in frozen_set)
     reasons = {symbol: proposal.reasons.get(symbol, "not selected") for symbol in known}
+    for symbol in excluded:
+        reasons[symbol] = "outside strategy filter"
     for symbol in frozen:
         if symbol not in scored_symbols:
             reasons[symbol] = "frozen: missing factor score"

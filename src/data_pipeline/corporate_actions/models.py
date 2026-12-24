@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
+from functools import cached_property
 import hashlib
+from itertools import groupby
 import json
 import math
 from zoneinfo import ZoneInfo
@@ -56,6 +58,9 @@ class CorporateAction:
     def __post_init__(self):
         for name in ('event_id', 'symbol', 'event_type', 'currency'):
             _text(getattr(self, name), name)
+        for name in ('security_id', 'details', 'source_ref'):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f'{name} must be a string.')
         object.__setattr__(self, 'symbol', self.symbol.strip().upper())
         _aware(self.effective_at, 'effective_at')
         if self.event_type in SUPPORTED_TYPES:
@@ -91,6 +96,9 @@ class ActionCoverage:
 
     def __post_init__(self):
         _text(self.symbol, 'symbol')
+        for name in ('security_id', 'details'):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f'{name} must be a string.')
         object.__setattr__(self, 'symbol', self.symbol.strip().upper())
         _date(self.start, 'start')
         _date(self.end, 'end')
@@ -165,6 +173,23 @@ class ActionSnapshot:
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f'Invalid corporate-action snapshot: {exc}') from exc
 
-    @property
+    @cached_property
+    def _events_by_symbol(self) -> dict[str, tuple[CorporateAction, ...]]:
+        # The frozen records are already sorted by ticker and effective date.
+        return {key: tuple(rows) for key, rows in groupby(self.events, key=lambda e: e.symbol)}
+
+    def events_for(self, symbol: str) -> tuple[CorporateAction, ...]:
+        return self._events_by_symbol.get(symbol, ())
+
+    @cached_property
+    def _coverage_by_symbol(self) -> dict[str, ActionCoverage]:
+        return {record.symbol: record for record in self.coverage}
+
+    def coverage_for(self, symbol: str) -> ActionCoverage | None:
+        return self._coverage_by_symbol.get(symbol)
+
+    @cached_property
     def checksum(self) -> str:
+        # These derived values are not dataclass fields. Serialized snapshots
+        # retain their original format, and dataclasses.replace starts fresh.
         return hashlib.sha256(json.dumps(self.to_dict(), sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()

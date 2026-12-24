@@ -8,9 +8,10 @@ import polars as pl
 import pytest
 
 from data_pipeline import DataRequest
-from research import FactorBacktestSpec, Instrument, PreflightError, Research, ResearchError
+from research import Instrument, PreflightError, Research, ResearchError
 from research.backtesting import BacktestResult, ExecutionSettings
-from research.factors import ComponentSpec, FactorSpec
+from research.factors import ComponentSpec, FactorSpec, FactorBacktestSpec
+from backtest_helpers import portfolio_graph
 from research.runs import load_run, save_run
 
 
@@ -49,7 +50,7 @@ def app(tmp_path):
 
 
 def run(app, symbols=("AAA", "BBB"), **kwargs):
-    return app.factor_backtest(symbols, spec=kwargs.pop("spec", spec()), start=day(5), end=day(10), **kwargs)
+    return app.backtest(symbols, strategies=[portfolio_graph(kwargs.pop("spec", spec()))], start=day(5), end=day(10), **kwargs)
 
 
 def test_factor_preflight_does_not_load_strategy_registry_or_create_run(app, monkeypatch):
@@ -57,56 +58,56 @@ def test_factor_preflight_does_not_load_strategy_registry_or_create_run(app, mon
 
     store(app, "AAA")
     monkeypatch.setattr(api, "load_registry", lambda: pytest.fail("Factor flow loaded private strategies."))
-    report = app.factor_preflight(["AAA"], spec=spec(), start=day(5), end=day(10))
+    report = app.preflight(["AAA"], strategies=[portfolio_graph(spec())], start=day(5), end=day(10))
     assert report.ok
     assert app.list_runs() == []
 
 
 def test_factor_preflight_reports_missing_history_and_unfinished_bars(app):
     store(app, "AAA")
-    report = app.factor_preflight(["AAA", "BBB"], spec=spec(), start=day(5), end=day(10))
+    report = app.preflight(["AAA", "BBB"], strategies=[portfolio_graph(spec())], start=day(5), end=day(10))
     assert [(issue.ticker, issue.code) for issue in report.issues] == [("BBB", "no_data")]
-    unfinished = app.factor_preflight(["AAA"], spec=spec(), start=day(5), end=day(10), as_of=day(8))
+    unfinished = app.preflight(["AAA"], strategies=[portfolio_graph(spec())], start=day(5), end=day(10), as_of=day(8))
     assert any(issue.code == "unfinished_bars" for issue in unfinished.issues)
 
 
 def test_mixed_calendars_rejected_before_any_snapshot_read(tmp_path, monkeypatch):
-    import research.api as api
+    import research.multi_timeframe as api
 
     app = Research(tmp_path / "data", tmp_path / "runs", instruments={"BBB": Instrument("BBB", "XLON")})
     monkeypatch.setattr(api, "prepare_snapshot", lambda *args, **kwargs: pytest.fail("Read data before calendar validation."))
-    with pytest.raises(ResearchError, match="common exchange calendar"):
-        app.factor_preflight(["AAA", "BBB"], spec=spec(), start=day(5), end=day(10))
+    with pytest.raises(ResearchError, match="common XNYS calendar"):
+        app.preflight(["AAA", "BBB"], strategies=[portfolio_graph(spec())], start=day(5), end=day(10))
 
 
 def test_factor_configuration_rejected_before_snapshot_read(app, monkeypatch):
     import research.api as api
 
-    monkeypatch.setattr(api, "prepare_snapshot", lambda *args, **kwargs: pytest.fail("Read data with invalid configuration."))
+    monkeypatch.setattr(api, "prepare_multi_snapshot", lambda *args, **kwargs: pytest.fail("Read data with invalid configuration."))
     with pytest.raises((ValueError, ResearchError), match="unknown|Unknown|registered|Unsupported"):
-        app.factor_preflight(["AAA"], spec=spec(portfolio=ComponentSpec("not_a_policy")), start=day(5), end=day(10))
-    with pytest.raises(TypeError, match="spec"):
-        app.factor_preflight(["AAA"], spec="momentum", start=day(5), end=day(10))
-    with pytest.raises(ValueError, match="nonreserved"):
-        app.factor_preflight(["AAA"], spec=spec(portfolio=ComponentSpec("inverse_volatility", config={
-            "volatility_factor": "score"})), start=day(5), end=day(10))
+        app.preflight(["AAA"], strategies=[portfolio_graph(spec(portfolio=ComponentSpec("not_a_policy")))], start=day(5), end=day(10))
+    with pytest.raises(TypeError, match="strategy"):
+        app.preflight(["AAA"], strategies=["momentum"], start=day(5), end=day(10))
+    with pytest.raises(ValueError, match="volatility factor ID"):
+        app.preflight(["AAA"], strategies=[portfolio_graph(spec(portfolio=ComponentSpec("inverse_volatility", config={
+            "volatility_factor": "score"})))], start=day(5), end=day(10))
 
 
 def test_factor_round_trip_preserves_all_audit_tables_and_original_bars(app):
     originals = {symbol: store(app, symbol) for symbol in ("AAA", "BBB")}
     original_frames = {symbol: app.pipeline.read_dataset(item.dataset_id) for symbol, item in originals.items()}
-    saved = run(app, spec=spec().to_dict())
+    saved = run(app, spec=spec())
     restored = app.load_run(saved.run_id)
     result = saved.results[0]
     assert len(saved.results) == 1
     assert result.symbol == "PORTFOLIO"
     assert result.settings.fractional_shares
     assert result.metadata["account_model"] == "shared_cash_long_only_factor"
-    assert saved.manifest["flow"] == "factor"
-    assert saved.manifest["factor_spec"] == spec().to_dict()
+    assert saved.manifest["flow"] == "unified" and saved.manifest["mode"] == "portfolio"
+    assert saved.manifest["graph"]["config"] == portfolio_graph(spec()).config
     assert saved.manifest["lookback"] == 2
     assert saved.manifest["return_basis"] == "price_return_no_dividend_credit"
-    assert "point-in-time" in saved.manifest["assumptions"]["universe"]
+    assert "historical membership" in saved.manifest["assumptions"]["universe"]
     for name in ("equity", "trades", "orders", "factor_values", "rebalances", "targets", "positions"):
         original = getattr(result, name)
         assert original.width > 0, name
@@ -115,14 +116,14 @@ def test_factor_round_trip_preserves_all_audit_tables_and_original_bars(app):
         assert app.pipeline.read_dataset(dataset.dataset_id).equals(original_frames[symbol])
         assert saved.manifest["sources"][symbol][0]["dataset_id"] == dataset.dataset_id
     assert saved.comparison.equals(restored.comparison)
-    assert app.list_runs()[0]["strategy_names"] == ["factor_portfolio"]
+    assert app.list_runs()[0]["strategy_names"] == ["unified"]
 
 
 def test_missing_ticker_aborts_before_factor_execution_and_publishes_nothing(app, monkeypatch):
     import research.backtesting.factor_engine as engine
 
     store(app, "AAA")
-    monkeypatch.setattr(engine, "run_factor_backtest", lambda *args, **kwargs: pytest.fail("Executed before preflight completed."))
+    monkeypatch.setattr(engine, "run_target_portfolio", lambda *args, **kwargs: pytest.fail("Executed before preflight completed."))
     with pytest.raises(PreflightError):
         run(app)
     assert app.list_runs() == []
@@ -131,7 +132,7 @@ def test_missing_ticker_aborts_before_factor_execution_and_publishes_nothing(app
 def test_skip_problematic_tickers_persists_errors_and_selection_bias_warning(app):
     store(app, "AAA")
     store(app, "BBB", (2, 3, 4, 5, 9))
-    report = app.factor_preflight(["AAA", "BBB"], spec=spec(), start=day(5), end=day(10), skip_problematic_tickers=True)
+    report = app.preflight(["AAA", "BBB"], strategies=[portfolio_graph(spec())], start=day(5), end=day(10), skip_problematic_tickers=True)
     assert not report.ok
     assert any(item["code"] == "retrospective_ticker_exclusion" for item in report.warnings)
     saved = run(app, skip_problematic_tickers=True)
@@ -197,8 +198,8 @@ def test_calendar_schedule_uses_real_early_close_for_decisions(app, schedule):
     app.pipeline.store.write_raw(DataRequest(
         symbol="AAA", provider="yahoo", timeframe="1d", start=stamps[0],
         end=datetime(2024, 12, 5, tzinfo=UTC)), frame)
-    saved = app.factor_backtest(
-        ["AAA"], spec=spec(schedule=ComponentSpec(schedule)),
+    saved = app.backtest(
+        ["AAA"], strategies=[portfolio_graph(spec(schedule=ComponentSpec(schedule)))],
         start=datetime(2024, 11, 29, tzinfo=UTC), end=datetime(2024, 12, 5, tzinfo=UTC))
     early_close = datetime(2024, 11, 29, 18, tzinfo=UTC)
     after_holiday = datetime(2024, 12, 2, 14, 30, tzinfo=UTC)
@@ -235,7 +236,7 @@ def test_snapshot_revisions_are_pinned_before_factor_execution(app, monkeypatch)
 
     source = store(app, "AAA")
     original = app.pipeline.read_dataset(source.dataset_id)
-    execute = engine.run_factor_backtest
+    execute = engine.run_target_portfolio
     observed = []
 
     def replace_source(frames, *args, **kwargs):
@@ -245,7 +246,7 @@ def test_snapshot_revisions_are_pinned_before_factor_execution(app, monkeypatch)
         observed.append(frames["AAA"].clone())
         return execute(frames, *args, **kwargs)
 
-    monkeypatch.setattr(engine, "run_factor_backtest", replace_source)
+    monkeypatch.setattr(engine, "run_target_portfolio", replace_source)
     saved = run(app, ("AAA",))
     assert observed[0]["close"].to_list() == original.filter(pl.col("timestamp") >= day(3))["close"].to_list()
     assert saved.manifest["sources"]["AAA"][0]["dataset_id"] == source.dataset_id

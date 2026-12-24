@@ -63,7 +63,10 @@ def load_registry(*, project_dir=None):
     root = project_root() if project_dir is None else Path(project_dir).expanduser().resolve()
     registry = builtin_registry()
     package = root / "private_strategies"
-    if not package.exists():
+    if not package.exists() or (
+        not (package / "register.py").exists()
+        and any((package / kind).is_dir() for kind in ("alphas", "strategies"))
+    ):
         return registry
     try:
         with _IMPORT_LOCK:

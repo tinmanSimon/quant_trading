@@ -1,85 +1,128 @@
-"""Interchangeable strategies are deterministic, bounded, and reproducible."""
+"""Unified factor rules, template factories, and registry serialization."""
 
+from datetime import UTC, datetime, timedelta
+import json
 import math
 
 import polars as pl
 import pytest
 
-from research.strategies import Momentum, MovingAverageCross, Strategy, StrategyRegistry, WeightedStrategy, load_strategy, strategy_spec
+from research.factors import FactorRegistry
+from research.strategies import StrategyRegistry, StrategyTemplate, UnifiedStrategy, load_strategy, strategy_spec
+from research.strategies.rules import prepare_signals
+from signal_examples import momentum, snapshot
 
 
-class Constant(Strategy):
-    name = "constant"
-    lookback = 1
+def bars(symbol, closes):
+    base = datetime(2025, 1, 2, 14, 30, tzinfo=UTC)
+    return pl.DataFrame({
+        "timestamp": [base + timedelta(hours=i) for i in range(len(closes))],
+        "symbol": [symbol] * len(closes),
+        **{name: closes for name in ("open", "high", "low", "close")},
+        "volume": [100.] * len(closes),
+    })
 
-    def __init__(self, target=1.0):
-        self.target = target
+
+class ChangeTemplate(StrategyTemplate):
+    name = "change_template"
+
+    def __init__(self, period=1):
+        self.period = period
+        self.lookback = period + 1
 
     @property
     def config(self):
-        return {"target": self.target}
+        return {"period": self.period}
 
-    def target_weight(self, history):
-        return self.target
-
-
-def test_moving_average_and_momentum_direction():
-    up = pl.DataFrame({"close": [10.0, 11.0, 12.0]})
-    down = pl.DataFrame({"close": [12.0, 11.0, 10.0]})
-    for strategy in [MovingAverageCross(fast=1, slow=3), Momentum(lookback=2)]:
-        assert strategy.lookback == 3
-        assert strategy.target_weight(up) == 1.0
-        assert strategy.target_weight(down) == 0.0
-        with pytest.raises(ValueError, match="Insufficient history"):
-            strategy.target_weight(up.head(1))
+    def build(self, timeframe):
+        return momentum(self.period, timeframe)
 
 
-@pytest.mark.parametrize("factory", [lambda: MovingAverageCross(3, 3), lambda: MovingAverageCross(0, 3), lambda: MovingAverageCross(True, 3), lambda: Momentum(0), lambda: Momentum(2.5)])
+def averages(fast=1, slow=3):
+    return UnifiedStrategy(
+        execution_timeframe="1h",
+        factors=[dict(id="fast", name="sma", lookback=fast), dict(id="slow", name="sma", lookback=slow)],
+        rules=[dict(name="buy", role="entry", condition=dict(op="gt", factor="fast", value="slow")),
+               dict(name="sell", role="exit", condition=dict(op="lte", factor="fast", value="slow"))],
+    )
+
+
+@pytest.mark.parametrize("strategy", [averages(), momentum(2)])
+def test_moving_average_and_momentum_direction_and_warmup(strategy):
+    data = snapshot({"UP": bars("UP", [10., 11., 12.]), "DOWN": bars("DOWN", [12., 11., 10.])})
+    signals = prepare_signals(strategy, {"1h": data})
+    assert strategy.lookback == 3
+    assert signals["UP"].long_entry.tolist() == [False, False, True]
+    assert not signals["UP"].exit_long.any()
+    assert not signals["DOWN"].long_entry.any()
+    assert signals["DOWN"].exit_long.tolist() == [False, False, True]
+
+
+@pytest.mark.parametrize("factory", [lambda: averages(0, 3), lambda: averages(True, 3),
+                                     lambda: averages(1, -3), lambda: momentum(0), lambda: momentum(2.5)])
 def test_invalid_builtin_configuration(factory):
     with pytest.raises(ValueError):
         factory()
 
 
-def test_combination_is_weighted_signal_not_sum_of_accounts():
-    strategy = WeightedStrategy([Constant(1.0), Constant(0.0)], [0.6, 0.4])
-    assert strategy.target_weight(pl.DataFrame({"close": [1.0]})) == 0.6
-    assert strategy.config["strategies"][0]["name"] == "constant"
-    assert strategy.lookback == 1
+def ranked(weights):
+    return UnifiedStrategy(
+        execution_timeframe="1h",
+        factors=[dict(id="price", name="close"), dict(id="return", name="momentum", lookback=1)],
+        rules=[dict(name="buy", role="entry", condition=dict(op="top_n", weights=weights, value=1))],
+    )
 
 
-@pytest.mark.parametrize("weights", [[], [0.5], [-0.1, 1.1], [0.1, 0.2], [math.nan, 0.0], [True, False]])
+@pytest.mark.parametrize("scale", [1., 10.])
+def test_weighted_ranking_combines_percentile_scores_before_entry(scale):
+    strategy = ranked([dict(factor="price", weight=0.6 * scale), dict(factor="return", weight=0.4 * scale)])
+    data = snapshot({"A": bars("A", [19., 20.]), "B": bars("B", [9., 10.])})
+    signals = prepare_signals(strategy, {"1h": data})
+    assert strategy.lookback == 2
+    assert signals["A"].long_entry.tolist() == [False, True]
+    assert signals["B"].long_entry.tolist() == [False, False]
+    # A has the higher close and B has the higher one-bar return.
+    assert json.loads(signals["A"].explain(1))["buy"]["score"] == pytest.approx(0.6 + 0.4 / 2)
+    assert json.loads(signals["B"].explain(1))["buy"]["score"] == pytest.approx(0.6 / 2 + 0.4)
+
+
+@pytest.mark.parametrize("weights", [
+    [], [dict(factor="missing")], [dict(factor="price"), dict(factor="price")],
+    [dict(factor="price", weight=-0.1)], [dict(factor="price", weight=0)],
+    [dict(factor="price", weight=math.nan)], [dict(factor="price", weight=True)],
+])
 def test_bad_combination_weights(weights):
     with pytest.raises(ValueError):
-        WeightedStrategy([Constant(), Constant()], weights)
+        ranked(weights)
 
 
-def test_strategy_registry_and_nested_ensemble_round_trip():
-    specs = [
-        {"name": "moving_average_cross", "version": "1", "config": {"fast": 2, "slow": 5}},
-        {"name": "momentum", "version": "1", "config": {"lookback": 3}},
-    ]
-    spec = {"name": "weighted", "version": "1", "config": {"strategies": specs, "weights": [0.3, 0.7]}}
+def test_strategy_registry_and_nested_weights_round_trip():
+    original = ranked([dict(factor="price", weight=3.), dict(factor="return", weight=7., direction=-1)])
+    spec = strategy_spec(original)
     strategy = load_strategy(spec)
     assert strategy_spec(strategy) == spec
-    assert strategy.lookback == 5
+    assert strategy.lookback == 2
+    spec["config"]["rules"][0]["condition"]["weights"][0]["weight"] = 100
+    assert strategy_spec(strategy) == strategy_spec(original)
 
 
 def test_custom_factory_receives_detached_configuration():
     registry = StrategyRegistry()
 
     def factory(config):
-        target = config.pop("target")
-        return Constant(target)
+        return ChangeTemplate(config.pop("period"))
 
-    registry.register("constant", "1", factory)
-    spec = {"name": "constant", "version": "1", "config": {"target": 0.7}}
-    assert registry.load(spec).target == 0.7
-    assert spec["config"] == {"target": 0.7}
+    registry.register(ChangeTemplate.name, "1", factory)
+    spec = {"name": ChangeTemplate.name, "version": "1", "config": {"period": 2}}
+    assert registry.load(spec).build("1h").lookback == 3
+    assert spec["config"] == {"period": 2}
     with pytest.raises(ValueError, match="already registered"):
-        registry.register("constant", "1", factory)
+        registry.register(ChangeTemplate.name, "1", factory)
 
 
-@pytest.mark.parametrize("spec", [{}, {"name": "momentum", "version": "2", "config": {}}, {"name": "momentum", "version": "1", "config": []}, {"name": [], "version": "1", "config": {}}])
+@pytest.mark.parametrize("spec", [{}, {"name": "unified", "version": "2", "config": {}},
+                                  {"name": "unified", "version": "1", "config": []},
+                                  {"name": [], "version": "1", "config": {}}])
 def test_invalid_specs_fail(spec):
     with pytest.raises(ValueError):
         load_strategy(spec)
@@ -87,22 +130,31 @@ def test_invalid_specs_fail(spec):
 
 def test_factory_wrong_identity_rejected():
     registry = StrategyRegistry()
-    registry.register("wrong", "1", lambda config: Constant())
+    registry.register("wrong", "1", lambda config: ChangeTemplate())
     with pytest.raises(ValueError, match="different name"):
         registry.load({"name": "wrong", "version": "1", "config": {}})
 
 
-def test_combination_clones_each_child_history():
-    class Mutate(Constant):
-        def target_weight(self, history):
-            history.replace_column(0, pl.Series("close", [999.0]))
-            return 0.0
+def test_combination_clones_each_factor_input():
+    class Mutate:
+        def calculate(self, frame):
+            frame.replace_column(frame.get_column_index("close"), pl.Series("close", [999.0]))
+            return frame["close"]
 
-    class Inspect(Constant):
-        def target_weight(self, history):
-            assert history["close"][0] == 1.0
-            return 1.0
+    class Inspect:
+        def calculate(self, frame):
+            assert frame["close"][0] == 1.
+            return frame["close"]
 
-    frame = pl.DataFrame({"close": [1.0]})
-    assert WeightedStrategy([Mutate(), Inspect()], [0.5, 0.5]).target_weight(frame) == 0.5
-    assert frame["close"][0] == 1.0
+    registry = FactorRegistry()
+    registry.register("mutate", "1", lambda spec: Mutate())
+    registry.register("inspect", "1", lambda spec: Inspect())
+    strategy = UnifiedStrategy(
+        execution_timeframe="1h", factor_registry=registry,
+        factors=[dict(id=name, name=name, lookback=1) for name in ("mutate", "inspect")],
+        rules=[dict(name="buy", role="entry", condition=dict(op="gt", factor="mutate", value="inspect"))],
+    )
+    frame = bars("A", [1.])
+    signals = prepare_signals(strategy, {"1h": snapshot({"A": frame})})
+    assert signals["A"].long_entry.tolist() == [True]
+    assert frame["close"][0] == 1.

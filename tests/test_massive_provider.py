@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import polars as pl
@@ -15,7 +16,7 @@ import requests
 from data_pipeline import DataPipeline, DataQuery, DataRequest
 from data_pipeline.exceptions import (
     DataPipelineError, DuplicateBarError, EmptyDataError, ProviderError,
-    UnsupportedRequestError,
+    SchemaValidationError, UnsupportedRequestError,
 )
 from data_pipeline.providers import MassiveProvider, ProviderRegistry, get_provider
 from data_pipeline.schemas.ohlcv import OHLCV_SCHEMA
@@ -82,8 +83,14 @@ def http(monkeypatch):
         return item if isinstance(item, Response) else Response(item)
 
     monkeypatch.setattr(requests.Session, "get", get)
-    # Retry tests exercise the policy without sleeping.
-    monkeypatch.setattr("time.sleep", lambda _: None)
+    # Retry tests exercise the policy with a fake clock.
+    now = 0.0
+
+    def advance(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr("data_pipeline.providers.massive.clock", SimpleNamespace(monotonic=lambda: now, sleep=advance))
     monkeypatch.delenv("MASSIVE_API_KEY", raising=False)
     return pending, calls
 
@@ -177,6 +184,9 @@ def test_exact_microsecond_bounds_filter_without_rounding_query(http, request_da
 @pytest.mark.parametrize("native,label", [
     (datetime(2025, 3, 7, 5, tzinfo=UTC), datetime(2025, 3, 7, tzinfo=UTC)),
     (datetime(2025, 3, 10, 4, tzinfo=UTC), datetime(2025, 3, 10, tzinfo=UTC)),
+    # From Dec 7 the exchange session starts at 21:00 ET the previous evening.
+    (datetime(2026, 12, 7, 2, tzinfo=UTC), datetime(2026, 12, 7, tzinfo=UTC)),
+    (datetime(2027, 7, 1, 1, tzinfo=UTC), datetime(2027, 7, 1, tzinfo=UTC)),
 ])
 def test_daily_labels_use_new_york_session_date_across_dst(http, request_data, native, label):
     http[0].append(payload([bar(native)]))
@@ -184,9 +194,86 @@ def test_daily_labels_use_new_york_session_date_across_dst(http, request_data, n
     result = MassiveProvider(api_key=API_KEY).fetch(request_data)
     assert result["timestamp"].to_list() == [label]
     assert "/range/1/day/" in http[1][0]["url"]
-    # The API request must reach local midnight, rather than truncate at UTC midnight.
+    # The inclusive vendor range covers exactly one trade date on these days.
     api_from, api_to = map(int, urlsplit(http[1][0]["url"]).path.split("/")[-2:])
-    assert api_from <= milliseconds(native) <= api_to
+    assert api_from == milliseconds(native)
+    assert api_to == milliseconds(native + timedelta(days=1)) - 1
+
+
+def test_daily_cutover_keeps_friday_and_monday_prices_and_excludes_tuesday(http, request_data):
+    friday = datetime(2026, 12, 4, tzinfo=UTC)
+    monday = datetime(2026, 12, 7, tzinfo=UTC)
+    tuesday = monday + timedelta(days=1)
+    http[0].append(payload([
+        bar(friday.replace(hour=5)),
+        bar(monday.replace(hour=2), o=100.25, h=103, l=96.5, c=102, v=1234.125),
+        bar(tuesday.replace(hour=2)),
+    ]))
+    result = MassiveProvider(api_key=API_KEY).fetch(
+        replace(request_data, timeframe="1d", start=friday, end=tuesday))
+    assert result.rows() == [
+        (friday, "AAPL", 100.125, 102.375, 99.0625, 101.25, 1000.125),
+        (monday, "AAPL", 100.25, 103, 96.5, 102, 1234.125),
+    ]
+
+
+def test_daily_partial_bounds_select_only_midnight_utc_labels(http, request_data):
+    monday = datetime(2026, 12, 7, tzinfo=UTC)
+    tuesday = monday + timedelta(days=1)
+    http[0].append(payload([bar(tuesday.replace(hour=2))]))
+    result = MassiveProvider(api_key=API_KEY).fetch(replace(
+        request_data, timeframe="1d", start=monday + timedelta(microseconds=1),
+        end=tuesday + timedelta(microseconds=1)))
+    assert result["timestamp"].to_list() == [tuesday]
+    lower, upper = map(int, urlsplit(http[1][0]["url"]).path.split("/")[-2:])
+    assert lower == milliseconds(tuesday.replace(hour=2))
+    assert upper == milliseconds(tuesday.replace(day=9, hour=2)) - 1
+
+
+def test_overnight_15m_bar_keeps_its_instant(http, request_data):
+    stamp = datetime(2026, 12, 7, 2, tzinfo=UTC)
+    http[0].append(payload([bar(stamp)]))
+    result = MassiveProvider(api_key=API_KEY).fetch(
+        replace(request_data, start=stamp, end=stamp + timedelta(minutes=15)))
+    assert result["timestamp"].to_list() == [stamp]
+
+
+@pytest.mark.parametrize("hour", [5, 13], ids=["midnight", "otc-0800"])
+def test_post_transition_same_day_daily_labels(http, request_data, hour):
+    label = datetime(2026, 12, 7, tzinfo=UTC)
+    http[0].append(payload([bar(label.replace(hour=hour))]))
+    result = MassiveProvider(api_key=API_KEY).fetch(
+        replace(request_data, timeframe="1d", start=label, end=label + timedelta(days=1)))
+    assert result["timestamp"].to_list() == [label]
+
+
+@pytest.mark.parametrize("native", [
+    datetime(2026, 12, 4, 2, tzinfo=UTC),  # Previous evening before the cutover
+    datetime(2026, 12, 7, 2, 0, 0, 1000, tzinfo=UTC),  # 21:00:00.001 ET
+    datetime(2026, 12, 7, 14, 30, tzinfo=UTC),  # Regular session open
+])
+def test_daily_labels_reject_unexpected_session_starts(http, request_data, native):
+    http[0].append(payload([bar(native)]))
+    with pytest.raises(SchemaValidationError):
+        MassiveProvider(api_key=API_KEY).fetch(replace(
+            request_data, timeframe="1d", start=datetime(2026, 12, 1, tzinfo=UTC),
+            end=datetime(2026, 12, 8, tzinfo=UTC)))
+
+
+@pytest.mark.parametrize("to_date", ["2026-12-08", "2026-12-09"])
+def test_daily_pagination_dates_stay_inside_overnight_session_bounds(http, request_data, to_date):
+    start = datetime(2026, 12, 7, tzinfo=UTC)
+    request_data = replace(request_data, timeframe="1d", start=start, end=start + timedelta(days=2))
+    url = f"https://api.massive.com/v2/aggs/ticker/AAPL/range/1/day/2026-12-08/{to_date}?cursor=next"
+    http[0].extend([payload([bar(start.replace(hour=2))], next_url=url),
+                    payload([bar(start.replace(day=8, hour=2))])])
+    provider = MassiveProvider(api_key=API_KEY)
+    if to_date == "2026-12-09":
+        with pytest.raises(ProviderError):
+            provider.fetch(request_data)
+        assert len(http[1]) == 1
+    else:
+        assert provider.fetch(request_data)["timestamp"].to_list() == [start, start.replace(day=8)]
 
 
 def test_extended_hours_and_real_zero_volume_are_not_silently_dropped(http, request_data):
@@ -298,13 +385,14 @@ def test_pagination_can_advance_start_but_cannot_change_semantics_or_leak_query_
     ("15m", datetime(2025, 2, 20, tzinfo=UTC), datetime(2025, 4, 2, tzinfo=UTC), 30),
     ("1h", datetime(2025, 10, 20, tzinfo=UTC), datetime(2025, 12, 2, tzinfo=UTC), 30),
     ("1d", datetime(2023, 1, 1, tzinfo=UTC), datetime(2025, 3, 12, tzinfo=UTC), 365),
+    ("1d", datetime(2025, 12, 7, tzinfo=UTC), datetime(2026, 12, 10, tzinfo=UTC), 365),
 ])
 def test_long_requests_use_bounded_contiguous_chunks(http, request_data, timeframe, start, end, maximum_days):
     produced = []
 
     def page(call):
         lower, upper = map(int, urlsplit(call["url"]).path.split("/")[-2:])
-        # Stay on a native minute boundary, or local midnight for daily bars.
+        # Stay on a native minute boundary, or the trade date's start for daily bars.
         stamp = datetime.fromtimestamp(lower / 1000, UTC)
         if timeframe != "1d":
             stamp = max(stamp + timedelta(hours=13), start)
@@ -409,7 +497,7 @@ def test_pipeline_batch_continues_and_reopened_storage_preserves_provider_and_va
     pipeline = DataPipeline(tmp_path / "data", providers=ProviderRegistry({
         "massive": MassiveProvider(api_key=API_KEY),
     }))
-    report = pipeline.fetch_many(["AAPL", "BAD", "MSFT"], provider="massive",
+    report = pipeline.fetch_many(["AAPL", "BAD", "MSFT"], provider="massive", massive_workers=1,
                                  start=request_data.start, end=request_data.end, timeframe="15m")
     assert [outcome.status for outcome in report.outcomes] == ["saved", "failed", "saved"]
     assert report.outcomes[1].error_type == "ProviderError"
@@ -485,7 +573,12 @@ def test_massive_daily_backtest_uses_prior_days_and_still_requires_complete_data
         "AAPL", days[0], end, timeframe="1d", provider="massive"))
     original = research.pipeline.read_dataset(stored.raw.dataset_id)
     kwargs = dict(provider="massive", timeframe="1d", start=days[2], end=end,
-                  strategies=[{"name": "momentum", "version": "1", "config": {"lookback": 1}}])
+                  strategies=[{"name": "unified", "version": "1", "config": {
+                      "execution_timeframe": "1d",
+                      "factors": [{"id": "m", "name": "momentum", "lookback": 1}],
+                      "rules": [{"name": "buy", "role": "entry",
+                                 "condition": {"op": "gt", "factor": "m", "value": 0}}],
+                  }}])
     if missing_index is not None:
         with pytest.raises(PreflightError) as raised:
             research.backtest(["AAPL"], **kwargs)
@@ -501,6 +594,8 @@ def test_massive_daily_backtest_uses_prior_days_and_still_requires_complete_data
         assert trades["decision_bar_timestamp"][0] == days[1]
         assert trades["bar_timestamp"][0] == days[2]
         assert trades["timestamp"][0] == days[2] + timedelta(hours=13, minutes=30)
-        assert research.load_run(run.run_id).results[0].symbol == "AAPL"
+        restored, = research.load_run(run.run_id).results
+        assert restored.symbol == "PORTFOLIO"
+        assert restored.trades["symbol"].to_list() == ["AAPL"]
     assert_frame_equal(research.pipeline.read_dataset(stored.raw.dataset_id), original)
     assert len(http[1]) == 1  # Backtesting uses only local data.

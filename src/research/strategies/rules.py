@@ -1,0 +1,517 @@
+"""Evaluate the same completed-bar factor graph for both execution policies."""
+
+from bisect import bisect_left
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from fractions import Fraction
+from functools import lru_cache
+import json
+import math
+import operator
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import polars as pl
+
+from ..availability import _DAY, _indices, execution_readiness, ready_mask
+from ..factors.panel import weighted_score_expr
+from ..progress import report_progress
+
+
+_NEW_YORK = ZoneInfo("America/New_York")
+_COMPARE = {"gt": operator.gt, "gte": operator.ge, "lt": operator.lt, "lte": operator.le,
+            "cross_above": operator.gt, "cross_below": operator.lt}
+
+
+@lru_cache(maxsize=16384)
+def _stamp(value):
+    return datetime.fromtimestamp(int(value), UTC).isoformat()
+
+
+def _number(value):
+    return float(value) if math.isfinite(value) else None
+
+
+def _mask(values):
+    """Uniform pass/availability masks need only a single backing value."""
+    if not values.any():
+        return np.broadcast_to(False, len(values))
+    if values.all():
+        return np.broadcast_to(True, len(values))
+    return values
+
+
+@dataclass(slots=True)
+class _Clock:
+    timeframe: str
+    closes: np.ndarray
+    at_close: bool
+    projections: dict = field(default_factory=dict)
+    shared: bool = False
+
+    def index(self, stamp):
+        return _indices(self.closes, stamp, self.timeframe == "1d", self.at_close)
+
+    def align(self, values, target, missing):
+        if self is target:
+            return values
+        index = self.projections.get(id(target))
+        if index is None:
+            index = self.index(target.closes)
+            if self.shared and target.shared and len(self.projections) < 8:
+                self.projections[id(target)] = index
+        return np.where(index >= 0, values[index], missing)
+
+
+@dataclass(slots=True)
+class _Series:
+    clock: _Clock
+    values: np.ndarray
+    observed: np.ndarray | None = None
+
+    def point(self, stamp, index=None):
+        i = self.clock.index(stamp) if index is None else index
+        if i < 0 or (self.observed is not None and not self.observed[i]):
+            return None, None
+        return _number(self.values[i]), _stamp(self.clock.closes[i])
+
+
+@dataclass(slots=True)
+class _Result:
+    rule: dict
+    clock: _Clock
+    inputs: dict[str, _Series]
+    known: np.ndarray
+    passed: np.ndarray
+    ranks: np.ndarray | None = None
+    scores: np.ndarray | None = None
+
+    def explain(self, i, rows):
+        op = self.rule["condition"]["op"]
+        record = dict(timeframe=self.clock.timeframe, calculation=op, role=self.rule["role"],
+                      closed_at=None, value=None, passed=False)
+        if self.ranks is not None:
+            record.update(rank=None, score=None)
+        if i < 0:
+            return record
+        stamp = self.clock.closes[i]
+        record.update(closed_at=_stamp(stamp), passed=bool(self.passed[i]), available=bool(self.known[i]))
+        if self.rule["depends_on"]:
+            # A failed prerequisite hides its downstream operands regardless of
+            # whether the ticker passes later in the backtest. The evaluation
+            # shortcut must never alter evidence already available at this bar.
+            gates = []
+            for name in self.rule["depends_on"]:
+                parent = rows[name]
+                j = i if self.clock is parent.clock else parent.clock.index(stamp)
+                gates.append(j >= 0 and parent.passed[j])
+            if not (all(gates) if self.rule["match"] == "all" else any(gates)):
+                return record
+        factors = {}
+        for alias, series in self.inputs.items():
+            value, closed_at = series.point(stamp, i if series.clock is self.clock else None)
+            factors[alias] = dict(timeframe=series.clock.timeframe, closed_at=closed_at, value=value)
+        if factors:
+            record["factors"] = factors
+            record["value"] = next(iter(factors.values()))["value"]
+        if self.ranks is not None:
+            record["rank"] = int(self.ranks[i]) if self.ranks[i] else None
+            record["score"] = _number(self.scores[i])
+            if len(factors) > 1:
+                record["value"] = record["score"]
+        return record
+
+
+@dataclass(slots=True)
+class PreparedSignals:
+    long_entry: np.ndarray
+    short_entry: np.ndarray
+    exit_long: np.ndarray
+    exit_short: np.ndarray
+    screen_exit: np.ndarray
+    _clock: _Clock
+    _results: dict[str, _Result]
+    _screen: _Result | None
+
+    def explain(self, index):
+        """Trace dependencies at each consumer's close, even on non-nested grids."""
+        stamp = self._clock.closes[index]
+        needed = {name: set() for name in self._results}
+        records = {}
+        for name, row in reversed(self._results.items()):
+            if row.rule["role"] != "filter" or not needed[name]:
+                needed[name].add(index if self._clock is row.clock else row.clock.index(stamp))
+            for i in sorted(needed[name], reverse=True):
+                record = row.explain(i, self._results)
+                if name in records:
+                    records[name].setdefault("other_observations", []).append(record)
+                else:
+                    records[name] = record
+                if i < 0:
+                    continue
+                for dep in row.rule["depends_on"]:
+                    parent = self._results[dep].clock
+                    source = i if parent is row.clock else parent.index(row.clock.closes[i])
+                    needed[dep].add(source)
+        return json.dumps({name: records[name] for name in self._results}, allow_nan=False, separators=(",", ":"))
+
+    def _prior_daily(self, index):
+        return _indices(self._screen.clock.closes, self._clock.closes[index], True, False)
+
+    def screen_exit_close(self, index):
+        if self._screen is None:
+            return None
+        i = self._prior_daily(index)
+        return datetime.fromtimestamp(int(self._screen.clock.closes[i]), UTC) if i >= 0 else None
+
+    def explain_screen_exit(self, index):
+        """Only prior daily data is available at the open."""
+        i = self._prior_daily(index)
+        return json.dumps({name: row.explain(i, self._results) for name, row in self._results.items()
+                           if row.clock.timeframe == "1d"}, allow_nan=False, separators=(",", ":"))
+
+
+def _prerequisites(rule, previous, clock):
+    # Missing inputs must not count as a failed daily screen. A known false
+    # dominates an AND and a known true dominates an OR.
+    require_all = rule["match"] == "all"
+    passed = np.full(len(clock.closes), require_all or not rule["depends_on"])
+    known = np.ones(len(clock.closes), bool)
+    for name in rule["depends_on"]:
+        parent = previous[name]
+        available = parent.clock.align(parent.known, clock, False)
+        result = parent.clock.align(parent.passed, clock, False)
+        if require_all:
+            known = (known & available) | (known & ~passed) | (available & ~result)
+            passed &= result
+        else:
+            passed |= result
+            known = (known & available) | passed
+    return passed, known
+
+
+def _eligible_for_rank(row, execution, symbol):
+    """Exclude symbols without joint warm-up before computing any percentiles."""
+    start = execution.effective_starts.get(symbol)
+    if start is None:
+        return
+    epoch = int(start.timestamp())
+    initial = start.isoformat() == execution.manifest.get("first_execution_open")
+    if row.clock.timeframe == "1d":
+        local = start.astimezone(_NEW_YORK)
+        # Daily execution clocks label the session at UTC midnight.
+        ready_for_screen = initial or epoch % _DAY == 0 or (local.hour, local.minute) <= (9, 30)
+        first = np.searchsorted(row.clock.closes, epoch - epoch % _DAY) - int(ready_for_screen)
+    else:
+        first = np.searchsorted(row.clock.closes, epoch - epoch % _DAY if initial else epoch)
+        if row.clock.at_close:
+            # A portfolio starting at the session open can rebalance on the
+            # preceding session's final close, including its intraday ranks.
+            bars = execution.bars[symbol]
+            i = bisect_left(bars, start, key=operator.attrgetter("open"))
+            if i and bars[i - 1].close.date() < start.date():
+                cutoff = int(bars[i - 1].close.timestamp())
+                first = min(first, np.searchsorted(row.clock.closes, cutoff))
+    row.passed[:max(0, first)] = False
+    row.known[:max(0, first)] = False
+
+
+def _rank(rows, execution, condition):
+    """Rank complete candidates in bounded blocks, preserving symbol order for ties."""
+    distinct = {id(r.clock): r.clock.closes for r in rows.values()}
+    timestamps = max(distinct.values(), key=len)
+    for other in distinct.values():
+        if not np.array_equal(other, timestamps[-len(other):]):
+            timestamps = np.union1d(timestamps, other)
+    for symbol, row in rows.items():
+        _eligible_for_rank(row, execution, symbol)
+        row.ranks = np.zeros(len(row.passed), dtype=np.int32)
+        row.scores = np.full(len(row.passed), np.nan)
+
+    weights = condition["weights"]
+    names = [item["factor"] for item in weights]
+    score = weighted_score_expr((f"x{i}", item["weight"], item["direction"]) for i, item in enumerate(weights))
+    width = max(1, 500_000 // len(rows))
+    for offset in range(0, len(timestamps), width):
+        block = timestamps[offset:offset + width]
+        columns = {"timestamp": [], **{f"x{i}": [] for i in range(len(names))}}
+        locations = []
+        for symbol in sorted(rows):
+            row = rows[symbol]
+            times = row.clock.closes
+            first = np.searchsorted(times, block[0])
+            last = np.searchsorted(times, block[-1], side="right")
+            selected = np.flatnonzero(row.passed[first:last]) + first
+            if not len(selected):
+                continue
+            stamps = times[selected]
+            columns["timestamp"].append(stamps)
+            for i, alias in enumerate(names):
+                source = row.inputs[alias]
+                indices = selected if source.clock is row.clock else source.clock.index(stamps)
+                columns[f"x{i}"].append(source.values[indices])
+            locations.append((row, selected))
+        if not locations:
+            continue
+        data = pl.DataFrame({name: np.concatenate(parts) for name, parts in columns.items()})
+        ranked = data.select("timestamp", score.alias("score")).select(
+            "score", pl.col("score").rank("ordinal", descending=True).over("timestamp").alias("rank"),
+            pl.len().over("timestamp").alias("count"))
+        scores, ranks = ranked["score"].to_numpy(), ranked["rank"].to_numpy()
+        limit = condition["value"]
+        if condition["op"] == "percentile":
+            # Keep exactly seven out of a hundred for 0.07, even though its
+            # binary product with 100 is slightly larger than seven.
+            fraction = Fraction(str(limit))
+            counts = ranked["count"].to_numpy()
+            limits = np.array([math.ceil(n * fraction) for n in range(len(rows) + 1)])
+            limit = limits[counts]
+        passing = ranks <= limit
+        start = 0
+        for row, indices in locations:
+            end = start + len(indices)
+            row.ranks[indices] = ranks[start:end]
+            row.scores[indices] = scores[start:end]
+            row.passed[indices] = passing[start:end]
+            start = end
+
+
+class FactorStore:
+    """Lazy per-symbol factor values and shared native clocks for both rule APIs."""
+
+    def __init__(self, strategy, snapshots, *, alpha_cache=None):
+        if set(strategy.lookbacks) - snapshots.keys():
+            raise ValueError("Missing a required timeframe for unified calculations.")
+        self.strategy = strategy
+        self.snapshots = snapshots
+        self.execution = snapshots[strategy.execution_timeframe]
+        self.symbols = sorted(self.execution.frames)
+        if not self.symbols:
+            raise ValueError("At least one ticker is required.")
+        self.clocks, shared = {}, {}
+        for tf in strategy.lookbacks:
+            feed = snapshots[tf]
+            for symbol in self.symbols:
+                bars = feed.bars.get(symbol)
+                if not bars or symbol not in feed.frames or feed.frames[symbol].height != len(bars):
+                    raise ValueError(f"{symbol}: missing or misaligned {tf} history.")
+                key = tf, id(bars)
+                if key not in shared:
+                    closes = np.fromiter((b.close.timestamp() for b in bars), dtype=np.int64, count=len(bars))
+                    shared[key] = _Clock(tf, closes, strategy.mode == "portfolio" or strategy.execution_timeframe == "1d")
+                else:
+                    shared[key].shared = True
+                self.clocks[symbol, tf] = shared[key]
+        self.keys = {f["id"]: (f["timeframe"], f["name"], f["version"], f["lookback"],
+                               json.dumps(f["config"], sort_keys=True)) for f in strategy.factors}
+        self.cache = {s: {} for s in self.symbols}
+        self.alpha_cache = alpha_cache
+        self.readiness = execution_readiness(snapshots, strategy.lookbacks, strategy.execution_timeframe,
+                                              portfolio=strategy.mode == "portfolio")
+        self._rule_masks = {}
+        if self.readiness:
+            # Exit-only rules must still work when an unrelated entry input
+            # goes missing. Find filters that screen the entry universe.
+            self._entry_rules = {strategy.selection} if strategy.selection else set()
+            for rule in reversed(strategy.ordered_rules):
+                if rule["role"] in ("entry", "short_entry") or rule["name"] in self._entry_rules:
+                    self._entry_rules.add(rule["name"])
+                    self._entry_rules.update(rule["depends_on"])
+
+    def rule_readiness(self, symbol, rule):
+        """Return point-in-time eligibility on the rule's own completed clock."""
+        if not self.readiness:
+            return None
+        tf = rule["timeframe"]
+        screening = rule["name"] in self._entry_rules
+        if screening and tf == self.strategy.execution_timeframe:
+            return self.readiness.get(symbol)
+        key = symbol, rule["name"]
+        if key not in self._rule_masks:
+            # A daily ranking freezes at its own close. Intraday gaps cannot
+            # change its membership, even if they delay an individual entry.
+            cond = rule["condition"]
+            steps = 2 if cond["op"] in ("cross_above", "cross_below") else 1
+            needs = {tf: self.strategy.lookbacks[tf] if screening else steps}
+            for alias in self.strategy.rule_inputs[rule["name"]]:
+                source = self.keys[alias][0]
+                count = cond.get("history", {}).get(alias, steps)
+                n = self.strategy.observations[alias] + count - 1
+                needs[source] = max(needs.get(source, 0), n)
+            mask = None
+            for source, n in needs.items():
+                ready = ready_mask(self.snapshots[source], symbol, n)
+                if ready is not None:
+                    aligned = self.clocks[symbol, source].align(ready, self.clocks[symbol, tf], False)
+                    mask = aligned if mask is None else mask & aligned
+            self._rule_masks[key] = mask
+        return self._rule_masks[key]
+
+    def unavailable_portfolio_row(self, symbol, index):
+        ready = self.readiness.get(symbol)
+        if ready is not None and not ready[index]:
+            # Null selection freezes an existing holding. False would sell it.
+            return {**dict.fromkeys(self.keys), "__closed_at": {}, "__selected": None}
+        return None
+
+    def _calculate(self, frame, alias):
+        spec = self.strategy.factor_specs[alias]
+        values = self.strategy.factor_registry.load(spec).calculate(frame.clone())
+        if (not isinstance(values, pl.Series) or len(values) != frame.height
+                or not (values.dtype.is_numeric() or values.dtype == pl.Null)):
+            raise ValueError(f"{alias} must return one numeric value per input bar.")
+        values = values.cast(pl.Float64).to_numpy()
+        warmup = self.strategy.observations[alias] - 1
+        if warmup and np.isfinite(values[:warmup]).any():
+            values = values.copy()
+            values[:warmup] = np.nan
+        return values
+
+    def _values(self, frame, alias, available):
+        if available is None or available.all():
+            return self._calculate(frame, alias)
+        # Restart stateful indicators at every break. A placeholder
+        # for marking a holding must never enter a calculation.
+        values = np.full(frame.height, np.nan)
+        edges = np.flatnonzero(np.diff(available, prepend=False, append=False))
+        for start, end in edges.reshape(-1, 2):
+            if end - start >= self.strategy.observations[alias]:
+                part = frame.slice(int(start), int(end - start))
+                values[start:end] = self._calculate(part, alias)
+        return values
+
+    def factor(self, symbol, alias):
+        key = self.keys[alias]
+        cache = self.cache[symbol]
+        if key not in cache:
+            feed = self.snapshots[key[0]]
+            frame = feed.frames[symbol]
+            available = getattr(feed, "availability", {}).get(symbol)
+            if self.alpha_cache is None:
+                values = self._values(frame, alias, available)
+            else:
+                values = self.alpha_cache.values(
+                    symbol, alias, frame.height, lambda: self._values(frame, alias, available))
+            observed = getattr(feed, "observed", {}).get(symbol)
+            cache[key] = _Series(self.clocks[symbol, key[0]], values, observed)
+        return cache[key]
+
+
+class _Graph(FactorStore):
+    def __init__(self, strategy, snapshots, progress, *, alpha_cache=None):
+        super().__init__(strategy, snapshots, alpha_cache=alpha_cache)
+        self.results = {s: {} for s in self.symbols}
+        total = len(self.symbols) * (len(strategy.rules) + int(strategy.mode == "portfolio"))
+        completed = 0
+        for rule in strategy.ordered_rules:
+            name = rule["name"]
+            for symbol in self.symbols:
+                report_progress(progress, "preparation", completed=completed, total=total,
+                                strategy=strategy.name, symbol=symbol, unit="calculations")
+                self.results[symbol][name] = self.evaluate(symbol, rule)
+                completed += 1
+            if rule["condition"]["op"] in {"top_n", "percentile"}:
+                _rank({s: self.results[s][name] for s in self.symbols}, self.execution, rule["condition"])
+            for symbol in self.symbols:
+                row = self.results[symbol][name]
+                row.passed, row.known = _mask(row.passed), _mask(row.known)
+        if strategy.mode == "portfolio":
+            for symbol in self.symbols:
+                report_progress(progress, "preparation", completed=completed, total=total,
+                                strategy=strategy.name, symbol=symbol, unit="calculations")
+                for alias in self.keys:
+                    self.factor(symbol, alias)
+                completed += 1
+        report_progress(progress, "preparation", completed=completed, total=total,
+                        strategy=strategy.name, unit="calculations")
+        for clock in self.clocks.values():
+            clock.projections.clear()
+
+    def evaluate(self, symbol, rule):
+        clock = self.clocks[symbol, rule["timeframe"]]
+        passed, known = _prerequisites(rule, self.results[symbol], clock)
+        ready = self.rule_readiness(symbol, rule)
+        if ready is not None:
+            passed &= ready
+            known &= ready
+        cond = rule["condition"]
+        op = cond["op"]
+        inputs = {}
+        if op != "always" and passed.any():
+            # A symbol which never passes its gate needs no downstream factor.
+            inputs = {key: self.factor(symbol, key) for key in self.strategy.rule_inputs[rule["name"]]}
+            values = {key: source.clock.align(source.values, clock, np.nan) for key, source in inputs.items()}
+            for series in values.values():
+                known[passed & ~np.isfinite(series)] = False
+            passed &= known
+            if op in _COMPARE:
+                left = values[cond["factor"]]
+                right = cond["value"]
+                if isinstance(right, str):
+                    right = values[right]
+                result = _COMPARE[op](left, right)
+                if op in {"cross_above", "cross_below"}:
+                    current = left - right
+                    valid = np.isfinite(current[:-1])
+                    known[1:] &= valid | ~passed[1:]
+                    known[0] = known[0] and not passed[0]
+                    before = current[:-1] <= 0 if op == "cross_above" else current[:-1] >= 0
+                    result[1:] &= valid & before
+                    result[0] = False
+                passed &= result
+        return _Result(rule, clock, inputs, known, passed)
+
+    def signals(self, symbol):
+        clock = self.clocks[symbol, self.strategy.execution_timeframe]
+        inactive = np.broadcast_to(False, len(clock.closes))
+        actions = {}
+        rows = self.results[symbol]
+        for result in rows.values():
+            role = result.rule["role"]
+            if role != "filter":
+                actions[role] = actions[role] | result.passed if role in actions else result.passed
+        screen = rows.get(self.strategy.exit_on_screen_failure)
+        screen_exit = inactive
+        if screen is not None:
+            previous = _indices(screen.clock.closes, clock.closes, True, False)
+            available = previous >= self.strategy.lookbacks["1d"] - 1
+            screen_exit = available & screen.known[previous] & ~screen.passed[previous]
+        return PreparedSignals(actions.get("entry", inactive), actions.get("short_entry", inactive),
+                               actions.get("exit", inactive), actions.get("short_exit", inactive),
+                               screen_exit, clock, rows, screen)
+
+    def portfolio(self, symbol, index):
+        """Materialize point-in-time values only on actual rebalance decisions."""
+        unavailable = self.unavailable_portfolio_row(symbol, index)
+        if unavailable is not None:
+            return unavailable
+        clock = self.clocks[symbol, self.strategy.execution_timeframe]
+        stamp = clock.closes[index]
+        values, closes = {}, {}
+        for alias in self.keys:
+            values[alias], closes[alias] = self.factor(symbol, alias).point(stamp)
+        selection = self.results[symbol].get(self.strategy.selection)
+        selected = True
+        if selection is not None:
+            i = selection.clock.index(stamp)
+            selected = bool(selection.passed[i]) if i >= 0 and selection.known[i] else None
+        return {**values, "__closed_at": closes, "__selected": selected}
+
+
+def prepare_signals(strategy, snapshots, *, progress=None, alpha_cache=None):
+    if strategy.mode != "signals":
+        raise ValueError("Signal preparation requires signals mode.")
+    if hasattr(strategy, "functions"):
+        from ..files.runtime import LiveSignals
+        return LiveSignals(strategy, snapshots, alpha_cache=alpha_cache)
+    graph = _Graph(strategy, snapshots, progress, alpha_cache=alpha_cache)
+    return {symbol: graph.signals(symbol) for symbol in graph.symbols}
+
+
+def prepare_portfolio(strategy, snapshots, *, progress=None, alpha_cache=None):
+    if strategy.mode != "portfolio":
+        raise ValueError("Portfolio preparation requires portfolio mode.")
+    if hasattr(strategy, "functions"):
+        from ..files.runtime import Evaluator
+        return Evaluator(strategy, snapshots, alpha_cache=alpha_cache).portfolio
+    return _Graph(strategy, snapshots, progress, alpha_cache=alpha_cache).portfolio

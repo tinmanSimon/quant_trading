@@ -1,11 +1,14 @@
-"""Sequential independent fetch attempts with structured outcomes."""
+"""Independent ticker downloads, with serialized planning and publication."""
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime
 import json
+from threading import Event, Lock
+from time import monotonic
 from typing import TYPE_CHECKING, Callable
 
 import polars as pl
@@ -16,6 +19,10 @@ from .models import DataQuery, DataRequest
 from .providers import MassiveProvider, ProviderRegistry, YFinanceProvider
 from .providers.massive import _validate_request_interval
 from .quality import merge_quality
+
+DEFAULT_MASSIVE_WORKERS = 8
+MAX_MASSIVE_WORKERS = 32
+
 
 if TYPE_CHECKING:
     from .api import DataPipeline
@@ -86,6 +93,7 @@ def fetch_many(pipeline: DataPipeline, *, tickers, start, end, timeframe="1d",
                provider="yahoo", skip_missing_ohlc: bool | None = None,
                skip_invalid_bars: bool | None = None,
                massive_request_interval_seconds: float | None = None,
+               massive_workers: int | None = None,
                overlap_policy: str = "error",
                progress: Callable[[dict], None] | None = None) -> BatchFetchReport:
     """Save each ticker independently, recording ordinary failures and quality.
@@ -93,7 +101,7 @@ def fetch_many(pipeline: DataPipeline, *, tickers, start, end, timeframe="1d",
     ``None`` preserves the pipeline's registered provider configuration. An
     explicit Yahoo skip setting uses a separate provider for this batch only,
     preserving the other policy and timeout from the registered provider.
-    Massive uses one batch-local provider so pacing also spans ticker changes;
+    Massive uses up to 8 workers by default, sharing one batch-local provider;
     an explicit interval overrides its configured value without changing the registry.
     ``error`` keeps strict overlap rejection. ``refresh_overlap`` skips covered
     requests and otherwise fetches the union with overlapping active raw batches,
@@ -114,8 +122,14 @@ def fetch_many(pipeline: DataPipeline, *, tickers, start, end, timeframe="1d",
     tickers = tuple(tickers)
     if not tickers:
         raise InvalidDataRequestError("Supply at least one ticker.")
+    massive = isinstance(provider, str) and provider.strip().lower() == "massive"
+    if massive_workers is not None:
+        if not massive:
+            raise InvalidDataRequestError("massive_workers is a Massive-specific setting.")
+        if type(massive_workers) is not int or not 1 <= massive_workers <= MAX_MASSIVE_WORKERS:
+            raise InvalidDataRequestError(f"massive_workers must be an integer from 1 to {MAX_MASSIVE_WORKERS}.")
     if massive_request_interval_seconds is not None:
-        if not isinstance(provider, str) or provider.strip().lower() != "massive":
+        if not massive:
             raise InvalidDataRequestError("massive_request_interval_seconds is a Massive-specific setting.")
         try:
             massive_request_interval_seconds = _validate_request_interval(massive_request_interval_seconds)
@@ -137,129 +151,223 @@ def fetch_many(pipeline: DataPipeline, *, tickers, start, end, timeframe="1d",
         pipeline = DataPipeline(pipeline.store.data_dir, providers=ProviderRegistry({
             "yahoo": YFinanceProvider(**options),
         }))
-    outcomes = []
-    batch_pipeline = None
-    for index, ticker in enumerate(tickers, 1):
-        symbol = str(ticker)
-        details, ranges = {}, []
+    workers = min(len(tickers), massive_workers or DEFAULT_MASSIVE_WORKERS) if massive else 0
+    batch = _Batch(pipeline, len(tickers), overlap_policy, progress, massive_request_interval_seconds)
+    return batch.run(tickers, workers, start=start, end=end, timeframe=timeframe, provider=provider)
 
-        def notify(status):
-            if progress is not None:
-                event = {"ticker": symbol, "index": index, "total": len(tickers), "status": status,
-                         "requested_start": details.get("requested_start"),
-                         "requested_end": details.get("requested_end"), "fetch_ranges": deepcopy(ranges)}
-                try:
-                    progress(event)
-                except Exception:
-                    # Presentation failures must not change publication outcomes.
-                    pass
 
-        try:
-            request = DataRequest(symbol=ticker, start=start, end=end, timeframe=timeframe, provider=provider)
-            symbol = request.symbol
-            details.update(requested_start=request.start, requested_end=request.end)
-            supersedes, covering = (), ()
-            requests, merge_request = (request,), request
-            if overlap_policy != "error":
-                existing = pipeline.list_datasets(DataQuery(
-                    layer="raw", dataset=request.dataset, provider=request.provider,
-                    symbol=request.symbol, timeframe=request.timeframe,
-                ))
-                if overlap_policy == "fetch_missing":
-                    plan = plan_missing_fetch(request, existing)
-                    requests, merge_request = plan.fetch_requests, plan.merge_request
-                else:
-                    plan = plan_fetch(request, existing)
-                    requests = (plan.fetch_request,) if plan.fetch_request is not None else ()
-                supersedes, covering = plan.supersedes, plan.existing_dataset_ids
-            if not requests:
+class _Ticker:
+    """All mutable range, outcome and publication state belongs to the calling thread."""
+
+    def __init__(self, index, ticker):
+        self.index = index
+        self.symbol = str(ticker)
+        self.ranges = []
+        self.details = {}
+        self.chunks = []
+        self.position = 0
+
+    def plan(self, pipeline, request, policy):
+        self.request = request
+        self.symbol = request.symbol
+        self.details.update(requested_start=request.start, requested_end=request.end)
+        self.supersedes = ()
+        self.requests = (request,)
+        if policy != "error":
+            existing = pipeline.list_datasets(DataQuery(
+                layer="raw", dataset=request.dataset, provider=request.provider,
+                symbol=request.symbol, timeframe=request.timeframe,
+            ))
+            if policy == "fetch_missing":
+                plan = plan_missing_fetch(request, existing)
+                self.requests, self.merge_request = plan.fetch_requests, plan.merge_request
+            else:
+                plan = plan_fetch(request, existing)
+                self.requests = (plan.fetch_request,) if plan.fetch_request is not None else ()
+            self.supersedes = plan.supersedes
+            if not self.requests:
+                covering = plan.existing_dataset_ids
                 quality = merge_quality([item.quality for item in existing if item.dataset_id in covering])
                 quality_data = json.loads(json.dumps(asdict(quality), default=lambda value: value.isoformat()))
-                outcomes.append(FetchOutcome(symbol, "skipped", covering, quality=quality_data,
-                                             warning_message=_quality_warning(quality, request), **details))
-                notify("skipped")
-                continue
-            ranges = [{"start": item.start.isoformat(), "end": item.end.isoformat(),
-                       "status": "pending", "row_count": 0} for item in requests]
-            details.update(fetch_start=requests[0].start, fetch_end=requests[-1].end)
-            notify("fetching")
-            if batch_pipeline is None:
-                if request.provider == "massive":
-                    adapter = pipeline.providers.get("massive")
-                    if isinstance(adapter, MassiveProvider):
-                        adapter = adapter.with_request_interval(massive_request_interval_seconds)
-                    elif massive_request_interval_seconds is not None:
-                        raise InvalidDataRequestError("Massive request pacing requires a MassiveProvider.")
-                    from .api import DataPipeline
+                return FetchOutcome(self.symbol, "skipped", covering, quality=quality_data,
+                                    warning_message=_quality_warning(quality, request), **self.details)
+        self.ranges = [{"start": item.start.isoformat(), "end": item.end.isoformat(),
+                        "status": "pending", "row_count": 0} for item in self.requests]
+        self.details.update(fetch_start=self.requests[0].start, fetch_end=self.requests[-1].end)
+        return None
 
-                    batch_pipeline = DataPipeline(pipeline.store.data_dir, providers=ProviderRegistry({
-                        "massive": adapter,
-                    }))
-                else:
-                    batch_pipeline = pipeline
-            if overlap_policy == "fetch_missing":
-                chunks = []
-                adapter = batch_pipeline.providers.get(request.provider)
-                for gap, record in zip(requests, ranges):
-                    record["status"] = "fetching"
-                    notify("fetching")
-                    try:
-                        fetched = adapter.fetch_result(gap)
-                        if fetched.frame.is_empty():
-                            raise EmptyDataError("Provider returned no bars for this missing range.")
-                    except EmptyDataError:
-                        record["status"] = "empty"
-                        notify("fetching")
-                        continue
-                    except Exception:
-                        record["status"] = "failed"
-                        raise
-                    record.update(status="fetched", row_count=fetched.frame.height)
-                    details["fetched_row_count"] = details.get("fetched_row_count", 0) + fetched.frame.height
-                    chunks.append((gap, fetched))
-                    notify("fetching")
-                if not chunks:
-                    raise EmptyDataError("No bars returned for any missing range; existing data was preserved.")
-                result = batch_pipeline.store.merge_raw(merge_request, chunks, supersedes=supersedes)
-                empty_count = sum(item["status"] == "empty" for item in ranges)
-                if empty_count:
-                    details["warning_message"] = (f"{empty_count} missing range(s) returned no bars. "
-                                                  "Only returned bars and existing history were saved; "
-                                                  "see fetch_ranges for the empty ranges.")
-                status = "merged" if supersedes else "saved"
+    def receive(self, result, policy):
+        """Collect one range, allowing empty gaps only in a local merge."""
+        record = self.ranges[self.position]
+        try:
+            fetched = result()
+            if policy == "fetch_missing" and fetched.frame.is_empty():
+                raise EmptyDataError("Provider returned no bars for this missing range.")
+        except EmptyDataError:
+            if policy != "fetch_missing":
+                raise
+            record["status"] = "empty"
+        else:
+            record.update(status="fetched", row_count=fetched.frame.height)
+            self.details["fetched_row_count"] = self.details.get("fetched_row_count", 0) + fetched.frame.height
+            self.chunks.append((self.requests[self.position], fetched))
+        self.position += 1
+
+    def publish(self, store, policy):
+        if policy == "fetch_missing":
+            if not self.chunks:
+                raise EmptyDataError("No bars returned for any missing range; existing data was preserved.")
+            result = store.merge_raw(self.merge_request, self.chunks, supersedes=self.supersedes)
+            empty_count = len(self.ranges) - len(self.chunks)
+            if empty_count:
+                self.details["warning_message"] = (
+                    f"{empty_count} missing range(s) returned no bars. "
+                    "Only returned bars and existing history were saved; see fetch_ranges for the empty ranges."
+                )
+            status = "merged" if self.supersedes else "saved"
+        else:
+            (target, fetched), = self.chunks
+            if self.supersedes:
+                result = store.refresh_raw(target, fetched.frame, supersedes=self.supersedes, quality=fetched.quality)
+                status = "refreshed"
             else:
-                target = requests[0]
-                ranges[0]["status"] = "fetching"
-                notify("fetching")
-                try:
-                    fetched = batch_pipeline.providers.get(target.provider).fetch_result(target)
-                except Exception:
-                    ranges[0]["status"] = "failed"
-                    raise
-                ranges[0].update(status="fetched", row_count=fetched.frame.height)
-                details["fetched_row_count"] = fetched.frame.height
-                if supersedes:
-                    result = batch_pipeline.store.refresh_raw(
-                        target, fetched.frame, supersedes=supersedes, quality=fetched.quality,
-                    )
-                else:
-                    result = batch_pipeline.store.write_raw(target, fetched.frame, quality=fetched.quality)
-                status = "refreshed" if supersedes else "saved"
-            metadata = json.loads(result.to_json())
-            quality_warning = _quality_warning(result.quality, request)
-            if quality_warning:
-                details["warning_message"] = " ".join(filter(None, [details.get("warning_message"), quality_warning]))
-            outcomes.append(FetchOutcome(
-                symbol, status, (result.dataset_id,), result.row_count,
-                quality=metadata.get("quality"), first_timestamp=result.first_timestamp,
-                last_timestamp=result.last_timestamp, replaced_dataset_ids=supersedes,
-                fetch_ranges=tuple(deepcopy(ranges)), **details,
-            ))
-            notify(status)
+                result = store.write_raw(target, fetched.frame, quality=fetched.quality)
+                status = "saved"
+        quality_warning = _quality_warning(result.quality, self.request)
+        if quality_warning:
+            self.details["warning_message"] = " ".join(filter(None, [self.details.get("warning_message"), quality_warning]))
+        return FetchOutcome(
+            self.symbol, status, (result.dataset_id,), result.row_count, quality=json.loads(result.to_json())["quality"],
+            first_timestamp=result.first_timestamp, last_timestamp=result.last_timestamp,
+            replaced_dataset_ids=self.supersedes, fetch_ranges=tuple(deepcopy(self.ranges)), **self.details,
+        )
+
+    def failure(self, exc, policy):
+        if self.position < len(self.ranges) and self.ranges[self.position]["status"] == "fetching":
+            self.ranges[self.position]["status"] = "failed"
+        status = "empty" if policy != "error" and isinstance(exc, EmptyDataError) else "failed"
+        return FetchOutcome(self.symbol, status, error_type=type(exc).__name__, error_message=str(exc),
+                            fetch_ranges=tuple(deepcopy(self.ranges)), **self.details)
+
+
+class _Batch:
+    """Bound downloads in flight. Only the coordinator plans, publishes and notifies."""
+
+    def __init__(self, pipeline, total, policy, progress, interval):
+        self.pipeline = pipeline
+        self.policy = policy
+        self.progress = progress
+        self.interval = interval
+        self.outcomes = [None] * total
+        self.pending = {}
+        self.pool = None
+        self.adapter = None
+        self.cancel = Event()
+        self.lock = Lock()
+        self.started = monotonic()
+        self.completed = self.responses = self.downloaded = 0
+
+    def record_response(self, byte_count):
+        with self.lock:
+            self.responses += 1
+            self.downloaded += byte_count
+
+    def notify(self, job, status="fetching"):
+        if self.progress is None:
+            return
+        event = {"ticker": job.symbol, "index": job.index, "total": len(self.outcomes), "status": status,
+                 "requested_start": job.details.get("requested_start"),
+                 "requested_end": job.details.get("requested_end"), "fetch_ranges": deepcopy(job.ranges)}
+        if self.pool is not None:
+            with self.lock:
+                responses, downloaded = self.responses, self.downloaded
+            elapsed = max(0., monotonic() - self.started)
+            remaining = len(self.outcomes) - self.completed
+            event.update(completed=self.completed, elapsed_seconds=elapsed,
+                         tickers_per_minute=self.completed * 60 / elapsed if elapsed else 0.,
+                         eta_seconds=elapsed * remaining / self.completed if self.completed else None,
+                         downloaded_bytes=downloaded, requests_completed=responses,
+                         bytes_per_second=downloaded / elapsed if elapsed else 0.)
+        try:
+            self.progress(event)
+        except Exception:
+            # Observer failures cannot change the status of a committed transaction.
+            pass
+
+    def provider(self, request):
+        if request.provider != "massive":
+            return self.pipeline.providers.get(request.provider)
+        if self.adapter is None:
+            adapter = self.pipeline.providers.get("massive")
+            if isinstance(adapter, MassiveProvider):
+                adapter = adapter.with_request_interval(self.interval)
+                adapter.cancel_event = self.cancel
+                if self.progress is not None:
+                    adapter.on_response = self.record_response
+            elif self.interval is not None:
+                raise InvalidDataRequestError("Massive request pacing requires a MassiveProvider.")
+            self.adapter = adapter
+        return self.adapter
+
+    def advance(self, job, *, request_args=None, future=None):
+        """Advance through local steps until another download is required or the ticker is finished."""
+        try:
+            outcome = None
+            if future is None:
+                request = DataRequest(**request_args)
+                outcome = job.plan(self.pipeline, request, self.policy)
+                if outcome is None:
+                    self.notify(job)
+                    job.adapter = self.provider(request)
+            else:
+                job.receive(future.result, self.policy)
+                if self.policy == "fetch_missing":
+                    self.notify(job)
+            if outcome is None:
+                while job.position < len(job.requests):
+                    gap = job.requests[job.position]
+                    job.ranges[job.position]["status"] = "fetching"
+                    self.notify(job)
+                    if self.pool is not None:
+                        pending = self.pool.submit(job.adapter.fetch_result, gap)
+                        self.pending[pending] = job
+                        return
+                    job.receive(lambda: job.adapter.fetch_result(gap), self.policy)
+                    if self.policy == "fetch_missing":
+                        self.notify(job)
+                outcome = job.publish(self.pipeline.store, self.policy)
         except Exception as exc:
-            # Deliberate interrupt/SystemExit still stop the batch.
-            status = "empty" if overlap_policy != "error" and isinstance(exc, EmptyDataError) else "failed"
-            outcomes.append(FetchOutcome(symbol, status, error_type=type(exc).__name__,
-                                         error_message=str(exc), fetch_ranges=tuple(deepcopy(ranges)), **details))
-            notify(status)
-    return BatchFetchReport(tuple(outcomes))
+            outcome = job.failure(exc, self.policy)
+        self.outcomes[job.index - 1] = outcome
+        self.completed += 1
+        self.notify(job, outcome.status)
+
+    def collect(self):
+        # A heartbeat keeps elapsed time and speed current during a long
+        # multi-page request, including waits for the shared rate limit.
+        done, _ = wait(self.pending, timeout=0.5 if self.progress else None, return_when=FIRST_COMPLETED)
+        if not done:
+            self.notify(next(iter(self.pending.values())))
+        for future in done:
+            self.advance(self.pending.pop(future), future=future)
+
+    def run(self, tickers, workers, **bounds):
+        self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="massive") if workers else None
+        try:
+            for index, ticker in enumerate(tickers, 1):
+                job = _Ticker(index, ticker)
+                # Replan duplicate symbols after the previous publication. A stale
+                # second merge plan could otherwise target superseded revisions.
+                while self.pending and (len(self.pending) >= workers or any(
+                        other.symbol == job.symbol.strip() for other in self.pending.values())):
+                    self.collect()
+                self.advance(job, request_args=dict(symbol=ticker, **bounds))
+            while self.pending:
+                self.collect()
+        finally:
+            if self.pool is not None:
+                self.cancel.set()
+                self.pool.shutdown(wait=True, cancel_futures=True)
+                if isinstance(self.adapter, MassiveProvider):
+                    self.adapter.on_response = None
+        return BatchFetchReport(tuple(self.outcomes))

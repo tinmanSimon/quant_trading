@@ -93,19 +93,57 @@ def test_missing_underlying_warmup_bar_fails_even_when_execution_data_is_complet
                          timeframe="1d", lookback=1, layer="processed", pipeline_id=output.pipeline_id)
 
 
-def test_intraday_aggregate_cannot_conceal_missing_source_minute(tmp_path):
+@pytest.mark.parametrize("fill,incomplete", [
+    (False, "aggregate_available"), (True, "aggregate_available"), (True, "drop"),
+])
+@pytest.mark.parametrize("stretches", [False, True])
+def test_intraday_aggregate_cannot_conceal_missing_source_minute(tmp_path, fill, incomplete, stretches):
     pipeline = DataPipeline(tmp_path)
     frame = prices()
-    missing = frame["timestamp"][3]
+    # For a dropped bucket, even matching input/output timestamps cannot justify a fill.
+    missing = frame["timestamp"][60 if incomplete == "drop" else 3]
     raw = pipeline.ingest_frame(DataRequest("AAPL", START, END, timeframe="1m"),
                                 frame.filter(pl.col("timestamp") != missing)).raw
-    processor = ResampleRegularHours30m.for_dates(START.date(), SECOND.date(), incomplete="aggregate_available")
+    processor = ResampleRegularHours30m.for_dates(START.date(), SECOND.date(), incomplete=incomplete)
     with warnings.catch_warnings(record=True):
         output = pipeline.process(raw.dataset_id, processors=[processor])
-    assert pipeline.read_dataset(output.dataset_id).height == 26
+    assert pipeline.read_dataset(output.dataset_id).height == (25 if incomplete == "drop" else 26)
     with pytest.raises(PreflightError, match="incomplete raw source coverage"):
         prepare_snapshot(pipeline, tickers=["AAPL"], start=START, end=END,
-                         timeframe="30m", lookback=0, layer="processed", pipeline_id=output.pipeline_id)
+                         timeframe="30m", lookback=0, layer="processed", pipeline_id=output.pipeline_id,
+                         fill_isolated_intraday_bars=fill, trade_valid_stretches=stretches)
+
+
+@pytest.mark.parametrize("gap", ["both", "source_only", "output_only", "reported"])
+@pytest.mark.parametrize("stretches", [False, True])
+def test_processed_fill_requires_matching_unreported_native_gap(tmp_path, gap, stretches):
+    pipeline = DataPipeline(tmp_path)
+    frame = prices("15m")
+    missing = frame["timestamp"][3]
+    with_gap = frame.filter(pl.col("timestamp") != missing)
+    quality = None
+    if gap == "reported":
+        quality = FetchQuality(status="reported", skip_invalid_bars=True,
+                               omitted_bars=(OmittedBar(missing, "invalid_bar: negative volume"),))
+    raw = pipeline.store.write_raw(DataRequest("AAPL", START, END, timeframe="15m"),
+                                   frame if gap == "output_only" else with_gap, quality=quality)
+    configured = Pipeline([ScalePrices(1)])
+    output = pipeline.store.write_processed(
+        raw.dataset_id, frame if gap == "source_only" else with_gap,
+        pipeline_id=configured.fingerprint, processors_json=configured.canonical_json,
+    )
+    options = dict(tickers=["AAPL"], start=START, end=END, timeframe="15m", lookback=0,
+                   layer="processed", pipeline_id=output.pipeline_id)
+    with pytest.raises(PreflightError):
+        prepare_snapshot(pipeline, **options)
+    options["trade_valid_stretches"] = stretches
+    if gap == "both":
+        result = prepare_snapshot(pipeline, **options, fill_isolated_intraday_bars=True)
+        assert result.frames["AAPL"]["timestamp"].to_list() == frame["timestamp"].to_list()
+    else:
+        with pytest.raises(PreflightError) as caught:
+            prepare_snapshot(pipeline, **options, fill_isolated_intraday_bars=True)
+        assert missing.isoformat() in str(caught.value)
 
 
 @pytest.mark.parametrize("mode", ["strict", "adjusted_price"])
@@ -132,10 +170,11 @@ def test_gaps_outside_selected_output_support_do_not_block_research(tmp_path):
     assert select(pipeline, output, start=SECOND).report.ok
 
 
-def test_explicit_initial_history_allowance_still_allows_wholly_missing_earlier_session(tmp_path):
+@pytest.mark.parametrize("options", [{"skip_initial_missing_bars": True}, {"trade_valid_stretches": True}])
+def test_explicit_initial_history_allowance_still_allows_wholly_missing_earlier_session(tmp_path, options):
     pipeline = DataPipeline(tmp_path)
     output = save_daily(pipeline, prices().filter(pl.col("timestamp") >= SECOND), incomplete="drop")
-    result = select(pipeline, output, skip_initial_missing_bars=True)
+    result = select(pipeline, output, **options)
     assert result.report.ok
     assert result.effective_starts["AAPL"] == SECOND
     assert any("skipped 1 initial missing bars" in note for note in result.report.notes)

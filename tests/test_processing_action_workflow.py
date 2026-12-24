@@ -179,7 +179,8 @@ def test_dashboard_yahoo_fetch_uses_selected_bars_and_preserves_unknown_coverage
     ui.selectbox(key="process-add").set_value(("adjust_corporate_actions", "1")).run()
     next(button for button in ui.button if button.label == "Add processor").click().run()
     choice = next(field for field in ui.selectbox if field.label == "Corporate-action provider")
-    assert choice.value == "Yahoo Finance (free)"
+    assert choice.value == "Massive"
+    choice.set_value("Yahoo Finance (free)").run()
     assert calls == []
     next(button for button in ui.button if button.label == "Fetch corporate actions from Yahoo").click().run()
     assert not ui.exception and not ui.error

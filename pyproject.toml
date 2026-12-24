@@ -20,6 +20,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
+"data_pipeline.corporate_actions.providers" = ["issuer_cash_totals.json"]
 "dashboard.charts" = ["assets/*.js"]
 
 [tool.setuptools.dynamic]

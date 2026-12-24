@@ -9,9 +9,9 @@ from streamlit.testing.v1 import AppTest
 
 from research.backtesting import ExecutionSettings
 from research.backtesting.portfolio import run_portfolio_backtest
-from research.strategies import MovingAverageCross
+from research import UnifiedStrategy
 from test_portfolio_backtest import BASE, Signals, bars, buys
-from test_initial_split import EveryBar, research
+from backtest_helpers import EveryBar, research
 
 
 def test_fixed_tenth_skips_unfunded_signals_and_reuses_only_completed_sales():
@@ -73,8 +73,8 @@ def test_fixed_tenth_api_persists_choice_and_rejects_incompatible_strategies(res
     assert restored.manifest["allocation_mode"] == "fixed_tenth"
     assert restored.results[0].metadata["allocation_mode"] == "fixed_tenth"
     assert set(buys(restored.results[0])["entry_budget"]) == {100.}
-    with pytest.raises(ValueError, match="requires stop/target"):
-        research.backtest(["A"], strategies=[MovingAverageCross(1, 2)], allocation_mode="fixed_tenth",
+    with pytest.raises(ValueError, match="own capital allocation"):
+        research.backtest(["A"], strategies=[UnifiedStrategy(mode="portfolio")], allocation_mode="fixed_tenth",
                           start=BASE, end=BASE + timedelta(days=5))
 
 
@@ -84,8 +84,9 @@ def test_dashboard_exposes_fixed_tenth_and_runs_it(research, monkeypatch):
     app = AppTest.from_string("from dashboard.app import main\nmain()").run()
     app.sidebar.radio[0].set_value("Backtest").run()
     app.radio(key="backtest-allocation-mode").set_value("fixed_tenth").run()
-    assert app.number_input(key="backtest-max-workers").disabled
-    next(field for field in app.multiselect if field.label == "Strategies").set_value([(EveryBar.name, "1")])
+    assert not any(f.label == "Parallel workers" for f in app.number_input)
+    app.radio(key="backtest-strategy-source").set_value("registered").run()
+    app.selectbox(key="backtest-registered").set_value((EveryBar.name, "1"))
     app.multiselect(key="backtest-tickers").set_value(["A", "B"])
     app.date_input(key="backtest-start").set_value(datetime(2024, 1, 3).date())
     app.date_input(key="backtest-end").set_value(datetime(2024, 1, 6).date())

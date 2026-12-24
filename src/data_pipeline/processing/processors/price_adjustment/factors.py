@@ -1,7 +1,8 @@
 """Event factor composition and efficient timestamp lookup."""
 
 from collections import defaultdict
-from datetime import UTC
+from dataclasses import dataclass
+from datetime import datetime
 import math
 
 import polars as pl
@@ -10,10 +11,10 @@ from ....corporate_actions.models import SPLIT_TYPES, CASH_DIVIDEND_TYPES
 from ....exceptions import ProcessingError
 from .events.cash_dividends import cash_dividend_factors
 from .events.splits import split_factors
-from .validation import EXCHANGE_ZONE
+from .validation import EXCHANGE_ZONE, event_boundary
 
 
-def event_factors(events):
+def event_factors(events, timestamp_convention):
     splits = {event.effective_at.astimezone(EXCHANGE_ZONE).date()
               for event in events if event.event_type in SPLIT_TYPES}
     # Separate cash distributions on the same date need verified event-only
@@ -35,14 +36,21 @@ def event_factors(events):
             factors = cash_dividend_factors(event, simultaneous_split=day in splits)
         else:
             continue
-        result.append((event.effective_at.astimezone(UTC), *factors))
+        result.append((event_boundary(event, timestamp_convention), *factors))
     return result
 
 
-def attach_factors(frame, factors):
-    """Join post-boundary cumulative factors; bars exactly on a boundary exclude it."""
-    if not factors:
-        return frame.with_columns(pl.lit(1.).alias("_price_factor"), pl.lit(1.).alias("_volume_factor"))
+@dataclass(frozen=True, slots=True)
+class FactorSchedule:
+    terms: tuple[tuple[datetime, float, float], ...]
+    rows: tuple[tuple[datetime, float, float], ...]
+    initial_price: float
+    initial_volume: float
+
+
+def build_schedule(events, timestamp_convention):
+    """Keep independent per-event terms for validation alongside cumulative factors."""
+    factors = tuple(event_factors(events, timestamp_convention))
     grouped = defaultdict(list)
     for stamp, price, volume in factors:
         grouped[stamp].append((price, volume))
@@ -54,7 +62,15 @@ def attach_factors(frame, factors):
         volume *= math.prod(pair[1] for pair in values)
         if not all(math.isfinite(factor) and factor > 0 for factor in (price, volume)):
             raise ProcessingError("Cumulative adjustment factors overflowed or underflowed.")
-    schedule = pl.DataFrame(rows[::-1], schema={"_effective": pl.Datetime("ms", "UTC"),
+    return FactorSchedule(factors, tuple(reversed(rows)), price, volume)
+
+
+def attach_factors(frame, factors):
+    """Join post-boundary cumulative factors; bars exactly on a boundary exclude it."""
+    if not factors.rows:
+        return frame.with_columns(pl.lit(1.).alias("_price_factor"), pl.lit(1.).alias("_volume_factor"))
+    schedule = pl.DataFrame(factors.rows, schema={"_effective": pl.Datetime("ms", "UTC"),
                            "_price_factor": pl.Float64, "_volume_factor": pl.Float64}, orient="row")
     return frame.join_asof(schedule, left_on="timestamp", right_on="_effective", strategy="backward").with_columns(
-        pl.col("_price_factor").fill_null(price), pl.col("_volume_factor").fill_null(volume))
+        pl.col("_price_factor").fill_null(factors.initial_price),
+        pl.col("_volume_factor").fill_null(factors.initial_volume))

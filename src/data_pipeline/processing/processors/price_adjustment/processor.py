@@ -1,28 +1,41 @@
-"""Deterministic split-and-cash-dividend adjustment of raw one-minute bars."""
+"""Deterministic split-and-cash-dividend adjustment of intraday and daily bars."""
 
 from dataclasses import dataclass, replace
+from datetime import timedelta
+from functools import cached_property
 import json
 from typing import ClassVar
 import warnings
 
 import polars as pl
 
-from ....corporate_actions.models import ActionSnapshot, SUPPORTED_TYPES
+from ....corporate_actions.models import ActionSnapshot, CorporateAction, SUPPORTED_TYPES
 from ....exceptions import ProcessingError
 from ....schemas import CANONICAL_OHLCV_COLUMNS
 from ...contracts import DataContract
 from ..base import BaseProcessor
-from .factors import attach_factors, event_factors
+from .continuity import split_continuity
+from .factors import FactorSchedule, attach_factors, build_schedule
 from .validation import relevant_events, validate_symbol
 
 
 class PriceAdjustmentWarning(UserWarning):
-    """A reported corporate action is outside the supported adjustment scope."""
+    """A reported corporate action falls outside the supported scope or needs review."""
+
+
+def _bar_duration(timeframe):
+    if timeframe == "1d":
+        return None  # Session-date labels have no fixed elapsed duration.
+    if timeframe.endswith(("m", "h")):
+        minutes = int(timeframe[:-1]) * (60 if timeframe.endswith("h") else 1)
+        if minutes < 24 * 60:
+            return timedelta(minutes=minutes)
+    raise ProcessingError("Price adjustment requires intraday or 1d bars. Adjust before multi-day aggregation.")
 
 
 @dataclass(frozen=True, slots=True)
 class AdjustCorporateActions(BaseProcessor):
-    """Backward-adjust US-equity 1m OHLCV to one pinned reference date.
+    """Backward-adjust US-equity intraday or daily OHLCV to one pinned reference date.
 
     Supported actions are splits and regular/special USD cash dividends. Other
     actions remain unadjusted and are reported. The result is retrospective
@@ -35,7 +48,7 @@ class AdjustCorporateActions(BaseProcessor):
     version: ClassVar[str] = "1"
     label: ClassVar[str] = "Adjust prices: splits and cash dividends"
     description: ClassVar[str] = (
-        "Backward-adjust raw US-equity minute prices and split share volumes using a saved "
+        "Backward-adjust raw US-equity intraday or daily prices and split share volumes using a saved "
         "corporate-action snapshot. Other events are reported, not adjusted."
     )
     causal: ClassVar[bool] = False
@@ -51,6 +64,15 @@ class AdjustCorporateActions(BaseProcessor):
         if self.snapshot.methodology_version != "1":
             raise ProcessingError("Unsupported corporate-action methodology version; expected '1'.")
 
+    @classmethod
+    def from_config(cls, config):
+        if cls is not AdjustCorporateActions:
+            from ...configuration import construct_from_config
+            return construct_from_config(cls, config)
+        # The registry has already validated the schema. Decode the normalized
+        # records directly, without reflecting on each of their constructors.
+        return cls(ActionSnapshot.from_dict(config["snapshot"]))
+
     @property
     def config(self):
         # Snapshot serialization owns backwards-compatible omission of optional
@@ -58,8 +80,7 @@ class AdjustCorporateActions(BaseProcessor):
         return {"snapshot": self.snapshot.to_dict()}
 
     def output_contract(self, input_contract: DataContract) -> DataContract:
-        if input_contract.timeframe != "1m":
-            raise ProcessingError("Price adjustment requires a 1m input contract.")
+        _bar_duration(input_contract.timeframe)
         if input_contract.adjustment_json:
             raise ProcessingError("Input already has adjustment metadata; double adjustment is prohibited.")
         if input_contract.source_basis == "vendor_adjusted":
@@ -81,18 +102,41 @@ class AdjustCorporateActions(BaseProcessor):
         if self.output_contract(input_contract) != output_contract:
             raise ProcessingError("Price adjustment must preserve bar timing and its pinned adjustment metadata.")
 
+    @cached_property
+    def _schedules(self) -> dict[tuple[str, str], tuple[tuple[CorporateAction, ...], FactorSchedule]]:
+        return {}
+
+    def _schedule(self, symbol, events, convention) -> FactorSchedule:
+        # Validate terms lazily so an invalid ticker or a pending event before
+        # the first bar cannot block another selection. Retain at most one
+        # relevant event range per ticker and timestamp convention.
+        key = symbol, convention
+        cached = self._schedules.get(key)
+        if cached is not None and cached[0] == events:
+            return cached[1]
+        schedule = build_schedule(events, convention)
+        self._schedules[key] = (events, schedule)
+        return schedule
+
     def _validate_input(self, frame, input_contract):
         if frame.select((pl.col("timestamp").dt.epoch("ms") % 60_000 != 0).any()).item():
             raise ProcessingError("Price adjustment requires bars on the whole-minute grid.")
+        duration = _bar_duration(input_contract.timeframe)
         for (symbol,), group in frame.partition_by("symbol", as_dict=True).items():
-            events = validate_symbol(self.snapshot, symbol, group["timestamp"][0],
-                                     group["timestamp"][-1], input_contract.source_basis)
-            event_factors(events)
+            stamps = group["timestamp"]
+            events = validate_symbol(self.snapshot, symbol, stamps[0], stamps[-1], input_contract)
+            schedule = self._schedule(symbol, events, input_contract.timestamp_convention)
+            if duration and duration > timedelta(minutes=1):
+                # A mixed bar cannot be corrected by one multiplier.
+                for stamp, _, _ in schedule.terms:
+                    prior = stamps.search_sorted(stamp, side="left") - 1
+                    if prior >= 0 and stamps[prior] + duration > stamp:
+                        raise ProcessingError(f"{symbol}: bar at {stamps[prior]} crosses a corporate-action boundary.")
 
     def _transform(self, frame, input_contract, output_contract):
         outputs = []
         for (symbol,), group in frame.partition_by("symbol", as_dict=True).items():
-            events = relevant_events(self.snapshot, symbol, group["timestamp"][0])
+            events = relevant_events(self.snapshot, symbol, group["timestamp"][0], input_contract.timestamp_convention)
             unsupported = [event for event in events if event.event_type not in SUPPORTED_TYPES]
             if unsupported:
                 warnings.warn(
@@ -100,7 +144,11 @@ class AdjustCorporateActions(BaseProcessor):
                     + ", ".join(f"{event.event_type} ({event.event_id})" for event in unsupported),
                     PriceAdjustmentWarning, stacklevel=2,
                 )
-            factored = attach_factors(group, event_factors(events))
+            schedule = self._schedule(symbol, events, input_contract.timestamp_convention)
+            for check in split_continuity(group, schedule, _bar_duration(input_contract.timeframe)):
+                if check.suspicious:
+                    warnings.warn(check.message(symbol, input_contract.timeframe), PriceAdjustmentWarning, stacklevel=2)
+            factored = attach_factors(group, schedule)
             outputs.append(factored.with_columns(
                 *[(pl.col(column) * pl.col("_price_factor")).alias(column)
                   for column in ("open", "high", "low", "close")],
@@ -114,9 +162,10 @@ class AdjustCorporateActions(BaseProcessor):
         # Independently form expected factors with timestamp predicates rather
         # than trusting the as-of schedule join used by the transformation.
         for (symbol,), group in input_frame.partition_by("symbol", as_dict=True).items():
-            events = event_factors(relevant_events(self.snapshot, symbol, group["timestamp"][0]))
+            events = relevant_events(self.snapshot, symbol, group["timestamp"][0], input_contract.timestamp_convention)
             price, volume = pl.lit(1.), pl.lit(1.)
-            for stamp, price_factor, volume_factor in events:
+            schedule = self._schedule(symbol, events, input_contract.timestamp_convention)
+            for stamp, price_factor, volume_factor in schedule.terms:
                 price = price * pl.when(pl.col("timestamp") < stamp).then(price_factor).otherwise(1.)
                 volume = volume * pl.when(pl.col("timestamp") < stamp).then(volume_factor).otherwise(1.)
             actual = output_frame.filter(pl.col("symbol") == symbol)

@@ -3,8 +3,30 @@
 import streamlit as st
 
 from dashboard.components.source_controls import _date_fields, _provider_choice, _tickers
+from dashboard.fetch_progress import FetchProgressDisplay
+from data_pipeline.batch_fetch import DEFAULT_MASSIVE_WORKERS, MAX_MASSIVE_WORKERS
 from research import Research
 from research.timeframes import INTRADAY_DURATIONS, fetch_timeframes
+
+
+def _ticker_progress():
+    progress_area = st.container()
+    ticker_progress = {}
+
+    def show_progress(event):
+        index = event["index"]
+        if index not in ticker_progress:
+            ticker_progress[index] = progress_area.empty()
+        lines = [f'**{event["ticker"]} ({index}/{event["total"]}) · {event["status"]}**']
+        if event["fetch_ranges"]:
+            lines.append("Vendor request ranges (UTC; end exclusive):")
+            lines.extend(f'- {item["start"]} → {item["end"]} · {item["status"]}'
+                         for item in event["fetch_ranges"])
+        elif event["status"] == "skipped":
+            lines.append("Already covered; no vendor request.")
+        ticker_progress[index].markdown("\n\n".join(lines))
+    return show_progress
+
 
 def _fetch_page(research: Research):
     st.title("Fetch market data")
@@ -27,13 +49,19 @@ def _fetch_page(research: Research):
         start, end = _date_fields("fetch", intraday=timeframe in INTRADAY_DURATIONS, history_years=100)
         fetch_options = {}
         if provider == "massive":
-            fetch_options["massive_request_interval_seconds"] = st.number_input(
+            left, right = st.columns(2)
+            fetch_options["massive_workers"] = left.number_input(
+                "Parallel download workers", min_value=1, max_value=MAX_MASSIVE_WORKERS,
+                value=DEFAULT_MASSIVE_WORKERS, step=1, key="fetch-massive-workers",
+                help="Maximum tickers to download at once. Set 1 for sequential downloads.",
+            )
+            fetch_options["massive_request_interval_seconds"] = right.number_input(
                 "Minimum seconds between API requests", min_value=0.0, value=0.0, step=1.0,
                 key="fetch-massive-request-interval",
             )
-            st.caption("Massive only: its free plan allows 5 requests per minute. About 13 seconds "
-                       "helps stay within that limit when no other downloads share your API key. "
-                       "0 disables deliberate pacing.")
+            st.caption("Massive only. All workers share the request interval. Use 0 for no deliberate delay. "
+                       "On the free plan, allow about 13 seconds between requests to stay within "
+                       "5 requests per minute when no other downloads share your key.")
         overlap_choice = st.selectbox(
             "Existing data",
             ["Fail on overlap", "Skip covered requests; refresh overlapping ranges",
@@ -60,21 +88,7 @@ def _fetch_page(research: Research):
         if not _tickers(tickers, provider) or start >= end:
             st.error("Provide at least one ticker and an end after the start.")
             return
-        progress_area = st.container()
-        ticker_progress = {}
-
-        def show_progress(event):
-            index = event["index"]
-            if index not in ticker_progress:
-                ticker_progress[index] = progress_area.empty()
-            lines = [f'**{event["ticker"]} ({index}/{event["total"]}) · {event["status"]}**']
-            if event["fetch_ranges"]:
-                lines.append("Vendor request ranges (UTC; end exclusive):")
-                lines.extend(f'- {item["start"]} → {item["end"]} · {item["status"]}'
-                             for item in event["fetch_ranges"])
-            elif event["status"] == "skipped":
-                lines.append("Already covered; no vendor request.")
-            ticker_progress[index].markdown("\n\n".join(lines))
+        show_progress = FetchProgressDisplay(st) if provider == "massive" else _ticker_progress()
 
         overlap_policies = {
             "Fail on overlap": "error",

@@ -10,7 +10,7 @@ from data_pipeline.processing.processors.time_window import TimeWindowFilter
 from research import Research, PreflightError
 from research.datasets import prepare_snapshot
 from research.instruments import Instrument, expected_bars
-from test_initial_split import EveryBar
+from backtest_helpers import EveryBar
 
 NY = ZoneInfo('America/New_York')
 START = datetime(2024, 11, 27, tzinfo=UTC)
@@ -62,6 +62,15 @@ def test_missing_bar_before_early_close_still_fails(tmp_path):
     assert caught.value.report.issues[0].timestamps == (datetime(2024,11,29,16,tzinfo=UTC),)
 
 
+def test_fill_uses_trimmed_early_close_grid(tmp_path):
+    r, processed = source(tmp_path, missing=(11, 29, 11), after_close=True)
+    selected = prepare_snapshot(r.pipeline, tickers=['A'], start=START, end=END, timeframe='1h',
+                                lookback=1, trading_period='09:00-15:00', fill_isolated_intraday_bars=True,
+                                layer='processed', pipeline_id=processed.pipeline_id)
+    assert selected.manifest['synthetic_bars'] == {'A': ['2024-11-29T16:00:00+00:00']}
+    assert selected.frames['A'].height == len(selected.bars['A'])
+
+
 def test_regular_mode_remains_strict_and_new_mode_tracks_dst(tmp_path):
     r, _ = source(tmp_path)
     with pytest.raises(PreflightError):
@@ -82,8 +91,8 @@ def test_dashboard_period_persists_and_displays_warnings(tmp_path, monkeypatch):
     app.radio(key='backtest-trading-period').set_value('09:00-15:00').run()
     app.date_input(key='backtest-start').set_value(date(2024,11,27))
     app.date_input(key='backtest-end').set_value(date(2024,12,3))
-    next(f for f in app.number_input if f.label == 'Fast moving average (bars)').set_value(1)
-    next(f for f in app.number_input if f.label == 'Slow moving average (bars)').set_value(2)
+    from dashboard_files import library
+    library(app, "1h")
     next(b for b in app.button if b.label == 'Validate all data and run').click().run()
     assert not app.exception and not app.error
     assert any('Early-close sessions' in w.value for w in app.warning)
@@ -100,14 +109,14 @@ def test_missing_1600_bar_is_not_required(tmp_path):
     assert all(stamp.astimezone(NY).hour <= 15 for stamp in selected.frames['A']['timestamp'])
 
 
-def test_previous_saved_period_is_migrated(tmp_path, monkeypatch):
+def test_invalid_saved_period_safely_defaults_to_regular(tmp_path, monkeypatch):
     from dashboard.state.workspace import MarketMemory
     from test_dashboard_processed_backtest import _open
     r, _ = source(tmp_path)
-    memory = MarketMemory('backtest:' + str(r.pipeline.store.data_dir.resolve()))
+    memory = MarketMemory(f"backtest:{r.pipeline.store.data_dir.resolve()}:{r.runs_dir.resolve()}")
     memory.values['widgets'].update({'backtest-timeframe': '1h', 'backtest-trading-period': '09:00-16:00'})
     memory.save()
     app = _open(monkeypatch, r)
-    assert app.radio(key='backtest-trading-period').value == '09:00-15:00'
+    assert app.radio(key='backtest-trading-period').value == 'regular'
     restored = MarketMemory(memory.scope)
-    assert restored.values['widgets']['backtest-trading-period'] == '09:00-15:00'
+    assert restored.values['widgets']['backtest-trading-period'] == 'regular'

@@ -7,7 +7,6 @@ import polars as pl
 import pytest
 
 from research.backtesting import ExecutionSettings
-from research.backtesting.initial_split import run_initial_split_backtests, summarize_initial_split
 from research.backtesting.portfolio import run_portfolio_backtest
 from research.runs import load_run, save_run
 from research.strategies.bracket import BracketStrategy
@@ -199,18 +198,12 @@ def test_short_adverse_slippage_fees_and_raw_open_collateral_reconcile():
     assert_pnl_reconciles(result)
 
 
-@pytest.mark.parametrize("allocation_mode", ["per_entry", "fixed_tenth", "initial_split"])
+@pytest.mark.parametrize("allocation_mode", ["per_entry", "fixed_tenth"])
 @pytest.mark.parametrize("budget", [5, 4.99])
 def test_fractional_short_entries_honor_minimum_budget_in_every_allocation_mode(allocation_mode, budget):
     frames = {"A": bars("A", [1000, 1000], lows=[1000, 799])}
     settings = ExecutionSettings(initial_cash=budget, fractional_shares=True)
-    if allocation_mode == "initial_split":
-        result, = run_initial_split_backtests(
-            frames, [DirectionSignals()], start=BASE + timedelta(hours=1),
-            end=BASE + timedelta(hours=2), settings=settings,
-        )
-    else:
-        result = run(frames, settings=settings, allocation_mode=allocation_mode, entry_percentage=100)
+    result = run(frames, settings=settings, allocation_mode=allocation_mode, entry_percentage=100)
     if budget == 5:
         record = result.completed_trades.row(0, named=True)
         assert exact(record, "quantity") == Decimal("0.005")
@@ -287,25 +280,6 @@ def test_prepared_short_signals_match_completed_history_signals():
     assert prepared.metrics == fallback.metrics
     for name in ("trades", "orders", "equity", "completed_trades", "open_positions"):
         assert getattr(prepared, name).equals(getattr(fallback, name))
-
-
-def test_parallel_initial_split_short_results_match_serial_and_combined_equity():
-    frames = {"A": bars("A", [100, 100], lows=[100, 79]),
-              "B": bars("B", [100, 100], lows=[100, 90], closes=[100, 90])}
-    kwargs = dict(start=BASE + timedelta(hours=1), end=BASE + timedelta(hours=2),
-                  settings=ExecutionSettings(initial_cash=1000, fractional_shares=True))
-    strategy = DirectionSignals(shorts={"A": (0,), "B": (0,)})
-    serial = run_initial_split_backtests(frames, [strategy], **kwargs)
-    parallel = run_initial_split_backtests(frames, [strategy], max_workers=2, **kwargs)
-    for left, right in zip(serial, parallel):
-        assert left.metrics == right.metrics
-        for name in ("trades", "orders", "equity", "completed_trades", "open_positions"):
-            assert getattr(left, name).equals(getattr(right, name))
-        assert_pnl_reconciles(right)
-    summary = summarize_initial_split(parallel)[0]
-    assert summary["realized_pnl"] == 100
-    assert summary["unrealized_pnl"] == 50
-    assert summary["final_equity"] == 1150
 
 
 def test_short_details_and_locked_balances_survive_saved_run_roundtrip(tmp_path):

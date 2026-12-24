@@ -1,23 +1,14 @@
-"""A strategy sees completed bars and requests a long-only target allocation."""
+"""Versioned, serializable research strategies and private templates."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from copy import deepcopy
 import json
-import math
-from numbers import Real
-
-import polars as pl
 
 
 class Strategy(ABC):
-    """User strategies receive an isolated history ending at the decision bar.
-
-    A target is a fraction of account equity, not an order or a fill. Strategies
-    must be deterministic from their configuration and the supplied history.
-    External data accessed by user code cannot be policed by the engine.
-    """
+    """Every strategy declares a version, required history and deterministic configuration."""
 
     name: str
     version: str = "1"
@@ -28,18 +19,13 @@ class Strategy(ABC):
     def config(self) -> dict:
         """Complete JSON configuration needed to reproduce this strategy."""
 
+
+class StrategyTemplate(Strategy):
+    """Registered presets compile to the same factor graph as the editor."""
+
     @abstractmethod
-    def target_weight(self, history: pl.DataFrame) -> float:
-        """Return a finite target in [0, 1] using only completed history."""
-
-
-def validate_weight(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, Real):
-        raise ValueError("Strategy target weight must be a finite number in [0, 1].")
-    weight = float(value)
-    if not math.isfinite(weight) or not 0 <= weight <= 1:
-        raise ValueError("Strategy target weight must be a finite number in [0, 1].")
-    return weight
+    def build(self, timeframe: str):
+        """Return a configured UnifiedStrategy for the selected interval."""
 
 
 def strategy_spec(strategy: Strategy) -> dict:

@@ -4,7 +4,11 @@ from decimal import Decimal
 import polars as pl
 import pytest
 
-from research.backtesting.factor_engine import run_factor_backtest
+from research.backtesting.factor_engine import run_target_portfolio
+from research.instruments import ExpectedBar
+from research.datasets import DatasetSnapshot
+from research.strategies.rules import prepare_portfolio
+from backtest_helpers import portfolio_graph
 from research.backtesting.factor_execution import execute_targets
 from research.backtesting.models import ExecutionSettings
 from research.factors import ComponentSpec, FactorBacktestSpec, FactorSpec
@@ -34,10 +38,23 @@ def frame(symbol, closes, *, opens=None, volumes=None, offset=0):
 def simulate(frames, configuration=None, **kwargs):
     times = {symbol: {label: (label + timedelta(hours=14, minutes=30), label + timedelta(hours=21))
                       for label in data["timestamp"]} for symbol, data in frames.items()}
-    return run_factor_backtest(frames, configuration or spec(), start=kwargs.pop("start", day(2)),
-                               end=kwargs.pop("end", max(data["timestamp"][-1] for data in frames.values()) + timedelta(days=1)),
-                               settings=kwargs.pop("settings", ExecutionSettings(initial_cash=100, fractional_shares=True)),
-                               bar_times=kwargs.pop("bar_times", times), **kwargs)
+    if "bar_times" in kwargs and kwargs["bar_times"] is None:
+        times = {}
+    else:
+        times = kwargs.pop("bar_times", times)
+    if not times:
+        return run_target_portfolio(frames, spec(), strategy=None, features=None, start=day(2), end=day(3))
+    tf = "1d" if all(t.hour == 0 for row in times.values() for t in row) else "30m"
+    configuration = configuration or spec()
+    worker = portfolio_graph(configuration, tf, sizing_period=kwargs.pop("sizing_period", 20))
+    bars = {symbol: tuple(ExpectedBar(t, *pair) for t, pair in grid.items()) for symbol, grid in times.items()}
+    snapshot = DatasetSnapshot(frames, bars, {}, effective_starts=kwargs.get("effective_starts", {}))
+    features = prepare_portfolio(worker, {tf: snapshot})
+    return run_target_portfolio(frames, configuration, strategy=worker, features=features,
+                                start=kwargs.pop("start", day(2)),
+                                end=kwargs.pop("end", max(d["timestamp"][-1] for d in frames.values()) + timedelta(days=1)),
+                                settings=kwargs.pop("settings", ExecutionSettings(initial_cash=100, fractional_shares=True)),
+                                bar_times=bars, **kwargs)
 
 
 def execute(cash, holdings, prices, weights, *, configuration=None, settings=None, **kwargs):
@@ -255,7 +272,7 @@ def test_invalid_calendar_overlap_or_unfinished_bar_rejected():
     data = {"A": frame("A", [10, 11, 12])}
     with pytest.raises(ValueError, match="incomplete"):
         simulate(data, end=day(2) + timedelta(hours=15))
-    with pytest.raises(ValueError, match="calendar bar_times"):
+    with pytest.raises(ValueError, match="calendar intervals"):
         simulate(data, bar_times=None)
 
 
@@ -270,8 +287,8 @@ def test_warming_up_ticker_does_not_influence_cross_sectional_ranks():
     data = {"A": frame("A", [10, 11, 12, 13, 14, 15]),
             "B": frame("B", [10, 10, 11, 13, 16, 18]),
             "C": frame("C", [10, 100, 110, 120], offset=2)}
-    config = spec(portfolio=ComponentSpec("inverse_volatility", config={"top_n": 2, "volatility_lookback": 3}))
-    result = simulate(data, config, start=day(4), effective_starts={"C": day(6)})
+    config = spec(portfolio=ComponentSpec("inverse_volatility", config={"top_n": 2}))
+    result = simulate(data, config, start=day(4), sizing_period=3, effective_starts={"C": day(6)})
     initial = result.factor_values.filter(pl.col("rebalance_id") == "rebalance-000001")
     assert initial["symbol"].to_list() == ["A", "B"]
     assert initial["score"].to_list() == [.5, 1.]

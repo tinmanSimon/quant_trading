@@ -30,7 +30,7 @@ def fetch_args(tmp_path):
 
 
 def backtest_args(tmp_path):
-    specs = [{"name": "momentum", "version": "1", "config": {"lookback": 2}}]
+    specs = [{"name": "test_template", "version": "1", "config": {"lookback": 2}}]
     config = tmp_path / "strategies.json"
     config.write_text(json.dumps(specs), encoding="utf-8")
     return ["--data-dir", str(tmp_path / "data"), "--runs-dir", str(tmp_path / "runs"),
@@ -117,6 +117,32 @@ def test_backtest_preflight_abort_prints_all_problem_tickers(app, capsys, tmp_pa
     assert not (tmp_path / "runs").exists()
 
 
+@pytest.mark.parametrize("invalid", [[], [1, 2], {}])
+def test_backtest_requires_a_nonempty_list_of_strategies(app, tmp_path, invalid):
+    service, _ = app
+    args = backtest_args(tmp_path)
+    path = tmp_path / "strategies.json"
+    path.write_text(json.dumps(invalid))
+    assert cli.main(args) == 1
+    service.backtest.assert_not_called()
+
+
+def test_multiple_configuration_variants_are_submitted_together(app, tmp_path, capsys):
+    service, _ = app
+    args = backtest_args(tmp_path)
+    path = tmp_path / "strategies.json"
+    first, = json.loads(path.read_text())
+    variants = [first, dict(first, config={"lookback": 3})]
+    path.write_text(json.dumps(variants))
+    service.backtest.return_value = SimpleNamespace(
+        run_id="batch", path=tmp_path,
+        comparison=pl.DataFrame({"rank": [1, 2], "strategy": ["B", "A"], "total_pnl": [100, 50]}))
+    assert cli.main(args) == 0
+    assert service.backtest.call_count == 1
+    assert service.backtest.call_args.kwargs["strategies"] == variants
+    assert "total_pnl" in capsys.readouterr().out
+
+
 def test_backtest_success_passes_specs_settings_and_prints_saved_path(app, capsys, tmp_path):
     service, _ = app
     path = tmp_path / "runs" / "example-run"
@@ -128,7 +154,7 @@ def test_backtest_success_passes_specs_settings_and_prints_saved_path(app, capsy
                                     "--commission-bps", "0.1", "--slippage-bps", "2", "--calendar", "XNYS"]
     assert cli.main(args) == 0
     kwargs = service.backtest.call_args.kwargs
-    assert kwargs["strategies"] == [{"name": "momentum", "version": "1", "config": {"lookback": 2}}]
+    assert kwargs["strategies"] == [{"name": "test_template", "version": "1", "config": {"lookback": 2}}]
     assert kwargs["settings"].initial_cash == Decimal("12500.50")
     assert kwargs["settings"].commission_fixed == Decimal("1.25")
     assert kwargs["settings"].commission_bps == Decimal("0.1")
@@ -153,7 +179,51 @@ def test_backtest_passes_explicit_adjusted_price_research_mode(app, tmp_path):
     assert kwargs["research_mode"] == "adjusted_price"
     assert kwargs["layer"] == "processed"
     assert kwargs["pipeline_id"] == "adjusted-pipeline"
+    assert "pipeline_ids" not in kwargs
     service.pipeline.fetch_many.assert_not_called()
+
+
+def test_backtest_selects_processed_pipelines_by_normalized_interval(app, tmp_path):
+    service, _ = app
+    service.backtest.return_value = SimpleNamespace(comparison="ok", run_id="multi", path=tmp_path)
+    assert cli.main(backtest_args(tmp_path) + [
+        "--provider", "massive", "--layer", "processed", "--timeframe", "15m",
+        "--pipeline-id", "60m=hourly", "--pipeline-id", "15m=execution",
+        "--pipeline-id", "240m=longer", "--research-mode", "adjusted_price",
+    ]) == 0
+    kwargs = service.backtest.call_args.kwargs
+    assert kwargs["pipeline_ids"] == {"15m": "execution", "1h": "hourly", "4h": "longer"}
+    assert "pipeline_id" not in kwargs
+    assert kwargs["timeframe"] == "15m"
+    assert kwargs["research_mode"] == "adjusted_price"
+    service.pipeline.fetch_many.assert_not_called()
+
+
+@pytest.mark.parametrize("layer,values,fragment", [
+    ("raw", ["15m=one"], "requires --layer processed"),
+    ("processed", [], "requires --pipeline-id"),
+    ("processed", ["one", "two"], "TIMEFRAME=ID"),
+    ("processed", ["one", "15m=two"], "TIMEFRAME=ID"),
+    ("processed", ["1h=one", "1h=two"], "Duplicate"),
+    ("processed", ["1h=one", "60m=two"], "Duplicate"),
+    ("processed", ["240m=one", "4H=two"], "Duplicate"),
+    ("processed", [" "], "TIMEFRAME=ID"),
+    ("processed", ["15m= "], "TIMEFRAME=ID"),
+    ("processed", ["=one"], "TIMEFRAME=ID"),
+    ("processed", ["15m=one=two"], "TIMEFRAME=ID"),
+    ("processed", ["oops=one"], "timeframe"),
+    ("processed", ["7h=one"], "unsupported timeframe"),
+])
+def test_invalid_pipeline_arguments_fail_before_loading_storage(app, capsys, tmp_path, layer, values, fragment):
+    _, factory = app
+    args = backtest_args(tmp_path) + ["--layer", layer]
+    for value in values:
+        args.extend(["--pipeline-id", value])
+    with pytest.raises(SystemExit) as error:
+        cli.main(args)
+    assert error.value.code == 2
+    assert fragment in capsys.readouterr().err
+    factory.assert_not_called()
 
 
 def test_backtest_rejects_unknown_research_mode_before_loading_storage(app, capsys, tmp_path):
@@ -215,7 +285,7 @@ def test_fetch_accepts_exact_workflow_intervals_and_normalizes_alias(app, tmp_pa
     assert service.pipeline.fetch_many.call_args.kwargs["timeframe"] == ("1h" if interval == "60m" else interval)
 
 
-@pytest.mark.parametrize("interval", ["1m", "2m", "5m", "15m", "30m", "1h", "90m", "1d", "60m"])
+@pytest.mark.parametrize("interval", ["1m", "2m", "5m", "15m", "30m", "1h", "90m", "4h", "1d", "60m"])
 def test_backtest_accepts_exact_workflow_intervals(app, tmp_path, interval):
     service, _ = app
     service.backtest.return_value = SimpleNamespace(comparison="ok", run_id="example", path=tmp_path)
@@ -224,10 +294,11 @@ def test_backtest_accepts_exact_workflow_intervals(app, tmp_path, interval):
     service.pipeline.fetch_many.assert_not_called()
 
 
-def test_yahoo_fetch_rejects_thirty_minutes_without_initializing_service(app, tmp_path):
+@pytest.mark.parametrize("interval", ["30m", "4h"])
+def test_yahoo_fetch_rejects_unsupported_intervals_without_initializing_service(app, tmp_path, interval):
     _, factory = app
     with pytest.raises(SystemExit) as error:
-        cli.main(fetch_args(tmp_path) + ["--timeframe", "30m"])
+        cli.main(fetch_args(tmp_path) + ["--timeframe", interval])
     assert error.value.code == 2
     factory.assert_not_called()
 

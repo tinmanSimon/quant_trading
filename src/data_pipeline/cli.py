@@ -1,7 +1,7 @@
 """Command-line ingestion, discovery, processing and deliberate replacement."""
 
 import argparse
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import sys
@@ -9,6 +9,7 @@ import sys
 import polars as pl
 
 from .api import DataPipeline
+from .corporate_actions.providers.massive import DEFAULT_ACTION_WORKERS, MAX_ACTION_WORKERS
 from .exceptions import DataPipelineError
 from .models import DataQuery, DataRequest
 from .processing import load_pipeline
@@ -53,11 +54,29 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("dataset_id")
     process = commands.add_parser("process")
     process.add_argument("dataset_ids", nargs="+", help="Compatible active raw input IDs")
-    process.add_argument("--processors", type=Path, required=True)
+    process.add_argument("--processors", type=Path, help="Optional for automatic Massive adjustment")
     batch = commands.add_parser("process-many", help="Process raw batches by ticker and save an event report")
     batch.add_argument("dataset_ids", nargs="*")
     batch.add_argument("--tickers", nargs="+", default=[], help="Include tickers without selected batches in the report")
-    batch.add_argument("--processors", type=Path, required=True)
+    batch.add_argument("--processors", type=Path, help="Optional for automatic Massive adjustment")
+    retry = commands.add_parser("retry-failed", help="Retry outstanding failures in a Massive adjustment report")
+    retry.add_argument("report", type=Path)
+    retry.add_argument("--timeframe", required=True, help="Original raw timeframe, e.g. 15m")
+    for command in (batch, retry):
+        command.add_argument("--action-workers", type=int, default=DEFAULT_ACTION_WORKERS,
+                             choices=range(1, MAX_ACTION_WORKERS + 1), metavar="N",
+                             help=f"Concurrent Massive action fetches, 1–{MAX_ACTION_WORKERS} "
+                                  f"(default {DEFAULT_ACTION_WORKERS})")
+        command.add_argument("--action-progress", action="store_true",
+                             help="Show live Massive action fetch progress and ETA on stderr")
+        command.add_argument("--progress", action="store_true",
+                             help="Show processing speed, saved, reused, failed and estimated time left on stderr")
+    for command in (process, batch):
+        command.add_argument("--refresh-actions", action="store_true",
+                             help="Refetch automatic Massive actions even if already cached")
+    for command in (ingest, process, batch):
+        command.add_argument("--no-auto-adjust", dest="adjust_corporate_actions", action="store_false",
+                             help="Skip automatic Massive splits and dividends. Explicit recipe steps still run.")
     replace = commands.add_parser("replace", help="Refetch and replace a whole raw revision; preserve history")
     replace.add_argument("dataset_id")
     replace.add_argument("--confirm", required=True, help="Repeat the exact dataset ID")
@@ -73,6 +92,32 @@ def _processors(path: Path | None):
     return load_pipeline("[]" if path is None else path.read_text(encoding="utf-8"))
 
 
+def _progress(*, actions=False):
+    last_output = -1.
+
+    def report(event):
+        nonlocal last_output
+        if event["completed"] < event["total"] and event["elapsed_seconds"] - last_output < .5:
+            return
+        last_output = event["elapsed_seconds"]
+        seconds = event["eta_seconds"]
+        eta = str(timedelta(seconds=round(seconds))) if seconds is not None else "estimating"
+        if actions:
+            title = "Massive actions"
+            counts = f"{event['cached']} cached"
+            speed = f"{event['bytes_per_second'] / 1024:.1f} KiB/s · "
+        else:
+            title = "Processing"
+            counts = f"{event['saved']} saved, {event['skipped']} already processed"
+            speed = ""
+        print(f"{title} {event['completed']}/{event['total']} tickers "
+              f"({counts}, {event['failed']} failed) "
+              f"{event['tickers_per_minute']:.1f} tickers/min · {speed}ETA {eta}",
+              file=sys.stderr, flush=True)
+
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -80,7 +125,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "ingest":
             request = DataRequest(symbol=args.symbol, start=args.start, end=args.end,
                                   timeframe=args.timeframe, provider=args.provider)
-            result = pipeline.ingest(request, processors=_processors(args.processors))
+            result = pipeline.ingest(request, processors=_processors(args.processors),
+                                     adjust_corporate_actions=args.adjust_corporate_actions)
             print(json.dumps({"raw_id": result.raw.dataset_id,
                               "processed_id": result.processed.dataset_id if result.processed else None,
                               "rows": result.raw.row_count}))
@@ -100,21 +146,49 @@ def main(argv: list[str] | None = None) -> int:
                     frame = pipeline.read(query, columns=args.columns)
                 print(frame.write_json())
             else:
-                print("[" + ",".join(item.to_json() for item in pipeline.list_datasets(query)) + "]")
+                # Large recipes are shared in the catalog. Stream the public
+                # JSON so printing a batch never assembles every copy in RAM.
+                items = pipeline.list_datasets(query)
+                print("[", end="")
+                for i, item in enumerate(items):
+                    if i:
+                        print(",", end="")
+                    print(item.to_json(), end="")
+                print("]")
         elif args.command == "process-many":
             inputs = {symbol.strip().upper(): [] for symbol in args.tickers if symbol.strip()}
-            for dataset_id in args.dataset_ids:
-                item = pipeline.get_metadata(dataset_id)
-                inputs.setdefault(item.request.symbol, []).append(dataset_id)
+            with pipeline.read_session():
+                for dataset_id in args.dataset_ids:
+                    item = pipeline.get_metadata(dataset_id)
+                    inputs.setdefault(item.request.symbol, []).append(dataset_id)
             if not inputs:
                 raise ValueError("Select raw datasets or requested tickers.")
-            report = pipeline.process_many(inputs, processors=_processors(args.processors))
+            report = pipeline.process_many(inputs, processors=_processors(args.processors),
+                                           adjust_corporate_actions=args.adjust_corporate_actions,
+                                           action_workers=args.action_workers,
+                                           action_progress=_progress(actions=True) if args.action_progress else None,
+                                           progress=_progress() if args.progress else None,
+                                           refresh_actions=args.refresh_actions)
             print(json.dumps(report, sort_keys=True))
             return int(any(row["status"] == "Failed" for row in report["results"]))
+        elif args.command == "retry-failed":
+            from .processing_retry import retry_failed
+
+            report = retry_failed(pipeline, json.loads(args.report.read_text(encoding="utf-8")),
+                                  timeframe=args.timeframe, action_workers=args.action_workers,
+                                  action_progress=_progress(actions=True) if args.action_progress else None,
+                                  progress=_progress() if args.progress else None)
+            print(json.dumps(report or {"results": [], "message": "No outstanding failures."}, sort_keys=True))
+            return int(bool(report) and any(row["status"] == "Failed" for row in report["results"]))
         elif args.command == "inspect":
             print(pipeline.get_metadata(args.dataset_id).to_json())
         elif args.command == "process":
-            print(pipeline.process(args.dataset_ids, processors=_processors(args.processors)).to_json())
+            output = pipeline.process(args.dataset_ids, processors=_processors(args.processors),
+                                      adjust_corporate_actions=args.adjust_corporate_actions,
+                                      refresh_actions=args.refresh_actions)
+            if output.layer != "processed":
+                raise ValueError("Select --processors to process data without automatic Massive adjustment.")
+            print(output.to_json())
         elif args.command == "replace":
             print(pipeline.refetch(args.dataset_id, confirm=args.confirm).to_json())
         elif args.command == "compact":

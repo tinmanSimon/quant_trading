@@ -1,13 +1,13 @@
 """Immutable raw and processed Parquet storage with transactional catalog publication."""
 
 from contextlib import contextmanager
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from hashlib import file_digest, sha256
-import json
+from hashlib import file_digest
 import os
 from pathlib import Path
+from threading import local
 from uuid import uuid4
 
 import duckdb
@@ -27,6 +27,8 @@ from .deletion import DeletionPlan, DeletionReport
 from .layout import contained_path, relative_path
 from .locking import store_lock
 from .models import StoredDataset
+from .recipes import compact_metadata, validate_recipe
+from .validation_cache import ValidationCache, source_fingerprint
 
 
 class LocalDataStore:
@@ -42,13 +44,66 @@ class LocalDataStore:
         if self.data_dir.exists() and not self.data_dir.is_dir():
             raise StorageError(f"data_dir must be a directory: {self.data_dir}")
         self.lock_timeout = lock_timeout
+        self._read_sessions = local()
+        self._processing_sessions = local()
+        self.validation_cache = ValidationCache(self.data_dir)
+        self._validation_version = source_fingerprint((
+            Path(__file__), Path(__file__).with_name("models.py"),
+            Path(__file__).parents[1] / "models.py",
+            Path(__file__).parents[1] / "schemas" / "ohlcv.py",
+        )) + ":polars=" + pl.__version__
 
     @property
     def catalog_path(self) -> Path:
         return contained_path(self.data_dir, "metadata/catalog.duckdb")
 
     @contextmanager
+    def read_session(self):
+        """Reuse catalog setup and the read lock for a bounded group of reads.
+
+        Sessions are thread-local; another thread or store instance still takes
+        its own lock. Writes are prohibited inside this read-only context.
+        """
+        if getattr(self._read_sessions, "active", False):
+            yield self
+            return
+        with self._session(create=False) as connection:
+            self._read_sessions.active = True
+            self._read_sessions.connection = connection
+            try:
+                with self.validation_cache.session():
+                    yield self
+            finally:
+                self._read_sessions.active = False
+                self._read_sessions.connection = None
+
+    @contextmanager
+    def _processing_session(self):
+        """Amortize DuckDB setup over a short group of independent ticker commits."""
+        if getattr(self._read_sessions, "active", False):
+            raise StorageError("Writes are not permitted inside a read session.")
+        if getattr(self._processing_sessions, "connection", None) is not None:
+            yield
+            return
+        with self._session(create=False) as connection:
+            self._processing_sessions.connection = connection
+            try:
+                with self.validation_cache.session():
+                    yield
+            finally:
+                self._processing_sessions.connection = None
+
+    @contextmanager
     def _session(self, *, create: bool = True):
+        if getattr(self._read_sessions, "active", False):
+            if create:
+                raise StorageError("Writes are not permitted inside a read session.")
+            yield self._read_sessions.connection
+            return
+        processing = getattr(self._processing_sessions, "connection", None)
+        if processing is not None:
+            yield processing
+            return
         try:
             with store_lock(self.data_dir, self.lock_timeout):
                 if not self.catalog_path.exists():
@@ -89,21 +144,7 @@ class LocalDataStore:
             parent = parents[0]
             if not pipeline_id or processors_json == "[]":
                 raise RequestDataMismatchError("Processed storage requires a nonempty processor pipeline.")
-            try:
-                specs = json.loads(processors_json)
-                if not isinstance(specs, list) or not specs or any(
-                    not isinstance(spec, dict) or set(spec) != {"name", "version", "config"}
-                    or not isinstance(spec["name"], str) or not spec["name"].strip()
-                    or not isinstance(spec["version"], str) or not spec["version"].strip()
-                    or not isinstance(spec["config"], dict) for spec in specs
-                ):
-                    raise ValueError("Invalid processor identities")
-                canonical_json = json.dumps(specs, sort_keys=True, separators=(",", ":"), allow_nan=False)
-                if sha256(canonical_json.encode()).hexdigest() != pipeline_id:
-                    raise ValueError("Pipeline fingerprint does not match processor metadata")
-                processors_json = canonical_json
-            except (TypeError, ValueError) as error:
-                raise RequestDataMismatchError(f"Invalid processing lineage: {error}") from error
+            processors_json = validate_recipe(pipeline_id, processors_json)
             contract = parent.contract if output_contract is None else output_contract
             if not isinstance(contract, DataContract):
                 raise RequestDataMismatchError("Processed output requires a DataContract.")
@@ -117,7 +158,10 @@ class LocalDataStore:
             canonical = _validate_batch(request, canonical)
             for item in parents:
                 self._read_verified(item)
-            for existing in catalog.select(connection, DataQuery(layer="processed", pipeline_id=pipeline_id)):
+            # Every ticker in a batch can share a large, frozen action recipe.
+            # Only outputs for this instrument can have the same raw parents.
+            for existing in catalog.select(connection, DataQuery(
+                    layer="processed", provider=request.provider, symbol=request.symbol, pipeline_id=pipeline_id)):
                 if set(existing.parent_ids) == set(parent_ids):
                     raise DataAlreadyExistsError(
                         f"Inputs {parent_ids} already processed by {pipeline_id}: {existing.dataset_id}"
@@ -392,6 +436,47 @@ class LocalDataStore:
                 raise DatasetNotFoundError(f"Dataset {dataset_id!r} was not found.")
             return catalog.get(connection, dataset_id)
 
+    def active_processed_ids(self) -> set[str]:
+        """Check saved output availability without loading a full action recipe per ticker."""
+        with self._session(create=False) as connection:
+            if connection is None:
+                return set()
+            rows = connection.execute(
+                "SELECT dataset_id FROM datasets WHERE layer='processed' AND active"
+            ).fetchall()
+            return {row[0] for row in rows}
+
+    def _processed_symbols(self, pipeline_id: str) -> set[str]:
+        """A cheap hint for the resume path. A match still requires full verification."""
+        with self._session(create=False) as connection:
+            if connection is None:
+                return set()
+            return {r[0] for r in connection.execute(
+                "SELECT DISTINCT symbol FROM datasets WHERE layer='processed' AND active AND pipeline_id=?",
+                [pipeline_id]).fetchall()}
+
+    def _verified_output(self, symbol, raw_ids, pipeline_id):
+        """Only skip an exact, active result whose input and output files are intact."""
+        with self._session(create=False) as connection:
+            if connection is None:
+                return None
+            parents = self._raw_parents(connection, raw_ids)
+            if any(item.request.symbol != symbol for item in parents):
+                raise RequestDataMismatchError("Selected raw batches do not match the requested ticker.")
+            candidates = catalog.select(connection, DataQuery(
+                layer="processed", provider=parents[0].request.provider, symbol=symbol,
+                pipeline_id=pipeline_id))
+            parent_ids = tuple(p.dataset_id for p in parents)
+            matching = [item for item in candidates if item.parent_ids == parent_ids]
+            if not matching:
+                return None
+            if len(matching) != 1:
+                raise DataIntegrityError("Multiple outputs match the same input revisions and recipe.")
+            for parent in parents:
+                self._verified_path(parent)
+            self._read_verified(matching[0])
+            return parents, matching[0]
+
     def list_datasets(self, query: DataQuery | None = None) -> list[StoredDataset]:
         """Without a query, list active datasets in both layers."""
         with self._session(create=False) as connection:
@@ -423,10 +508,14 @@ class LocalDataStore:
 
     def _read_verified(self, item: StoredDataset) -> pl.DataFrame:
         try:
+            # Never trust a receipt before verifying the current physical file.
             frame = pl.read_parquet(self._verified_path(item), hive_partitioning=False)
-            _validate_batch(item.request, frame)
-            if frame.height != item.row_count or _bounds(frame) != (item.first_timestamp, item.last_timestamp):
-                raise DataIntegrityError(f"Catalog metadata mismatch: {item.dataset_id}")
+            key = {"version": self._validation_version, "metadata": compact_metadata(item)}
+            if self.validation_cache.get("stored_ohlcv", key) != {"valid": True}:
+                _validate_batch(item.request, frame)
+                if frame.height != item.row_count or _bounds(frame) != (item.first_timestamp, item.last_timestamp):
+                    raise DataIntegrityError(f"Catalog metadata mismatch: {item.dataset_id}")
+                self.validation_cache.put("stored_ohlcv", key, {"valid": True})
             return frame
         except DataIntegrityError:
             raise
@@ -472,6 +561,11 @@ class LocalDataStore:
         """Preview exact physical deletion across all revisions of one identity."""
         from .deletion import plan_delete
         return plan_delete(self, query)
+
+    def plan_delete_processed(self, *, provider: str, pipeline_ids: Iterable[str]) -> DeletionPlan:
+        """Preview all dates, tickers and bar sizes for the specified processed pipelines."""
+        from .deletion import plan_delete_processed
+        return plan_delete_processed(self, provider=provider, pipeline_ids=pipeline_ids)
 
     def delete(self, plan: DeletionPlan, *, confirm: str) -> DeletionReport:
         """Execute a confirmed preview without modifying another data layer."""

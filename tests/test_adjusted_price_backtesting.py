@@ -10,12 +10,13 @@ from data_pipeline import DataRequest
 from data_pipeline.corporate_actions.models import ActionCoverage, ActionSnapshot, CorporateAction
 from data_pipeline.processing.processors.daily import ResampleRegularHoursDaily
 from data_pipeline.processing.processors.price_adjustment import AdjustCorporateActions
-from research import FactorBacktestSpec, Research
+from research import Research
+from research.factors import FactorBacktestSpec
 from research.backtesting import ExecutionSettings
 from research.factors import ComponentSpec, FactorSpec
 from research.instruments import Instrument, expected_bars
 from research.runs import comparison_identity
-from research.strategies import MovingAverageCross
+from backtest_helpers import rising, portfolio_graph
 from research.strategies.bracket import BracketStrategy
 
 
@@ -88,10 +89,10 @@ def assert_adjusted_saved_run(app, run, raw, output, snapshot):
     assert run.comparison["return_basis"].unique().to_list() == [manifest["return_basis"]]
 
 
-@pytest.mark.parametrize("allocation_mode", ["per_entry", "initial_split", "fixed_tenth"])
+@pytest.mark.parametrize("allocation_mode", ["per_entry", "fixed_tenth"])
 def test_adjusted_strategy_runs_reach_every_execution_path_and_preserve_units(adjusted, allocation_mode):
     app, raw, output, snapshot, original, kwargs = adjusted
-    strategy = EveryBar() if allocation_mode == "fixed_tenth" else MovingAverageCross(1, 2)
+    strategy = EveryBar() if allocation_mode == "fixed_tenth" else rising()
     report = app.preflight(["AAA"], strategies=[strategy], **kwargs)
     assert report.ok
     assert report.warnings
@@ -118,8 +119,8 @@ def test_adjusted_factor_preflight_execution_and_saved_assumptions(adjusted):
         portfolio=ComponentSpec("equal_weight", config={"top_n": 1}),
         cash_reserve=0., max_position_weight=1.,
     )
-    assert app.factor_preflight(["AAA"], spec=spec, **kwargs).ok
-    run = app.factor_backtest(["AAA"], spec=spec, **kwargs)
+    assert app.preflight(["AAA"], strategies=[portfolio_graph(spec)], **kwargs).ok
+    run = app.backtest(["AAA"], strategies=[portfolio_graph(spec)], **kwargs)
     assert_adjusted_saved_run(app, run, raw, output, snapshot)
     assert run.results[0].trades["price"][0] == pytest.approx(64.)
     assert run.manifest["assumptions"]["research_mode"] == "adjusted_price"
@@ -127,7 +128,7 @@ def test_adjusted_factor_preflight_execution_and_saved_assumptions(adjusted):
 
 def test_mode_participates_in_comparison_and_legacy_defaults_remain_strict(adjusted):
     app, _, _, _, _, kwargs = adjusted
-    run = app.backtest(["AAA"], strategies=[MovingAverageCross(1, 2)], **kwargs)
+    run = app.backtest(["AAA"], strategies=[rising()], **kwargs)
     manifest = run.manifest
     assert comparison_identity(manifest) != comparison_identity({**manifest, "research_mode": "strict"})
     legacy = {key: value for key, value in manifest.items() if key != "research_mode"}

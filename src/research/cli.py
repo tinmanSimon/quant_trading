@@ -22,6 +22,34 @@ def _timeframe(value):
         raise argparse.ArgumentTypeError(str(error)) from error
 
 
+def _pipeline_options(parser, args):
+    """Keep the original shared ID form, or select one recipe per feed."""
+    values = args.pipeline_id or []
+    if args.layer == "raw":
+        if values:
+            parser.error("--pipeline-id requires --layer processed.")
+        return {}
+    if not values:
+        parser.error("--layer processed requires --pipeline-id.")
+    if len(values) == 1 and "=" not in values[0] and values[0].strip():
+        return {"pipeline_id": values[0].strip()}
+    pipelines = {}
+    for value in values:
+        interval, _, identifier = value.partition("=")
+        if not interval.strip() or not identifier.strip() or "=" in identifier:
+            parser.error("Use --pipeline-id ID once or repeat --pipeline-id TIMEFRAME=ID for every feed.")
+        try:
+            timeframe = normalize_timeframe(interval)
+        except DataPipelineError as error:
+            parser.error(f"--pipeline-id: {error}")
+        if timeframe not in BACKTEST_TIMEFRAMES:
+            parser.error(f"--pipeline-id: unsupported timeframe {timeframe!r}.")
+        if timeframe in pipelines:
+            parser.error(f"Duplicate --pipeline-id for {timeframe}.")
+        pipelines[timeframe] = identifier.strip()
+    return {"pipeline_ids": pipelines}
+
+
 def _date(value):
     try:
         parsed = datetime.fromisoformat(value)
@@ -51,37 +79,61 @@ def main(argv=None):
         sub.add_argument("--start", type=_date, required=True)
         sub.add_argument("--end", type=_date, required=True)
         choices = fetch_timeframes(YFinanceProvider.supported_timeframes) if name == "fetch" else BACKTEST_TIMEFRAMES
-        sub.add_argument("--timeframe", type=_timeframe, choices=choices, default="1d")
+        sub.add_argument("--timeframe", type=_timeframe, choices=choices, default="1d" if name == "fetch" else None)
         if name == "fetch":
             sub.add_argument("--skip-missing-ohlc", action="store_true")
             sub.add_argument("--skip-invalid-bars", action="store_true",
                              help="Exclude invalid Yahoo bars and record their original values and reasons.")
         else:
-            sub.add_argument("--strategies", type=Path, required=True,
-                             help="JSON file containing a list of versioned strategy specifications.")
+            sub.add_argument("--provider", default="yahoo", help="Local provider, e.g. massive.")
+            sub.add_argument("--skip-problematic-tickers", action="store_true",
+                             help="Exclude tickers failing full-period checks across the selected intervals.")
+            source = sub.add_mutually_exclusive_group(required=True)
+            source.add_argument("--strategies", type=Path,
+                                help="JSON array of versioned strategies to compare.")
+            source.add_argument("--strategy-file", action="append",
+                                help="Trusted strategy file relative to this project. Repeat for multiple files.")
+            sub.add_argument("--alpha-file", action="append",
+                             help="One shared alpha library or one per strategy file, in order.")
+            choose = sub.add_mutually_exclusive_group()
+            choose.add_argument("--strategy-id", action="append",
+                                help="Repeat for several IDs in one file, or supply one ID per file.")
+            choose.add_argument("--all-strategies", action="store_true", help="Run all IDs in the selected files.")
+            sub.add_argument("--workers", type=int, metavar="N",
+                             help="Maximum strategies to run at once. Use 1 for sequential runs. "
+                                  "Omit to choose automatically.")
+            sub.add_argument("--no-share-alphas", action="store_true",
+                             help="Calculate indicators separately for each strategy. Combine with "
+                                  "--workers 1 for a sequential reference run.")
+            sub.add_argument("--no-resume", action="store_true",
+                             help="Start fresh without reading or retaining comparison checkpoints.")
             sub.add_argument("--calendar", default="XNYS")
             sub.add_argument("--layer", choices=("raw", "processed"), default="raw")
-            sub.add_argument("--pipeline-id", help="Exact processing pipeline fingerprint; required for processed backtests.")
+            sub.add_argument("--pipeline-id", action="append", metavar="[TIMEFRAME=]ID",
+                             help="For processed backtests, supply one shared pipeline fingerprint or repeat "
+                                  "--pipeline-id TIMEFRAME=ID for every required interval, including execution.")
             sub.add_argument("--research-mode", choices=("strict", "adjusted_price"), default="strict",
                              help="Use adjusted_price for processed split/dividend-adjusted histories; strict requires causal processing (default).")
             sub.add_argument("--initial-cash", type=_decimal, default=Decimal("10000"))
             sub.add_argument("--commission-fixed", type=_decimal, default=Decimal("0"))
             sub.add_argument("--commission-bps", type=_decimal, default=Decimal("0"))
             sub.add_argument("--slippage-bps", type=_decimal, default=Decimal("0"))
-            sub.add_argument("--allocation-mode", choices=("per_entry", "initial_split", "fixed_tenth", "holding_slots"), default="per_entry",
-                             help="Allocate shared cash, split capital once, use a fixed percentage, or divide current cash by remaining slots (25 by default).")
+            sub.add_argument("--allocation-mode", choices=("per_entry", "fixed_tenth", "holding_slots"), default="per_entry",
+                             help="Allocate shared cash, use a fixed percentage, or divide current cash by remaining slots (25 by default).")
             sub.add_argument("--holding-slots", type=int, default=25,
                              help="Initial available holdings in holding_slots mode (positive integer; default: 25).")
             sub.add_argument("--entry-percentage", type=_decimal, default=Decimal("10"),
                              help="Initial capital percentage per entry in fixed_tenth mode (default: 10).")
-            sub.add_argument("--max-workers", type=int, default=1,
-                             help="Worker processes for initial_split mode (1 to 32).")
             sub.add_argument("--fractional-shares", action=argparse.BooleanOptionalAction, default=True,
                              help="Allow fractional purchases with a minimum $5 purchase budget (default: enabled).")
             sub.add_argument("--skip-initial-missing-bars", action="store_true",
                              help="Start late tickers after available warm-up history; interior or trailing gaps still fail.")
     commands.add_parser("list-runs")
     args = parser.parse_args(argv)
+    if args.command == "backtest":
+        if args.workers is not None and args.workers < 1:
+            parser.error("--workers requires a positive integer.")
+        pipelines = _pipeline_options(parser, args)
     try:
         app = Research(args.data_dir, args.runs_dir)
         if args.command == "list-runs":
@@ -97,18 +149,47 @@ def main(argv=None):
                 else:
                     print(f"{outcome.ticker}: saved {outcome.row_count} rows; {', '.join(outcome.dataset_ids)}")
             return 0 if report.ok else 1
-        specs = json.loads(args.strategies.read_text(encoding="utf-8"))
+        if args.strategy_file or args.alpha_file or args.strategy_id or args.all_strategies:
+            if not (args.alpha_file and args.strategy_file and (args.strategy_id or args.all_strategies)):
+                raise ValueError("Supply --alpha-file and --strategy-file with --strategy-id or --all-strategies.")
+            from .files import load_files
+            count = len(args.strategy_file)
+            if len(args.alpha_file) not in (1, count):
+                raise ValueError("Choose one alpha file or one per strategy file.")
+            if count > 1 and args.strategy_id and len(args.strategy_id) != count:
+                raise ValueError("Choose one ID per strategy file or use --all-strategies.")
+            specs = []
+            for i, path in enumerate(args.strategy_file):
+                catalog = load_files(args.alpha_file[0 if len(args.alpha_file) == 1 else i], path)
+                ids = catalog.strategies if args.all_strategies else (
+                    args.strategy_id if count == 1 else [args.strategy_id[i]])
+                specs.extend(catalog.resolve(identifier) for identifier in ids)
+        else:
+            specs = json.loads(args.strategies.read_text(encoding="utf-8"))
+            if not isinstance(specs, list) or not specs or not all(isinstance(s, dict) for s in specs):
+                raise ValueError("Provide at least one strategy specification in a JSON array.")
+            if args.timeframe is None and all(s.get("name") != "unified" for s in specs):
+                query["timeframe"] = "1d"
         settings = ExecutionSettings(initial_cash=args.initial_cash, commission_fixed=args.commission_fixed,
                                      commission_bps=args.commission_bps, slippage_bps=args.slippage_bps,
                                      fractional_shares=args.fractional_shares)
+        if args.workers is not None:
+            query["workers"] = args.workers
+        if args.no_share_alphas:
+            query["share_alphas"] = False
+        if args.no_resume:
+            query["resume"] = False
         run = app.backtest(**query, strategies=specs, settings=settings, calendar=args.calendar,
-                           layer=args.layer, pipeline_id=args.pipeline_id, research_mode=args.research_mode,
-                           allocation_mode=args.allocation_mode, max_workers=args.max_workers, entry_percentage=args.entry_percentage,
+                           provider=args.provider, skip_problematic_tickers=args.skip_problematic_tickers,
+                           layer=args.layer, **pipelines, research_mode=args.research_mode,
+                           allocation_mode=args.allocation_mode, entry_percentage=args.entry_percentage,
                            initial_available_holdings=args.holding_slots,
                            skip_initial_missing_bars=args.skip_initial_missing_bars)
-        if args.allocation_mode == "initial_split" and run.manifest.get("allocation_summary"):
-            print(json.dumps(run.manifest["allocation_summary"], indent=2))
-        print(run.comparison)
+        if len(specs) > 1:
+            columns = ("rank", "strategy", "total_pnl", "total_return", "final_equity")
+            print(run.comparison.select([name for name in columns if name in run.comparison.columns]))
+        else:
+            print(run.comparison)
         print(f"Saved run: {run.run_id}\nFiles: {run.path}")
         return 0
     except PreflightError as exc:

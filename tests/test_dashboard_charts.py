@@ -189,7 +189,10 @@ def test_equity_chart_uses_valuation_time_instead_of_earlier_bar_label(monkeypat
     run = SimpleNamespace(run_id="example", results=[result], comparison=pl.DataFrame(), manifest={})
     charts = []
     ignore = lambda *args, **kwargs: None
+    import streamlit as st
     fake = SimpleNamespace(subheader=ignore, caption=ignore, dataframe=ignore, write=ignore, json=ignore,
+                            column_config=st.column_config, metric=ignore,
+                            checkbox=lambda *args, **kwargs: False,
                             selectbox=lambda *args, **kwargs: 0,
                             expander=lambda *args, **kwargs: nullcontext(),
                             plotly_chart=lambda figure, **kwargs: charts.append(figure))
@@ -247,15 +250,15 @@ def test_dashboard_runs_complete_daily_backtest_and_reopens_saved_run(tmp_path, 
     view.sidebar.radio[0].set_value("Backtest").run()
     next(item for item in view.date_input if item.label == "Start date (UTC, inclusive)").set_value(date(2024, 1, 5))
     next(item for item in view.date_input if item.label == "End date (UTC, exclusive)").set_value(date(2024, 1, 10))
-    next(item for item in view.number_input if item.label == "Fast moving average (bars)").set_value(1)
-    next(item for item in view.number_input if item.label == "Slow moving average (bars)").set_value(2)
+    from dashboard_files import library
+    library(view, "1d")
     next(item for item in view.button if item.label == "Validate all data and run").click().run(timeout=20)
     assert not view.exception
     assert not view.error
     assert len(view.get("plotly_chart")) == 2
     runs = research.list_runs()
     assert len(runs) == 1
-    assert research.load_run(runs[0]["run_id"]).results[0].symbol == "AAPL"
+    assert research.load_run(runs[0]["run_id"]).manifest["tickers"] == ["AAPL"]
 
     view.sidebar.radio[0].set_value("Saved runs").run()
     assert not view.exception

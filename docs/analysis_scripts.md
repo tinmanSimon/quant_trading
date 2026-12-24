@@ -290,7 +290,7 @@ processed outputs. Intermediate time-window filters must preserve required
 inputs. No bars are filled or removed by validation.
 
 The supported strict grids match research preflight (`1m`, `2m`, `5m`, `15m`,
-`30m`, `1h`, `90m`, `1d`). Extended-hours bars and unsupported grids fail with
+`30m`, `1h`, `90m`, `4h`, `1d`). Extended-hours bars and unsupported grids fail with
 an explanation; they remain usable in screening mode. Static analysis does not
 inherit the backtest's causality or return-model restrictions on processors,
 but their contracts and calendar mappings must be verifiable. Arbitrary custom

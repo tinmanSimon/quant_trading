@@ -8,11 +8,62 @@ from polars.testing import assert_frame_equal
 from streamlit.testing.v1 import AppTest
 
 from data_pipeline import DataQuery, DataRequest
+from data_pipeline.corporate_actions.models import ActionCoverage, ActionSnapshot
+from data_pipeline.processing.processors.price_adjustment import AdjustCorporateActions
 from research import Research
 
 
 def _button(app, label):
     return next(item for item in app.button if item.label == label)
+
+
+@pytest.mark.parametrize("adjusted", [False, True])
+def test_massive_15m_saves_both_intervals_from_one_raw_batch(monkeypatch, tmp_path, adjusted):
+    import dashboard.app as dashboard
+
+    start = datetime(2024, 1, 2, tzinfo=UTC)
+    opening = start + timedelta(hours=14, minutes=30)
+    # Both UTC midnight bars are after-hours on the preceding New York day.
+    stamps = [start, *(opening + i * timedelta(minutes=15) for i in range(26)), start + timedelta(days=1)]
+    frame = pl.DataFrame({"timestamp": stamps, "symbol": "AAPL", "open": 100., "high": 102.,
+                          "low": 99., "close": 101., "volume": 10.})
+    research = Research(tmp_path / "data", tmp_path / "runs")
+    raw = research.pipeline.ingest_frame(DataRequest(
+        "AAPL", start, start + timedelta(days=2), provider="massive", timeframe="15m",
+    ), frame).raw
+    if adjusted:
+        # This 15m pipeline was created outside the dashboard's saved recipes.
+        coverage = ActionCoverage("AAPL", date(2023, 12, 29), date(2024, 1, 3),
+                                  source_basis="unadjusted", security_id="security-AAPL")
+        snapshot = ActionSnapshot("massive", coverage.end, start + timedelta(days=2), (coverage,), ())
+        original = research.pipeline.process(raw.dataset_id, processors=[AdjustCorporateActions(snapshot)])
+    monkeypatch.setattr(dashboard, "Research", lambda **kwargs: research)
+    app = AppTest.from_string("from dashboard.app import main\nmain()", default_timeout=15).run()
+    app.sidebar.radio[0].set_value("Process data").run()
+    if adjusted:
+        app.checkbox(key="process-include-outputs").check().run()
+    else:
+        app.checkbox(key="process-auto-adjust").uncheck().run()
+    for tf, count in (("1h", 7), ("4h", 2)):
+        if adjusted:
+            assert app.selectbox(key="process-recipe").value == original.pipeline_id
+            _button(app, "Load saved pipeline").click().run()
+        app.selectbox(key="process-add").set_value((f"resample_regular_hours_{tf}", "1")).run()
+        _button(app, "Add processor").click().run()
+        _button(app, "Generate session schedule").click().run()
+        assert [s["label"] for s in json.loads(app.text_area[-1].value)] == ["2024-01-02"]
+        _button(app, "Preview processing").click().run()
+        assert not app.exception and not app.error
+        _button(app, "Process and save").click().run()
+        assert not app.exception and not app.error
+        saved, = research.pipeline.list_datasets(DataQuery(layer="processed", timeframe=tf))
+        assert saved.row_count == count and saved.parent_ids == (raw.dataset_id,)
+        if adjusted:
+            assert saved.contract.adjustment_json == original.contract.adjustment_json
+            assert json.loads(saved.processors_json)[:-1] == json.loads(original.processors_json)
+        else:
+            _button(app, "Remove").click().run()
+    assert len(research.pipeline.list_datasets(DataQuery(layer="processed"))) == (3 if adjusted else 2)
 
 
 @pytest.mark.parametrize("day,minutes,expected_bars,missing", [

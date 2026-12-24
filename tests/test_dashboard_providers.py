@@ -91,8 +91,8 @@ def test_browse_and_backtest_select_exact_local_provider(tmp_path, monkeypatch):
     app.selectbox(key='backtest-provider').set_value('other').run()
     app.date_input(key='backtest-start').set_value(date(2024, 1, 5))
     app.date_input(key='backtest-end').set_value(date(2024, 1, 10))
-    next(n for n in app.number_input if n.label == 'Fast moving average (bars)').set_value(1)
-    next(n for n in app.number_input if n.label == 'Slow moving average (bars)').set_value(2)
+    from dashboard_files import library
+    library(app, "1d")
     next(b for b in app.button if b.label == 'Validate all data and run').click().run()
     assert not app.exception and not app.error
     run = app.session_state['backtest-run']
@@ -140,10 +140,13 @@ def test_massive_is_discovered_without_credentials_or_network(tmp_path, monkeypa
     }
     assert not app.checkbox  # The missing-OHLC option belongs to Yahoo only.
     assert app.number_input(key='fetch-massive-request-interval').value == 0.0
+    workers = app.number_input(key='fetch-massive-workers')
+    assert (workers.min, workers.value, workers.max) == (1, 8, 32)
     assert any('Massive only' in caption.value and '13 seconds' in caption.value
                for caption in app.caption)
     app.selectbox(key='fetch-provider').set_value('yahoo').run()
-    assert not any(field.key == 'fetch-massive-request-interval' for field in app.number_input)
+    assert not any(field.key in ('fetch-massive-request-interval', 'fetch-massive-workers')
+                   for field in app.number_input)
     assert not any('Massive only' in caption.value for caption in app.caption)
 
 
@@ -164,12 +167,21 @@ def test_massive_dashboard_fetch_and_browse_keep_vendor_data_separate(tmp_path, 
         calls.append((request, self.request_interval_seconds))
         return FetchResult(source, FetchQuality(status='reported'))
 
+    worker_counts = []
+    fetch_many = research.pipeline.fetch_many
+
+    def track_workers(*args, **kwargs):
+        worker_counts.append(kwargs['massive_workers'])
+        return fetch_many(*args, **kwargs)
+
+    monkeypatch.setattr(research.pipeline, 'fetch_many', track_workers)
     monkeypatch.setattr(MassiveProvider, 'fetch_result', fetch_result)
     app = open_app(monkeypatch, research)
     app.sidebar.radio[0].set_value('Fetch').run()
     app.selectbox(key='fetch-provider').set_value('massive').run()
     app.selectbox(key='fetch-timeframe').set_value('1d').run()
     app.number_input(key='fetch-massive-request-interval').set_value(13.0)
+    app.number_input(key='fetch-massive-workers').set_value(3)
     app.text_area[0].set_value('AAPL')
     app.date_input(key='fetch-start').set_value(start.date())
     app.date_input(key='fetch-end').set_value(end.date())
@@ -179,6 +191,8 @@ def test_massive_dashboard_fetch_and_browse_keep_vendor_data_separate(tmp_path, 
         ('massive', 'AAPL', '1d', 13.0),
     ]
     assert research.pipeline.providers.get('massive').request_interval_seconds == 0.0
+    assert worker_counts == [3]
+    assert any("1 / 1 ticker complete" in item.text for item in app.get("progress"))
     report = app.session_state['fetch-report']
     assert report.ok
     massive_id = report.outcomes[0].dataset_ids[0]
@@ -197,6 +211,6 @@ def test_massive_dashboard_fetch_and_browse_keep_vendor_data_separate(tmp_path, 
     app.sidebar.radio[0].set_value('Backtest').run()
     app.selectbox(key='backtest-provider').set_value('massive').run()
     assert not app.exception and not app.error
-    assert app.multiselect[0].options == ['AAPL']
+    assert app.multiselect(key='backtest-tickers').options == ['AAPL']
     assert len(calls) == 1  # Local-data pages do not fetch again.
     assert_frame_equal(research.pipeline.read_dataset(massive_id), source)

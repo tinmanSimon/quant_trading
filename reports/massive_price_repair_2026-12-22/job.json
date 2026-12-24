@@ -1,0 +1,55 @@
+{
+  "reference_date": "2026-12-22",
+  "snapshot": "9179bec7f445f37a84221d40612faf7b6bdde5549d3477370f7151ee4f1a6d6b",
+  "pipeline": "23fefbe305e16bfcfa30ab947930657ef9df48ea07fa6567b96f2b7f143b0df0",
+  "prior_snapshots": {
+    "1d": "552e07c3424af1afce937261f170956735ddd855ad0f32872b9c55c94420098a",
+    "15m": "92b944e4589d95c8d0ae268cbb3600f800c6287f3b4475607e995c0da5152562"
+  },
+  "prior_pipelines": {
+    "1d": "210ae8a9d53cc1898601d9a2b318576db4b0d81c9b66243f9c1d81bc334cc15d",
+    "15m": "d8c8ad86f0010c0f76e57aa724c6b0b99e5446eb58991fbe0817cee81ec1e349"
+  },
+  "cash_checks": [
+    {
+      "symbol": "AMUN",
+      "ex_date": "2026-12-22",
+      "prior_close": 26.005,
+      "rounded_close": "26.01",
+      "cash": 0.06381,
+      "factor": "0.997547",
+      "id": "dividends:Ec3011971885e7104c292506d7cd70d484b1af29fdb8e99d49414e47e8bb086b6"
+    },
+    {
+      "symbol": "ICMO",
+      "ex_date": "2026-12-22",
+      "prior_close": 22.0669,
+      "rounded_close": "22.07",
+      "cash": 0.3216,
+      "factor": "0.985428",
+      "id": "dividends:E6f2ebe91fca5709f81aad599df76aea84ebd34f527919df5f8bfa33ca45acc03"
+    }
+  ],
+  "coverage_sources": {
+    "1d": 5277,
+    "15m": 363
+  },
+  "classifications": {
+    "MDXH": "adr_ratio_change",
+    "NEXN": "adr_conversion",
+    "ASPS": "warrant_distribution",
+    "ENVX": "warrant_distribution",
+    "DVLT": "warrant_and_collectible_distribution",
+    "OPEN": "warrant_distribution",
+    "RNAC": "contingent_value_right",
+    "METC": "other_share_class_distribution",
+    "LILA": "preferred_share_distribution",
+    "LILAK": "preferred_share_distribution",
+    "SNES": "preferred_share_distribution",
+    "ECOR": "preferred_share_distribution",
+    "KALA": "preferred_share_distribution",
+    "RKDA": "preferred_share_distribution",
+    "SNGX": "preferred_share_distribution",
+    "BTCS": "preferred_share_distribution"
+  }
+}
