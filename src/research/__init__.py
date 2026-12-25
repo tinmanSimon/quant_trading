@@ -19,6 +19,7 @@ _EXPORTS = {
     "UnifiedStrategy": (".strategies", "UnifiedStrategy"),
     "FactorRegistry": (".factors", "FactorRegistry"),
     "AlphaLibrary": (".files", "AlphaLibrary"),
+    "Alpha": (".files", "Alpha"),
     "StrategyLibrary": (".files", "StrategyLibrary"),
     "Strategy": (".files", "Strategy"),
     "load_files": (".files", "load_files"),

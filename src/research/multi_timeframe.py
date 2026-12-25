@@ -319,7 +319,7 @@ def _subset(snapshot, starts):
 def prepare_multi_snapshot(pipeline, *, tickers, strategy, timeframe, start, end, provider,
                            calendar, instruments, layer, pipeline_id=None, pipeline_ids=None, as_of, research_mode,
                            skip_initial_missing_bars, skip_problematic_tickers, trading_period, progress=None,
-                           fill_isolated_intraday_bars=False, trade_valid_stretches=False):
+                           fill_isolated_intraday_bars=False, trade_valid_stretches=False, snapshot_cache=None):
     query = DataQuery(timeframe=timeframe, provider=provider, start=start, end=end)
     execution = strategy.execution_timeframe
     if type(fill_isolated_intraday_bars) is not bool:
@@ -365,6 +365,7 @@ def prepare_multi_snapshot(pipeline, *, tickers, strategy, timeframe, start, end
                     pipeline, tickers=symbols, timeframe=tf, start=first, end=last, lookback=warmup,
                     provider=provider, calendar=calendar, instruments=instruments, as_of=as_of, layer=layer,
                     pipeline_id=selections[tf], research_mode=research_mode, feed_validation=receipts,
+                    snapshot_cache=snapshot_cache,
                     trading_period=trading_period,
                     skip_initial_missing_bars=skip_initial_missing_bars,
                     trade_valid_stretches=trade_valid_stretches,

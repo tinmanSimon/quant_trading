@@ -15,11 +15,15 @@ import polars as pl
 
 from ..availability import CloseTimes, _DAY, _indices, execution_readiness, ready_mask
 from ..factors.panel import weighted_score_expr
+from ..factors.registry import FactorRegistry
 from ..progress import report_progress
+from ..profiling import measure
+from .unified import _PRICE_COLUMNS, entry_rules
 
 
 _NEW_YORK = ZoneInfo("America/New_York")
 _COMPARE = {"gt": operator.gt, "gte": operator.ge, "lt": operator.lt, "lte": operator.le,
+            "eq": operator.eq, "ne": operator.ne,
             "cross_above": operator.gt, "cross_below": operator.lt}
 
 
@@ -49,9 +53,19 @@ class _Clock:
     projections: dict = field(default_factory=dict)
     shared: bool = False
     offset: int | None = None  # Verified suffix of this feed's longest clock.
+    _last: int | None = None
+    _index: int = -1
 
     def index(self, stamp):
-        return _indices(self.closes, stamp, self.timeframe == "1d", self.at_close)
+        daily = self.timeframe == "1d"
+        if not np.isscalar(stamp):
+            return _indices(self.closes, stamp, daily, self.at_close)
+        # Many orders on one open refer to the same frozen daily screen.
+        key = stamp // _DAY if daily and not self.at_close else stamp
+        if self._last != key:
+            self._index = _indices(self.closes, stamp, daily, self.at_close)
+            self._last = key
+        return self._index
 
     def align(self, values, target, missing):
         if self is target:
@@ -86,9 +100,18 @@ class _Result:
     passed: np.ndarray
     ranks: np.ndarray | None = None
     scores: np.ndarray | None = None
+    _last_screen: tuple | None = None
 
     def explain(self, i, rows):
-        op = self.rule["condition"]["op"]
+        if self.rule["role"] != "filter":
+            return self._explain(i, rows)
+        if self._last_screen is None or self._last_screen[0] != i:
+            self._last_screen = i, self._explain(i, rows)
+        return self._last_screen[1]
+
+    def _explain(self, i, rows):
+        condition = self.rule["condition"]
+        op = condition.get("tree", condition)["op"]
         record = dict(timeframe=self.clock.timeframe, calculation=op, role=self.rule["role"],
                       closed_at=None, value=None, passed=False)
         if self.ranks is not None:
@@ -110,8 +133,13 @@ class _Result:
                 return record
         factors = {}
         for alias, series in self.inputs.items():
-            value, closed_at = series.point(stamp, i if series.clock is self.clock else None)
-            factors[alias] = dict(timeframe=series.clock.timeframe, closed_at=closed_at, value=value)
+            index = i if series.clock is self.clock else series.clock.index(stamp)
+            value, closed_at = series.point(stamp, index)
+            point = dict(timeframe=series.clock.timeframe, closed_at=closed_at, value=value)
+            count = condition.get("history", {}).get(alias, 1)
+            if count > 1 and index + 1 >= count:
+                point["history"] = [_number(v) for v in series.values[index + 1 - count:index + 1]]
+            factors[alias] = point
         if factors:
             record["factors"] = factors
             record["value"] = next(iter(factors.values()))["value"]
@@ -134,18 +162,24 @@ class PreparedSignals:
     _results: dict[str, _Result]
     _screen: _Result | None
 
-    def explain(self, index):
+    def explain(self, index, *, role=None):
         """Trace dependencies at each consumer's close, even on non-nested grids."""
         stamp = self._clock.closes[index]
         needed = {name: set() for name in self._results}
         records = {}
         for name, row in reversed(self._results.items()):
+            if role is not None and row.rule["role"] != role and not needed[name]:
+                continue
             if row.rule["role"] != "filter" or not needed[name]:
                 needed[name].add(index if self._clock is row.clock else row.clock.index(stamp))
             for i in sorted(needed[name], reverse=True):
                 record = row.explain(i, self._results)
                 if name in records:
-                    records[name].setdefault("other_observations", []).append(record)
+                    if "other_observations" not in records[name]:
+                        # The base screen observation may be reused on a later
+                        # order. Other observations belong to this order only.
+                        records[name] = dict(records[name], other_observations=[])
+                    records[name]["other_observations"].append(record)
                 else:
                     records[name] = record
                 if i < 0:
@@ -154,7 +188,8 @@ class PreparedSignals:
                     parent = self._results[dep].clock
                     source = i if parent is row.clock else parent.index(row.clock.closes[i])
                     needed[dep].add(source)
-        return json.dumps({name: records[name] for name in self._results}, allow_nan=False, separators=(",", ":"))
+        return json.dumps({name: records[name] for name in self._results if name in records},
+                          allow_nan=False, separators=(",", ":"))
 
     def _prior_daily(self, index):
         return _indices(self._screen.clock.closes, self._clock.closes[index], True, False)
@@ -191,6 +226,60 @@ def _prerequisites(rule, previous, clock):
     return passed, known
 
 
+def _expression(condition, inputs, clock):
+    """Shift on each source's native clock *before* projecting to decision times.
+
+    All referenced histories must be complete, just like a callback declaring
+    those inputs. In particular NOT cannot turn a missing observation into a buy.
+    """
+    available = np.ones(len(clock.closes), dtype=bool)
+    values = {}
+    for alias, count in condition["history"].items():
+        series = inputs[alias]
+        valid = np.isfinite(series.values)
+        if count == 2:
+            valid[1:] &= valid[:-1]
+            valid[0] = False
+        elif count > 2:
+            missing = np.concatenate(([0], np.cumsum(~valid)))
+            valid[count - 1:] = missing[count:] == missing[:-count]
+            valid[:count - 1] = False
+        available &= series.clock.align(valid, clock, False)
+
+    def read(alias, offset):
+        if not isinstance(alias, str):
+            return alias
+        key = alias, offset
+        if key not in values:
+            series = inputs[alias]
+            points = series.values
+            if offset:
+                shifted = np.full_like(points, np.nan)
+                shifted[offset:] = points[:-offset]
+                points = shifted
+            values[key] = series.clock.align(points, clock, np.nan)
+        return values[key]
+
+    def evaluate(node):
+        op = node["op"]
+        if op == "not":
+            return ~evaluate(node["operand"])
+        if op == "and":
+            return evaluate(node["left"]) & evaluate(node["right"])
+        if op == "or":
+            return evaluate(node["left"]) | evaluate(node["right"])
+        a, b = node["factor"], node["value"]
+        i, j = node["offset"], node.get("value_offset", 0)
+        result = _COMPARE[op](read(a, i), read(b, j))
+        if op == "cross_above":
+            result &= read(a, i + 1) <= read(b, j + 1)
+        if op == "cross_below":
+            result &= read(a, i + 1) >= read(b, j + 1)
+        return result
+
+    return evaluate(condition["tree"]), available
+
+
 def _eligible_for_rank(row, execution, symbol):
     """Exclude symbols without joint warm-up before computing any percentiles."""
     start = execution.effective_starts.get(symbol)
@@ -217,15 +306,39 @@ def _eligible_for_rank(row, execution, symbol):
     row.known[:max(0, first)] = False
 
 
-def _rank(rows, execution, condition):
+def _freeze_membership(rows, execution):
+    """Match file callbacks, including when every ticker finishes warm-up late.
+
+    The first active open admits the initial cohort. A later entrant can
+    participate only in screens whose next execution open is at or after its
+    effective start, i.e. screens closed strictly after the preceding open.
+    """
+    starts = execution.effective_starts
+    if not starts:
+        return
+    first = min(starts.values())
+    grid = max(execution.bars.values(), key=len)
+    cutoffs = {}
+    for symbol, row in rows.items():
+        start = starts.get(symbol)
+        if start is None or start <= first:
+            continue
+        if start not in cutoffs:
+            index = bisect_left(grid, start, key=operator.attrgetter("open"))
+            cutoffs[start] = int(grid[index - 1].open.timestamp())
+        before = np.searchsorted(row.clock.closes, cutoffs[start], side="right")
+        row.known[:before] = False
+        row.passed[:before] = False
+
+
+def _rank(rows, condition):
     """Rank complete candidates in bounded blocks, preserving symbol order for ties."""
     distinct = {id(r.clock): r.clock.closes for r in rows.values()}
     timestamps = max(distinct.values(), key=len)
     for other in distinct.values():
         if not np.array_equal(other, timestamps[-len(other):]):
             timestamps = np.union1d(timestamps, other)
-    for symbol, row in rows.items():
-        _eligible_for_rank(row, execution, symbol)
+    for row in rows.values():
         row.ranks = np.zeros(len(row.passed), dtype=np.int32)
         row.scores = np.full(len(row.passed), np.nan)
 
@@ -308,6 +421,12 @@ class FactorStore:
         self.keys = {f["id"]: (f["timeframe"], f["name"], f["version"], f["lookback"],
                                json.dumps(f["config"], sort_keys=True)) for f in strategy.factors}
         self.dependencies = {f["id"]: f["depends_on"] for f in strategy.factors if f.get("depends_on")}
+        # A gappy ticker can have thousands of short stretches. Resolve
+        # immutable built-ins once. Custom factories and registry overrides
+        # still receive a fresh calculation for each independent stretch.
+        registry = strategy.factor_registry
+        self._builtins = ({alias: registry._builtin(spec) for alias, spec in strategy.factor_specs.items()}
+                          if type(registry) is FactorRegistry else {})
         self.cache = {s: {} for s in self.symbols}
         self.alpha_cache = alpha_cache
         self.readiness = execution_readiness(snapshots, strategy.lookbacks, strategy.execution_timeframe,
@@ -316,11 +435,7 @@ class FactorStore:
         if self.readiness:
             # Exit-only rules must still work when an unrelated entry input
             # goes missing. Find filters that screen the entry universe.
-            self._entry_rules = {strategy.selection} if strategy.selection else set()
-            for rule in reversed(strategy.ordered_rules):
-                if rule["role"] in ("entry", "short_entry") or rule["name"] in self._entry_rules:
-                    self._entry_rules.add(rule["name"])
-                    self._entry_rules.update(rule["depends_on"])
+            self._entry_rules = entry_rules(strategy)
 
     def rule_readiness(self, symbol, rule):
         """Return point-in-time eligibility on the rule's own completed clock."""
@@ -360,7 +475,7 @@ class FactorStore:
 
     def _calculate(self, frame, alias, inputs, required, start=0):
         spec = self.strategy.factor_specs[alias]
-        calculation = self.strategy.factor_registry.load(spec)
+        calculation = self._builtins.get(alias) or self.strategy.factor_registry.load(spec)
         if inputs:
             series = {name: pl.Series(name, values[start:start + frame.height]) for name, values in inputs.items()}
             values = calculation.calculate(frame.clone(), inputs=series)
@@ -378,6 +493,12 @@ class FactorStore:
 
     def _values(self, frame, alias, available, inputs):
         required = self.strategy.observations[alias]
+        builtin = self._builtins.get(alias)
+        if builtin is not None and builtin.spec.name in _PRICE_COLUMNS and not inputs:
+            # A direct field has no rolling state. Keep valid observations,
+            # including approved fills, and mask all valuation-only bars.
+            values = frame[builtin.spec.name].cast(pl.Float64).to_numpy()
+            return values if available is None or available.all() else np.where(available, values, np.nan)
         if inputs:
             # Input histories are already warm wherever all inputs are finite.
             required = self.strategy.factor_specs[alias].lookback
@@ -390,9 +511,14 @@ class FactorStore:
             return self._calculate(frame, alias, inputs, required)
         # Restart stateful indicators at every break. A placeholder
         # for marking a holding must never enter a calculation.
-        values = np.full(frame.height, np.nan)
         edges = np.flatnonzero(np.diff(available, prepend=False, append=False))
-        for start, end in edges.reshape(-1, 2):
+        stretches = edges.reshape(-1, 2)
+        if (builtin is not None and builtin.spec.name == "sma" and not inputs
+                and required > 1 and len(stretches) > 1):
+            from ..analysis.indicators.api import _sma_stretches
+            return _sma_stretches(frame, required, stretches)
+        values = np.full(frame.height, np.nan)
+        for start, end in stretches:
             if end - start >= required:
                 part = frame.slice(int(start), int(end - start))
                 values[start:end] = self._calculate(part, alias, inputs, required, start)
@@ -408,11 +534,12 @@ class FactorStore:
             # Resolve upstream series before taking any shared cache lock. Two
             # different alphas can use the same non-reentrant lock.
             inputs = {name: self.factor(symbol, name).values for name in self.dependencies.get(alias, ())}
-            if self.alpha_cache is None:
-                values = self._values(frame, alias, available, inputs)
-            else:
-                values = self.alpha_cache.values(
-                    symbol, alias, frame.height, lambda: self._values(frame, alias, available, inputs))
+            with measure("alphas"):
+                if self.alpha_cache is None:
+                    values = self._values(frame, alias, available, inputs)
+                else:
+                    values = self.alpha_cache.values(
+                        symbol, alias, frame.height, lambda: self._values(frame, alias, available, inputs))
             observed = getattr(feed, "observed", {}).get(symbol)
             cache[key] = _Series(self.clocks[symbol, key[0]], values, observed)
         return cache[key]
@@ -424,29 +551,53 @@ class _Graph(FactorStore):
         self.results = {s: {} for s in self.symbols}
         total = len(self.symbols) * (len(strategy.rules) + int(strategy.mode == "portfolio"))
         completed = 0
+        shared = getattr(alpha_cache, "signals", None)
+
+        def advance(symbol):
+            nonlocal completed
+            report_progress(progress, "preparation", completed=completed, total=total,
+                            strategy=strategy.name, symbol=symbol, unit="calculations")
+            completed += 1
+
         for rule in strategy.ordered_rules:
             name = rule["name"]
-            for symbol in self.symbols:
-                report_progress(progress, "preparation", completed=completed, total=total,
-                                strategy=strategy.name, symbol=symbol, unit="calculations")
-                self.results[symbol][name] = self.evaluate(symbol, rule)
-                completed += 1
-            if rule["condition"]["op"] in {"top_n", "percentile"}:
-                _rank({s: self.results[s][name] for s in self.symbols}, self.execution, rule["condition"])
-            for symbol in self.symbols:
-                row = self.results[symbol][name]
+            if shared is None or name not in shared.blocks:
+                rows = self._rule_rows(rule, advance)
+            else:
+                def restore(symbol, has_inputs):
+                    advance(symbol)
+                    inputs = ({key: self.factor(symbol, key) for key in strategy.rule_inputs[name]}
+                              if has_inputs else {})
+                    return _Result(rule, self.clocks[symbol, rule["timeframe"]], inputs, None, None)
+
+                rows = shared.evaluate(name, self.symbols, lambda: self._rule_rows(rule, advance), restore)
+            for symbol, row in rows.items():
                 row.passed, row.known = _mask(row.passed), _mask(row.known)
+                self.results[symbol][name] = row
         if strategy.mode == "portfolio":
             for symbol in self.symbols:
-                report_progress(progress, "preparation", completed=completed, total=total,
-                                strategy=strategy.name, symbol=symbol, unit="calculations")
+                advance(symbol)
                 for alias in self.keys:
                     self.factor(symbol, alias)
-                completed += 1
         report_progress(progress, "preparation", completed=completed, total=total,
                         strategy=strategy.name, unit="calculations")
         for clock in self.clocks.values():
             clock.projections.clear()
+
+    def _rule_rows(self, rule, advance):
+        rows = {}
+        for symbol in self.symbols:
+            advance(symbol)
+            rows[symbol] = self.evaluate(symbol, rule)
+        ranked = rule["condition"]["op"] in {"top_n", "percentile"}
+        if rule["role"] == "filter" and getattr(self.strategy, "freeze_membership", False):
+            _freeze_membership(rows, self.execution)
+        elif ranked:
+            for symbol, row in rows.items():
+                _eligible_for_rank(row, self.execution, symbol)
+        if ranked:
+            _rank(rows, rule["condition"])
+        return rows
 
     def evaluate(self, symbol, rule):
         clock = self.clocks[symbol, rule["timeframe"]]
@@ -461,6 +612,11 @@ class _Graph(FactorStore):
         if op != "always" and passed.any():
             # A symbol which never passes its gate needs no downstream factor.
             inputs = {key: self.factor(symbol, key) for key in self.strategy.rule_inputs[rule["name"]]}
+            if op == "expression":
+                result, valid = _expression(cond, inputs, clock)
+                known &= ~passed | valid
+                passed &= known & result
+                return _Result(rule, clock, inputs, known, passed)
             values = {key: source.clock.align(source.values, clock, np.nan) for key, source in inputs.items()}
             for series in values.values():
                 known[passed & ~np.isfinite(series)] = False
@@ -525,8 +681,13 @@ def prepare_signals(strategy, snapshots, *, progress=None, alpha_cache=None):
     if hasattr(strategy, "functions"):
         from ..files.runtime import LiveSignals
         return LiveSignals(strategy, snapshots, alpha_cache=alpha_cache)
-    graph = _Graph(strategy, snapshots, progress, alpha_cache=alpha_cache)
-    return {symbol: graph.signals(symbol) for symbol in graph.symbols}
+
+    def build():
+        graph = _Graph(strategy, snapshots, progress, alpha_cache=alpha_cache)
+        return {symbol: graph.signals(symbol) for symbol in graph.symbols}
+
+    shared = getattr(alpha_cache, "signals", None)
+    return shared.prepare(strategy, build) if shared is not None else build()
 
 
 def prepare_portfolio(strategy, snapshots, *, progress=None, alpha_cache=None):

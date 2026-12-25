@@ -77,6 +77,13 @@ def show_rejections(ui, result, orders, *, key):
                      "of_orders_pct": ui.column_config.NumberColumn("Of all orders (%)", format="%.2f%%"),
                  })
     ui.caption("Each order attempt counts separately. A signal repeated on later bars can lead to multiple rejections.")
+    mode = result.metadata.get("report_mode", "full")
+    if mode == "research":
+        ui.caption("Research mode saved totals by reason. Choose Standard or Full audit to keep individual rejections.")
+        return
+    if mode == "standard" and "signal_evidence" in orders.collect_schema():
+        ui.caption("Standard mode keeps signal evidence for executed orders only.")
+        orders = orders.drop("signal_evidence")
     # Defer the extra filtered page scan until the user expands this section.
     with ui.expander("Rejected orders", key=f"rejections-{key}", on_change="rerun") as panel:
         if panel.open:

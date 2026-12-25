@@ -3,7 +3,7 @@
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_FLOOR, localcontext
 
 import numpy as np
@@ -11,11 +11,14 @@ import polars as pl
 
 from research.strategies.base import strategy_spec
 from research.strategies.bracket import BracketStrategy
+from research.profiling import measure, timed
 
+from . import native_backend
 from .engine import TIMESTAMP, _bound, _display_number, _execution_frame, quantity_fields, result_schemas
 from .execution import MAX_SHARES, SHARE_QUANTUM, ZERO, Fill, affordable_units, fee, rebalance
 from .metrics import OrderTotals, TradeTotals, calculate_metrics
-from .streaming import LedgerTable, claim_tables
+from .reporting import validate_report_mode
+from .streaming import LedgerTable, OrderLedger, claim_tables
 from research.progress import report_progress
 from .models import BacktestResult, ExecutionSettings, as_decimal
 
@@ -55,10 +58,32 @@ FILL_EXTRA = {"record_id": pl.Int64, "outcome": pl.String, "direction": pl.Strin
               "position_action": pl.String, **_money_schema(("entry_budget",))}
 
 
+def _display_pair(value):
+    if value is None:
+        return None, None
+    # Decimal's float conversion also formats the coefficient. Reuse the
+    # ledger text, particularly for repeating budgets with up to 800 digits.
+    exact = str(value)
+    return _display_number(exact), exact
+
+
 def _money(values):
-    return {key: result for name, value in values.items() for key, result in
-            ((name, _display_number(value) if value is not None else None),
-             (name + "_exact", str(value) if value is not None else None))}
+    result = {}
+    for name, value in values.items():
+        result[name], result[name + "_exact"] = _display_pair(value)
+    return result
+
+
+@dataclass(slots=True)
+class _Holding:
+    """Keep the original numbers private, separate from callback and report fields."""
+
+    quantity: int | Decimal
+    price: Decimal
+    fees: Decimal
+    short: bool
+    margin: Decimal
+    proceeds: Decimal
 
 
 def _schedule(frames, strategy, start, end, bar_times, effective_starts):
@@ -262,7 +287,8 @@ def _exit_trigger(position, row, phase, stamp, index, schedule, decisions, *, ob
 def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_times=None, effective_starts=None,
                            allocation_mode="per_entry", entry_percentage=10,
                            initial_available_holdings=DEFAULT_HOLDING_SLOTS, progress=None, signals=None,
-                           entry_readiness=None, availability=None, observed=None):
+                           entry_readiness=None, availability=None, observed=None, report_mode="full",
+                           execution_engine="auto", engine_diagnostics=None):
     """Run one shared account with free-cash, fixed-capital or holding-slot budgets.
 
     Initial thresholds use the raw entry open. Trailing stops tighten after
@@ -272,6 +298,8 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     With prepared multi-timeframe signals, next-open exits settle before new
     entries and protective orders remain active across sessions.
     """
+    validate_report_mode(report_mode)
+    native_backend.validate_engine(execution_engine)
     destination = claim_tables()
     if allocation_mode not in ("per_entry", "fixed_tenth", "holding_slots"):
         raise ValueError("Shared portfolios support per_entry, fixed_tenth or holding_slots allocation.")
@@ -291,6 +319,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     spec = strategy_spec(strategy)
     schedule = None
     trail = None
+    initial_stop_type = "stop_loss"
     fill_extra, completed_schema = FILL_EXTRA, COMPLETED_SCHEMA
     if signals is None:
         stop = as_decimal(strategy.stop_percentage, "stop_percentage")
@@ -302,7 +331,8 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     else:
         from .signal_schedule import SignalSchedule
 
-        schedule = SignalSchedule(frames, strategy, signals, start, end, bar_times, effective_starts or {})
+        with measure("schedule"):
+            schedule = SignalSchedule(frames, strategy, signals, start, end, bar_times, effective_starts or {})
         data, rows, times, events, warmup = frames, schedule.rows, schedule.times, schedule, schedule.warmup
         fill_extra = {**FILL_EXTRA, "signal_evidence": pl.String, "exit_reason": pl.String}
         completed_schema = {**COMPLETED_SCHEMA, "exit_reason": pl.String}
@@ -310,13 +340,20 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
         win = None if strategy.take_profit is None else as_decimal(strategy.take_profit, "take_profit")
         if strategy.trailing_stop is not None:
             trail = as_decimal(strategy.trailing_stop, "trailing_stop")
-            initial_stop_type = "stop_loss"
             if stop is None or trail < stop:
                 stop = trail
                 initial_stop_type = "trailing_stop"
             fill_extra = {**fill_extra, **_money_schema(("stop_price",)), "stop_updated_at": TIMESTAMP}
             position_fields.update(_money_schema(("initial_stop_price",)), stop_type=pl.String,
                                    stop_updated_at=TIMESTAMP)
+    # Decide the entire account before opening any writers. Unsupported native
+    # inputs can safely use the reference path without replaying partial output.
+    with localcontext() as context:
+        context.prec = 800
+        native = native_backend.prepare(
+            execution_engine, engine_diagnostics, schedule, signals, settings, allocation_mode,
+            initial_available_holdings, stop, win, trail, initial_stop_type == "trailing_stop",
+            entry_readiness, observed)
     eligible_from = {symbol: times[symbol][warmup[symbol]][0] for symbol in data}
     eligibility = sorted(eligible_from.values())
     counts = _ready_counts(entry_readiness, warmup) if entry_readiness and allocation_mode == "per_entry" else None
@@ -324,7 +361,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     cash, positions, prices = settings.initial_cash, {}, {}
     records = []
     trades = LedgerTable(destination, "trades", {**trade_schema, **fill_extra})
-    orders = LedgerTable(destination, "orders", {**order_schema, **fill_extra})
+    orders = OrderLedger(destination, {**order_schema, **fill_extra})
     completed = LedgerTable(destination, "completed_trades", {**completed_schema, **position_fields})
     fills, outcomes, directions = TradeTotals(), Counter(), Counter()
     order_totals = OrderTotals(by_action=True)
@@ -332,9 +369,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     next_id = 1
     has_shorts = bool(getattr(strategy, "enable_shorts", False))
 
-    def held(position):
-        return (Decimal(position["quantity_exact"]) if settings.fractional_shares
-                else position["quantity"])
+    holdings_by_symbol = {}
 
     # A full account can reject thousands of entries without a cash change.
     # Decimal equality would conflate different scales in the exact ledger.
@@ -344,18 +379,19 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
         nonlocal last_cash, last_cash_fields
         if value is not last_cash:
             last_cash = value
-            last_cash_fields = {"cash": _display_number(value), "cash_exact": str(value)}
+            display, exact = _display_pair(value)
+            last_cash_fields = {"cash": display, "cash_exact": exact}
         return last_cash_fields
 
     def record_equity(stamp, phase):
         margin = proceeds = market_value = ZERO
         gross_holdings = holdings = ZERO if settings.fractional_shares else 0
-        for symbol, position in positions.items():
-            quantity = held(position)
+        for symbol, holding in holdings_by_symbol.items():
+            quantity = holding.quantity
             gross_holdings += quantity
-            if position["direction"] == "short":
-                margin += Decimal(position["reserved_margin_exact"])
-                proceeds += Decimal(position["short_proceeds_exact"])
+            if holding.short:
+                margin += holding.margin
+                proceeds += holding.proceeds
                 holdings -= quantity
                 market_value -= quantity * prices[symbol]
             else:
@@ -368,8 +404,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
             raise ValueError("Aggregate portfolio share count exceeds supported Int64 range.")
         records.append({"timestamp": stamp, "valuation_time": stamp, "phase": phase,
                         **cash_fields(cash),
-                        "equity": _display_number(equity), "equity_exact": str(equity),
-                        **_money({"reserved_margin": margin, "short_proceeds": proceeds}),
+                        **_money({"equity": equity, "reserved_margin": margin, "short_proceeds": proceeds}),
                         **quantity_fields(settings, holdings=holdings),
                         "position_count": len(positions), "price": None,
                         **({"stale_position_count": len(stale)} if observed else {}),
@@ -400,36 +435,74 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     no_slots = {**quantity_fields(settings, quantity=0, holdings=0),
                 **_money({"fees": ZERO, "entry_budget": ZERO})}
     no_request = quantity_fields(settings, requested_quantity=0)
+    no_margin = _money({"reserved_margin": ZERO, "short_proceeds": ZERO})
 
-    def record_fill(fill, symbol, index, stamp, decision_index, record_id, budget, outcome=None,
+    action_evidence = getattr(strategy, "action_evidence", False)
+    shared_explanation = getattr(signals, "explain", None)
+
+    def evidence(source, index, direction, exit_reason):
+        if live:
+            return source.explain()
+        if action_evidence:
+            # Only the triggering action and its prerequisite chain authorize
+            # this order. A standing exit uses the original entry decision.
+            role = "exit" if exit_reason == "signal" else "entry"
+            if direction == "short":
+                role = "short_" + role
+            if shared_explanation is not None:
+                return shared_explanation(source, index, role)
+            return source.explain(index, role=role)
+        return source.explain(index)
+
+    evidence = timed("signal_evidence", evidence)
+
+    def record_fill(fill, symbol, index, stamp, decision_index, record_id, budget=None, outcome=None,
                     direction="long", position_action="entry", exit_reason=None, entry_stop=None):
+        rejected = fill.status == "rejected"
+        order_totals.add(fill.status, fill.reason, position_action)
+        # A zero-volume signal exit can still fill later. Keep its original
+        # decision in memory for that fill, even with no rejected-order audit.
+        retry = (entry_readiness and fill.reason == "no_reported_volume"
+                 and exit_reason in ("signal", "screen_failure"))
+        if rejected and report_mode == "research" and not retry:
+            return None
+        explain = report_mode == "full" or (report_mode == "standard" and (not rejected or retry))
         trade = {"timestamp": stamp, "decision_timestamp": times[symbol][decision_index][1],
                  "bar_timestamp": label(symbol, index),
                  "decision_bar_timestamp": label(symbol, decision_index),
                  "symbol": symbol, "side": fill.side, "target_weight": None,
                  "record_id": record_id, "outcome": outcome,
                  "direction": direction, "position_action": position_action,
-                 "price": _display_number(fill.price), "price_exact": str(fill.price),
                  **cash_fields(fill.cash)}
+        trade["price"], trade["price_exact"] = _display_pair(fill.price)
         if fill.reason == "no_available_holdings":
             trade.update(no_slots)
-            requested = no_request
         else:
-            trade.update(quantity_fields(settings, quantity=fill.quantity, holdings=fill.holdings))
-            trade.update(_money({"fees": fill.fees, "entry_budget": budget}))
-            requested = quantity_fields(settings, requested_quantity=fill.requested_quantity)
+            if settings.fractional_shares:
+                trade["quantity"], trade["quantity_exact"] = _display_pair(fill.quantity)
+                trade["holdings"], trade["holdings_exact"] = _display_pair(fill.holdings)
+            else:
+                trade["quantity"], trade["holdings"] = fill.quantity, fill.holdings
+            trade["fees"], trade["fees_exact"] = _display_pair(fill.fees)
+            if position_action == "exit":
+                position = positions[symbol]
+                trade["entry_budget"] = position["entry_budget"]
+                trade["entry_budget_exact"] = position["entry_budget_exact"]
+            else:
+                trade["entry_budget"], trade["entry_budget_exact"] = _display_pair(budget)
         if trail is not None:
             if position_action == "exit":
                 trade.update({key: positions[symbol][key] for key in ("stop_price", "stop_price_exact", "stop_updated_at")})
             elif fill.quantity:
-                trade.update(_money({"stop_price": entry_stop}), stop_updated_at=stamp)
+                trade["stop_price"], trade["stop_price_exact"] = entry_stop
+                trade["stop_updated_at"] = stamp
         if symbol in pending_exits and exit_reason in ("signal", "screen_failure"):
             trade.update(pending_exits[symbol])
         elif live:
             trade["exit_reason"] = exit_reason
             if position_action == "entry" or exit_reason in ("signal", "screen_failure"):
                 decision = decisions[symbol]
-                trade["signal_evidence"] = decision.explain()
+                trade["signal_evidence"] = evidence(decision, decision_index, direction, exit_reason) if explain else None
                 if exit_reason == "screen_failure":
                     trade.update(decision_timestamp=decision.screen_close,
                                  decision_bar_timestamp=decision.screen_close.replace(
@@ -437,7 +510,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                 if position_action == "entry" and fill.quantity:
                     standing[symbol] = trade["signal_evidence"]
             else:
-                trade["signal_evidence"] = standing[symbol]
+                trade["signal_evidence"] = standing[symbol] if explain else None
         elif signals is not None:
             prepared_signal = signals[symbol]
             trade["exit_reason"] = exit_reason
@@ -446,11 +519,24 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                 prior_close = prepared_signal.screen_exit_close(index)
                 trade.update(decision_timestamp=prior_close,
                              decision_bar_timestamp=prior_close.replace(hour=0, minute=0, second=0, microsecond=0),
-                             signal_evidence=prepared_signal.explain_screen_exit(index))
+                             signal_evidence=prepared_signal.explain_screen_exit(index) if explain else None)
             else:
-                trade["signal_evidence"] = prepared_signal.explain(decision_index)
-        orders.append({**trade, **requested, "status": fill.status, "reason": fill.reason})
-        order_totals.add(fill.status, fill.reason, position_action)
+                trade["signal_evidence"] = (evidence(prepared_signal, decision_index, direction, exit_reason)
+                                            if explain else None)
+        if not rejected or report_mode != "research":
+            order = {**trade, "status": fill.status, "reason": fill.reason}
+            if fill.status == "filled":
+                # Both sizes are whole shares or have the same 8-place quantum.
+                order["requested_quantity"] = trade["quantity"]
+                if settings.fractional_shares:
+                    order["requested_quantity_exact"] = trade["quantity_exact"]
+            elif fill.reason == "no_available_holdings":
+                order.update(no_request)
+            else:
+                order.update(quantity_fields(settings, requested_quantity=fill.requested_quantity))
+            if rejected and report_mode == "standard" and signals is not None:
+                order["signal_evidence"] = None
+            orders.append(order)
         if fill.quantity:
             fills.add(trade)
             trades.append(trade)
@@ -459,14 +545,77 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                 pending_exits.pop(symbol, None)
         return trade
 
+    def capacity_fields(symbol, index, stamp):
+        # The validated calendar is a suffix of the common clock.
+        return {
+            "timestamp": stamp, "decision_timestamp": times[symbol][index - 1][1],
+            "bar_timestamp": label(symbol, index), "decision_bar_timestamp": label(symbol, index - 1),
+            "status": "rejected", "reason": "no_available_holdings", "position_action": "entry",
+            **no_request, **no_slots, **cash_fields(cash),
+        }
+
+    def record_capacity(common, symbol, index, stamp, direction):
+        if common is None:
+            common = capacity_fields(symbol, index, stamp)
+        opened = rows[symbol].opening_price(index)
+        # Retain Decimal's exact spelling even when the float uses an exponent.
+        exact = Decimal(str(opened))
+        if live:
+            prices[symbol] = exact
+        orders.append_capacity(common, symbol, direction, opened, str(exact))
+        return common
+
+    def python_triggers(items, phase, stamp):
+        for symbol, index in items:
+            position = positions.get(symbol)
+            if position is None:
+                continue
+            if phase == "open" and schedule is None and symbol not in stale:
+                continue
+            row = rows[symbol][index]
+            real = not observed or observed[symbol][index]
+            if phase == "close":
+                prices[symbol] = Decimal(str(row["close"]))
+                if observed:
+                    if real:
+                        stale.discard(symbol)
+                    else:
+                        stale.add(symbol)
+            trigger = _exit_trigger(position, row, phase, stamp, index, schedule,
+                                    decisions.get(symbol) if live else
+                                    signals[symbol] if signals is not None else None, observed=real)
+            if (phase == "open" and symbol in pending_exits
+                    and (trigger is None or trigger[1] in ("signal", "screen_failure"))):
+                if not row["volume"]:
+                    continue
+                trigger = Decimal(str(row["open"])), pending_exits[symbol]["exit_reason"], None
+            if trigger is None:
+                # The bar's high and low have no known intrabar order.
+                # A tighter stop first becomes executable at the next open.
+                if trail is not None and phase == "close" and real and row["volume"] > 0:
+                    _advance_trailing_stop(position, row, trail, stamp)
+                continue
+            threshold, reason, outcome = trigger
+            yield symbol, index, position, threshold, reason, outcome, (
+                "no_reported_volume" if not row["volume"] else "")
+
+    record_fill = timed("order_records", record_fill)
+    record_capacity = timed("order_records", record_capacity)
+    compact_capacity = report_mode == "standard" and schedule is not None
+    on_decision = timed("callbacks", on_decision)
     with localcontext() as context:
         context.prec = 800
+        allocation_context = context.copy()
+        allocation_context.rounding = ROUND_FLOOR
+        slippage = settings.slippage_bps / 10000
+        buy_factor, sell_factor = 1 + slippage, 1 - slippage
+        fixed_fee = fee(ZERO, settings) if not settings.commission_bps else None
         if allocation_mode == "fixed_tenth":
-            with localcontext() as allocation_context:
-                allocation_context.rounding = ROUND_FLOOR
+            with localcontext(allocation_context):
                 budget = settings.initial_cash * entry_percentage / 100
         record_equity(start, "initial")
-        stream = (schedule.events(positions, on_decision if live else None)
+        stream = (native.events() if native is not None else
+                  schedule.events(positions, on_decision if live else None)
                   if schedule is not None else sorted(events.items()))
         last_stamp, closed_now = None, set()
         for event_index, ((stamp, _, phase), items) in enumerate(stream):
@@ -476,81 +625,52 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                 last_stamp = stamp
                 closed_now.clear()
             if phase == "close" or schedule is not None or stale:
+                triggers = (native.triggers(positions, phase) if native is not None
+                            else python_triggers(items, phase, stamp))
                 exits = []
-                for symbol, index in items:
-                    position = positions.get(symbol)
-                    if position is None:
-                        continue
-                    if phase == "open" and schedule is None and symbol not in stale:
-                        continue
-                    row = rows[symbol][index]
-                    real = not observed or observed[symbol][index]
-                    if phase == "close":
-                        prices[symbol] = Decimal(str(row["close"]))
-                        if observed:
-                            if real:
-                                stale.discard(symbol)
-                            else:
-                                stale.add(symbol)
-                    trigger = _exit_trigger(position, row, phase, stamp, index, schedule,
-                                            decisions.get(symbol) if live else
-                                            signals[symbol] if signals is not None else None, observed=real)
-                    if (phase == "open" and symbol in pending_exits
-                            and (trigger is None or trigger[1] in ("signal", "screen_failure"))):
-                        if not row["volume"]:
-                            continue
-                        trigger = Decimal(str(row["open"])), pending_exits[symbol]["exit_reason"], None
-                    if trigger is None:
-                        # The bar's high and low have no known intrabar order.
-                        # A tighter stop first becomes executable at the next open.
-                        if trail is not None and phase == "close" and real and row["volume"] > 0:
-                            _advance_trailing_stop(position, row, trail, stamp)
-                        continue
-                    threshold, reason, outcome = trigger
-                    short = position["direction"] == "short"
-                    price = threshold * (1 + (1 if short else -1) * settings.slippage_bps / Decimal(10000))
-                    notional = held(position) * price
-                    net_proceeds = ((Decimal(position["reserved_margin_exact"]) + Decimal(position["short_proceeds_exact"])
-                                     - notional - fee(notional, settings)) if short else notional - fee(notional, settings))
-                    exits.append((symbol, index, position, outcome, price, net_proceeds, reason))
-                # Same-time exits form one funding pool. Short covers are
-                # mandatory even at a deficit. Cash-consuming long sales keep
-                # the existing all-or-none fee policy within the funding pool.
-                executable = [item for item in exits if rows[item[0]][item[1]]["volume"] > 0]
-                sale_cash = cash + sum((item[5] for item in executable if item[5] >= 0), Decimal(0))
-                exit_cost = -sum((item[5] for item in executable if item[5] < 0), Decimal(0))
-                cover_exit_costs = sale_cash >= exit_cost
-                for symbol, index, position, outcome, price, net_proceeds, reason in sorted(
-                    exits, key=lambda item: (item[5] < 0, item[0])
-                ):
-                    row = rows[symbol][index]
-                    short = position["direction"] == "short"
-                    quantity = held(position)
-                    fill = Fill("buy" if short else "sell", quantity, quantity, price,
-                                fee(quantity * price, settings), cash + net_proceeds, 0, "filled", "")
-                    if row["volume"] == 0:
-                        fill = replace(fill, quantity=0, fees=Decimal(0), cash=cash,
-                                       holdings=-quantity if short else quantity, status="rejected", reason="no_reported_volume")
-                    elif not short and net_proceeds < 0 and not cover_exit_costs:
-                        fill = replace(fill, quantity=0, fees=Decimal(0), cash=cash,
-                                       holdings=held(position), status="rejected",
-                                       reason="sale_proceeds_cannot_cover_fees")
-                    cash = fill.cash
-                    gross = (fill.price - Decimal(position["entry_price_exact"])) * fill.quantity * (-1 if short else 1)
-                    fees = fill.fees + Decimal(position["entry_fees_exact"])
-                    if signals is not None:
-                        if not fill.quantity:
+                for symbol, index, position, threshold, reason, outcome, rejection in triggers:
+                    holding = holdings_by_symbol[symbol]
+                    price = threshold * (buy_factor if holding.short else sell_factor)
+                    notional = holding.quantity * price
+                    exit_fee = fixed_fee if fixed_fee is not None else fee(notional, settings)
+                    proceeds = holding.margin + holding.proceeds - notional if holding.short else notional
+                    exits.append((symbol, index, position, outcome, price, proceeds - exit_fee,
+                                  reason, rejection, exit_fee))
+                if native is None:
+                    # Same-time exits form one funding pool. Short covers are
+                    # mandatory even at a deficit. Cash-consuming long sales keep
+                    # the existing all-or-none fee policy within the funding pool.
+                    executable = [item for item in exits if not item[7]]
+                    sale_cash = cash + sum((item[5] for item in executable if item[5] >= 0), Decimal(0))
+                    exit_cost = -sum((item[5] for item in executable if item[5] < 0), Decimal(0))
+                    cover_exit_costs = sale_cash >= exit_cost
+                    exits.sort(key=lambda item: (item[5] < 0, item[0]))
+                for symbol, index, position, outcome, price, net_proceeds, reason, rejection, exit_fee in exits:
+                    holding = holdings_by_symbol[symbol]
+                    short, quantity = holding.short, holding.quantity
+                    side = "buy" if short else "sell"
+                    if not rejection and native is None and not short and net_proceeds < 0 and not cover_exit_costs:
+                        rejection = "sale_proceeds_cannot_cover_fees"
+                    if rejection:
+                        fill = Fill(side, quantity, 0, price, ZERO, cash, -quantity if short else quantity,
+                                    "rejected", rejection)
+                        if signals is not None:
                             outcome = None
-                        elif outcome != "inconclusive":
+                    else:
+                        cash += net_proceeds
+                        fill = Fill(side, quantity, quantity, price, exit_fee, cash, 0, "filled", "")
+                        gross = (price - holding.price) * quantity * (-1 if short else 1)
+                        fees = exit_fee + holding.fees
+                        if signals is not None and outcome != "inconclusive":
                             outcome = "win" if gross > fees else "loss" if gross < fees else "breakeven"
                     # Signal exits have their own decision bar. Standing protective
                     # and close orders were authorized with the entry decision.
                     decision_index = index - 1 if reason == "signal" else position["signal_index"]
                     exit_record = record_fill(fill, symbol, index, stamp, decision_index,
-                                              position["record_id"], Decimal(position["entry_budget_exact"]), outcome,
+                                              position["record_id"], outcome=outcome,
                                               direction=position["direction"], position_action="exit", exit_reason=reason)
                     if not fill.quantity:
-                        if entry_readiness and row["volume"] == 0 and reason in ("signal", "screen_failure"):
+                        if entry_readiness and rejection == "no_reported_volume" and reason in ("signal", "screen_failure"):
                             # Preserve the original causal decision, including file callback evidence.
                             pending_exits[symbol] = {key: exit_record[key] for key in
                                                      ("exit_reason", "decision_timestamp",
@@ -561,47 +681,80 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                         closed_now.add(symbol)
                     if signals is not None:
                         position["exit_reason"] = reason
-                    realized += gross - fees
+                    net = gross - fees
+                    realized += net
                     outcomes[outcome] += 1
                     directions[position["direction"]] += 1
                     completed.append({**position, "outcome": outcome, "exit_index": index,
-                                      "exit_timestamp": stamp, "exit_bar_timestamp": row["timestamp"],
-                                      **_money({"exit_price": fill.price, "exit_fees": fill.fees,
-                                                "fees": fees, "gross_pnl": gross, "net_pnl": gross - fees})})
+                                      "exit_timestamp": stamp, "exit_bar_timestamp": exit_record["bar_timestamp"],
+                                      "exit_price": exit_record["price"], "exit_price_exact": exit_record["price_exact"],
+                                      "exit_fees": exit_record["fees"], "exit_fees_exact": exit_record["fees_exact"],
+                                      **_money({"fees": fees, "gross_pnl": gross, "net_pnl": net})})
                     del positions[symbol]
+                    del holdings_by_symbol[symbol]
                 if phase == "close":
+                    if native is not None:
+                        # Only survivors need a mark. A rejected protective
+                        # exit does not tighten the stop on that same close.
+                        attempted = {e[0] for e in exits} if trail is not None else None
+                        for symbol, position in positions.items():
+                            index = native.step + schedule.offsets[symbol]
+                            prices[symbol] = Decimal(str(native.grid.closes[symbol].item(index)))
+                            real = not observed or observed[symbol][index]
+                            if observed:
+                                (stale.discard if real else stale.add)(symbol)
+                            if trail is not None and real and symbol not in attempted:
+                                row = rows[symbol][index]
+                                if row["volume"]:
+                                    _advance_trailing_stop(position, row, trail, stamp)
                     record_equity(stamp, "close")
 
             if phase == "open" and items:
+                capacity_row = None
+                capacity_count = 0
                 # per_entry uses a single pre-entry snapshot. holding_slots
                 # instead recomputes its budget at each signal below.
                 if allocation_mode == "per_entry":
                     available = (_free_names(items[0], counts, entry_readiness, warmup, positions, closed_now)
                                  if counts is not None else
                                  bisect_right(eligibility, stamp) - len(positions) - len(closed_now))
-                    with localcontext() as allocation_context:
-                        allocation_context.rounding = ROUND_FLOOR
-                        budget = max(cash, ZERO) / available if available else ZERO
-                for symbol, index in items:
-                    row = rows[symbol][index]
-                    prices[symbol] = Decimal(str(row["open"]))
-                    if symbol in positions or symbol in closed_now:
-                        continue
-                    if entry_readiness and not entry_readiness[symbol][index - 1]:
-                        continue
-                    if live:
-                        signal, short_signal = decisions[symbol].buy, decisions[symbol].short
-                    elif signals is not None:
-                        signal = bool(signals[symbol].long_entry[index - 1])
-                        short_signal = bool(signals[symbol].short_entry[index - 1])
+                    budget = allocation_context.divide(max(cash, ZERO), available) if available else ZERO
+                for item in items:
+                    if native is not None:
+                        symbol, index, short_signal = item[:3]
                     else:
-                        signal, short_signal = _bracket_signals(prepared[symbol], data[symbol], index, spec)
-                    if signal and short_signal:
-                        raise ValueError("Long and short entry signals cannot both be true on one bar.")
-                    if not signal and not short_signal:
-                        continue
+                        symbol, index = item
+                        if symbol in positions or symbol in closed_now:
+                            continue
+                        if entry_readiness and not entry_readiness[symbol][index - 1]:
+                            continue
+                        if live:
+                            signal, short_signal = decisions[symbol].buy, decisions[symbol].short
+                        elif signals is not None:
+                            signal = bool(signals[symbol].long_entry[index - 1])
+                            short_signal = bool(signals[symbol].short_entry[index - 1])
+                        else:
+                            signal, short_signal = _bracket_signals(prepared[symbol], data[symbol], index, spec)
+                        if signal and short_signal:
+                            raise ValueError("Long and short entry signals cannot both be true on one bar.")
+                        if not signal and not short_signal:
+                            continue
                     direction = "short" if short_signal else "long"
                     has_shorts = has_shorts or short_signal
+                    # Once the last slot is filled, no remaining entry can
+                    # change cash or release a slot at this open. Research
+                    # needs the count alone. Standard retains every quote.
+                    if ((compact_capacity or report_mode == "research") and allocation_mode == "holding_slots"
+                            and len(positions) == initial_available_holdings):
+                        if compact_capacity:
+                            capacity_row = record_capacity(capacity_row, symbol, index, stamp, direction)
+                        capacity_count += 1
+                        continue
+                    if native is None:
+                        row = rows[symbol][index]
+                        prices[symbol] = Decimal(str(row["open"]))
+                    else:
+                        prices[symbol] = Decimal(str(native.grid.opens[symbol].item(index)))
                     entry_open = prices[symbol]
                     if allocation_mode == "holding_slots":
                         # Derive the counter from filled positions: failed entries
@@ -612,9 +765,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                                         ZERO, cash, 0, "rejected", "no_available_holdings")
                             record_fill(fill, symbol, index, stamp, index - 1, None, ZERO, direction=direction)
                             continue
-                        with localcontext() as allocation_context:
-                            allocation_context.rounding = ROUND_FLOOR
-                            budget = max(cash, Decimal(0)) / available_holdings
+                        budget = allocation_context.divide(max(cash, ZERO), available_holdings)
                     if signals is not None:
                         side = -1 if short_signal else 1
                         stop_price = entry_open * (1 - side * stop) if stop is not None else None
@@ -627,9 +778,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                             stop_price, win_price = entry_open / stop, entry_open / win
                     else:
                         stop_price, win_price = entry_open * stop, entry_open * win
-                    for threshold in (stop_price, win_price):
-                        if threshold is not None:
-                            _display_number(threshold)
+                    stop_fields, win_fields = _display_pair(stop_price), _display_pair(win_price)
                     if cash <= 0 or (allocation_mode == "fixed_tenth" and cash < budget):
                         # Skip this signal, without queuing it or borrowing. At
                         # simultaneous opens the existing sorted ticker order
@@ -638,41 +787,72 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                                     "rejected", "insufficient_cash_for_fixed_allocation" if allocation_mode == "fixed_tenth" else "insufficient_cash")
                         record_fill(fill, symbol, index, stamp, index - 1, None, budget, direction=direction)
                         continue
-                    fill = _short_entry(budget, entry_open, settings) if short_signal else rebalance(budget, 0, entry_open, 1.0, settings)
-                    if fill is None:
-                        fill = Fill("buy", 0, 0, entry_open, Decimal(0), budget, 0,
-                                    "rejected", "insufficient_cash")
-                    if row["volume"] == 0:
-                        fill = replace(fill, quantity=0, fees=Decimal(0), cash=budget,
-                                       holdings=0, status="rejected", reason="no_reported_volume")
-                    fill = replace(fill, cash=cash - (budget - fill.cash))
+                    if native is not None:
+                        fill = native_backend.entry_fill(item, cash, budget, entry_open, settings,
+                                                         sell_factor if short_signal else buy_factor, fixed_fee)
+                    else:
+                        fill = _short_entry(budget, entry_open, settings) if short_signal else rebalance(budget, 0, entry_open, 1.0, settings)
+                        if fill is None:
+                            fill = Fill("buy", 0, 0, entry_open, Decimal(0), budget, 0,
+                                        "rejected", "insufficient_cash")
+                        if row["volume"] == 0:
+                            fill = replace(fill, quantity=0, fees=Decimal(0), cash=budget,
+                                           holdings=0, status="rejected", reason="no_reported_volume")
+                        fill = replace(fill, cash=cash - (budget - fill.cash))
                     cash = fill.cash
                     entry = record_fill(fill, symbol, index, stamp, index - 1, next_id if fill.quantity else None,
-                                        budget, direction=direction, entry_stop=stop_price)
+                                        budget, direction=direction, entry_stop=stop_fields)
                     if not fill.quantity:
                         continue
-                    positions[symbol] = {
+                    margin = fill.quantity * entry_open if short_signal else ZERO
+                    proceeds = fill.quantity * fill.price if short_signal else ZERO
+                    holdings_by_symbol[symbol] = _Holding(fill.quantity, fill.price, fill.fees,
+                                                          short_signal, margin, proceeds)
+                    # The order, position and eventual exit share the original
+                    # price, quantity, fee and budget, including their scales.
+                    position = positions[symbol] = {
                         "record_id": next_id, "symbol": symbol, "direction": direction, "signal_index": index - 1,
                         "signal_timestamp": entry["decision_bar_timestamp"],
                         "entry_index": index, "entry_timestamp": stamp,
-                        "entry_bar_timestamp": row["timestamp"], **quantity_fields(settings, quantity=fill.quantity),
-                        **_money({"entry_open": entry_open, "entry_price": fill.price,
-                                  "stop_price": stop_price, "win_price": win_price,
-                                  "entry_budget": budget, "entry_fees": fill.fees,
-                                  "reserved_margin": fill.quantity * entry_open if short_signal else Decimal(0),
-                                  "short_proceeds": fill.quantity * fill.price if short_signal else Decimal(0)}),
+                        "entry_bar_timestamp": entry["bar_timestamp"], "quantity": entry["quantity"],
+                        "entry_price": entry["price"], "entry_price_exact": entry["price_exact"],
+                        "entry_budget": entry["entry_budget"], "entry_budget_exact": entry["entry_budget_exact"],
+                        "entry_fees": entry["fees"], "entry_fees_exact": entry["fees_exact"],
+                        **(_money({"reserved_margin": margin, "short_proceeds": proceeds}) if short_signal else no_margin),
                     }
+                    if settings.fractional_shares:
+                        position["quantity_exact"] = entry["quantity_exact"]
+                    position["entry_open"], position["entry_open_exact"] = _display_pair(entry_open)
+                    position["stop_price"], position["stop_price_exact"] = stop_fields
+                    position["win_price"], position["win_price_exact"] = win_fields
                     if trail is not None:
-                        positions[symbol].update(_money({"initial_stop_price": stop_price}),
-                                                 stop_type=initial_stop_type, stop_updated_at=stamp)
+                        position["initial_stop_price"], position["initial_stop_price_exact"] = stop_fields
+                        position.update(stop_type=initial_stop_type, stop_updated_at=stamp)
                     next_id += 1
+                if capacity_count:
+                    order_totals.add("rejected", "no_available_holdings", "entry", capacity_count)
+
+            if native is not None and phase == "open" and native.capacity:
+                with measure("order_records"):
+                    has_shorts = has_shorts or min(native.capacity) < 0
+                    if report_mode == "full":
+                        for symbol, index, direction in native.capacity_orders():
+                            price = Decimal(str(native.grid.opens[symbol].item(index)))
+                            fill = Fill("sell" if direction == "short" else "buy", 0, 0, price,
+                                        ZERO, cash, 0, "rejected", "no_available_holdings")
+                            record_fill(fill, symbol, index, stamp, index - 1, None, ZERO, direction=direction)
+                    else:
+                        if report_mode == "standard":
+                            symbol, index, _ = next(native.capacity_orders())
+                            orders.extend_capacity(capacity_fields(symbol, index, stamp), list(native.quotes()))
+                        order_totals.add("rejected", "no_available_holdings", "entry", len(native.capacity))
 
         open_records = []
         for symbol, position in sorted(positions.items()):
-            sign = -1 if position["direction"] == "short" else 1
-            market_value = sign * held(position) * prices[symbol]
-            unrealized = (market_value - sign * held(position) * Decimal(position["entry_price_exact"])
-                          - Decimal(position["entry_fees_exact"]))
+            holding = holdings_by_symbol[symbol]
+            signed_quantity = (-1 if holding.short else 1) * holding.quantity
+            market_value = signed_quantity * prices[symbol]
+            unrealized = market_value - signed_quantity * holding.price - holding.fees
             open_records.append({**position, **_money({"last_price": prices[symbol],
                                                       "market_value": market_value, "unrealized_pnl": unrealized})})
         equity_frame = pl.DataFrame(records, schema={**equity_schema, "position_count": pl.Int64,
@@ -703,7 +883,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
         trades=trades.finish(), orders=orders.finish(), metrics=metrics, completed_trades=completed.finish(),
         open_positions=pl.DataFrame(open_records, schema={**OPEN_SCHEMA, **position_fields}),
         metadata={"start": start.isoformat(), "end": end.isoformat(), "tickers": sorted(data),
-                  "order_rejections": rejections,
+                  "order_rejections": rejections, "report_mode": report_mode,
                   "warmup_bars": warmup, "account_model": ("shared_cash_long_short" if has_shorts else "shared_cash_long_only")
                                                         + ("_fractional_shares" if settings.fractional_shares else "_whole_shares"),
                   "short_accounting": "reserve_raw_entry_notional_and_lock_sale_proceeds_until_cover",

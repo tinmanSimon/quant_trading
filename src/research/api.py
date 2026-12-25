@@ -5,6 +5,7 @@ from copy import deepcopy
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
+from time import perf_counter
 from typing import NamedTuple
 
 import numpy as np
@@ -15,7 +16,9 @@ from data_pipeline import DataPipeline
 from .backtesting import BacktestResult, ExecutionSettings, run_portfolio_backtest
 from .backtesting.compare import strategy_labels
 from .backtesting.engine import _PreflightFrames
+from .backtesting import native_backend, native_build
 from .backtesting.portfolio import DEFAULT_HOLDING_SLOTS, validate_entry_percentage, validate_holding_slots
+from .backtesting.reporting import apply_custom_report, validate_report_mode
 from .batch import run_accounts
 from .checkpoints import account_writer, finish_account, publish, resume_key, workspace
 from .errors import PreflightError, ResearchError
@@ -26,6 +29,8 @@ from .strategies import StrategyRegistry, UnifiedStrategy, load_registry, load_s
 from .strategies.bracket import BracketStrategy
 from .strategies.portfolio import PortfolioStrategy
 from .progress import report_progress
+from .profiling import measure, peak_rss_bytes, profile_account
+from .snapshot_cache import SnapshotCache
 
 
 def _engine_environment() -> dict:
@@ -34,6 +39,7 @@ def _engine_environment() -> dict:
     for source in sorted(source_root.rglob("*.py")):
         digest.update(str(source.relative_to(source_root)).encode())
         digest.update(source.read_bytes())
+    digest.update(native_build.source_fingerprint().encode())
     return {
         "engine_sha256": digest.hexdigest(),
         "packages": {name: version(name) for name in ("polars", "pandas", "exchange-calendars")},
@@ -214,7 +220,9 @@ class Research:
                  skip_initial_missing_bars=False, skip_problematic_tickers=False, trading_period="regular",
                  entry_percentage=10, research_mode="strict", initial_available_holdings=DEFAULT_HOLDING_SLOTS,
                  portfolio_registry=None, progress=None, fill_isolated_intraday_bars=False,
-                 trade_valid_stretches=False, workers=None, share_alphas=True, resume=True) -> ResearchRun:
+                 trade_valid_stretches=False, workers=None, share_alphas=True, resume=True,
+                 report_mode="full", profile=False, share_signals=True, reuse_snapshot=True,
+                 execution_engine="auto") -> ResearchRun:
         """Verify the required data once, then simulate one account per strategy.
 
         For processed data, choose a shared pipeline_id or supply pipeline_ids
@@ -223,17 +231,39 @@ class Research:
         for a sequential reference run without cross-account reuse. By default
         an interrupted comparison resumes at completed account boundaries after
         revalidating its inputs. Set resume=False for an independent attempt.
+        Standard reports omit rejected order evidence. Research reports also
+        omit rejected rows and all signal evidence. Totals always count every
+        attempt. Set profile=True for timing and process memory in the manifest.
+        Identical market rules share results only when both sharing flags are on.
+        Set reuse_snapshot=False to skip reading and writing prepared market
+        feeds. Reuse always requires fresh source and raw-parent verification.
+        Auto uses C++ for supported holding-slot signals. Choose python for the
+        reference loop or native to require C++ for every account.
         """
+        started = perf_counter()
+        validate_report_mode(report_mode)
+        native_backend.validate_engine(execution_engine)
+        if type(profile) is not bool:
+            raise ResearchError("profile must be a boolean.")
         if workers is not None and (type(workers) is not int or workers < 1):
             raise ResearchError("workers must be a positive integer or None.")
         if type(share_alphas) is not bool:
             raise ResearchError("share_alphas must be a boolean.")
+        if type(share_signals) is not bool:
+            raise ResearchError("share_signals must be a boolean.")
+        if type(reuse_snapshot) is not bool:
+            raise ResearchError("reuse_snapshot must be a boolean.")
+        share_signals = share_signals and share_alphas
         if type(resume) is not bool:
             raise ResearchError("resume must be a boolean.")
         plans, inputs = self._plans(strategies, timeframe, portfolio_registry)
         modes = {p.inputs.mode for p in plans}
         if allocation_mode not in ("per_entry", "fixed_tenth", "holding_slots"):
             raise ResearchError("Choose a shared allocation mode: per_entry, fixed_tenth or holding_slots.")
+        if execution_engine == "native" and (
+                allocation_mode != "holding_slots" or modes != {"signals"} or
+                any(not isinstance(p.worker, UnifiedStrategy) or hasattr(p.worker, "functions") for p in plans)):
+            raise ResearchError("Native execution requires prepared signals and holding_slots allocation.")
         if "signals" not in modes and allocation_mode != "per_entry":
             raise ValueError("Portfolio strategies own capital allocation. Use allocation_mode='per_entry'.")
         initial_available_holdings = validate_holding_slots(initial_available_holdings)
@@ -244,7 +274,9 @@ class Research:
             raise TypeError("settings must be ExecutionSettings.")
         if progress is not None and not callable(progress):
             raise TypeError("progress must be callable.")
+        validating = perf_counter()
         report_progress(progress, "validation")
+        cache = SnapshotCache(self.runs_dir) if reuse_snapshot else None
         snapshot = self._snapshot(tickers, inputs, start=start, end=end, provider=provider, calendar=calendar,
                                   as_of=as_of, layer=layer, pipeline_id=pipeline_id, pipeline_ids=pipeline_ids,
                                   research_mode=research_mode,
@@ -252,7 +284,8 @@ class Research:
                                   trade_valid_stretches=trade_valid_stretches,
                                   skip_initial_missing_bars=skip_initial_missing_bars,
                                   skip_problematic_tickers=skip_problematic_tickers,
-                                  trading_period=trading_period, progress=progress)
+                                  trading_period=trading_period, progress=progress, snapshot_cache=cache)
+        executing = perf_counter()
         report_progress(progress, "preparation")
         specs = [plan.spec for plan in plans]
         labels = strategy_labels(specs)
@@ -260,24 +293,35 @@ class Research:
 
         options = dict(start=start, end=end, settings=settings, portfolio_registry=portfolio_registry,
                        allocation_mode=allocation_mode, entry_percentage=entry_percentage,
-                       initial_available_holdings=initial_available_holdings)
+                       initial_available_holdings=initial_available_holdings, report_mode=report_mode,
+                       profile=profile, execution_engine=execution_engine)
         manifest = dict(snapshot.manifest, strategies=specs, execution_settings=settings.to_dict(),
-                        **_engine_environment())
+                        report_mode=report_mode, execution_engine=execution_engine, **_engine_environment())
+
+        def saving():
+            # Operational diagnostics must not affect checkpoint identities.
+            manifest["snapshot_cache"] = {"enabled": reuse_snapshot, "feeds": cache.stats if cache else {}}
+            if profile:
+                manifest["profile"] = dict(planning_s=validating - started, validation_s=executing - validating,
+                                           execution_s=perf_counter() - executing, peak_rss_bytes=peak_rss_bytes())
+            report_progress(progress, "saving")
+
         if not batch and plans[0].inputs.mode == "custom":
             # A user-owned execution hook may consume its own engine outputs.
             result, details = self._simulate(plans[0], snapshot, **options, progress=progress)
             manifest["warnings"] = [*manifest["warnings"], *details.pop("warnings")]
             manifest.update(details)
-            report_progress(progress, "saving")
+            saving()
             saved = save_run(self.runs_dir, [result], manifest)
         else:
-            key = (resume_key(manifest, plans, options, as_of=as_of, share_alphas=share_alphas)
+            key = (resume_key(manifest, plans, options, as_of=as_of, share_alphas=share_alphas,
+                              share_signals=share_signals)
                    if batch and resume else None)
             with workspace(self.runs_dir, key) as work:
                 stats = None
                 if batch:
                     stats = run_accounts(labels, plans, snapshot, self._simulate, options, progress,
-                                         workers=workers, share_alphas=share_alphas, work=work)
+                                         workers=workers, share_alphas=share_alphas, share_signals=share_signals, work=work)
                     if resume and key is None:
                         stats["resume_unavailable"] = "A custom callback could not be fingerprinted."
                 else:
@@ -285,7 +329,7 @@ class Research:
                         result, details = self._simulate(plans[0], snapshot, **options, progress=progress)
                     finish_account(directory, 0, written, result, details)
                 del snapshot
-                report_progress(progress, "saving")
+                saving()
                 final, document = publish(work, manifest, stats=stats)
             # Removing the private hard links updates ctime. Capture file
             # identities only after cleanup so lazy readers can detect edits.
@@ -294,13 +338,17 @@ class Research:
         return saved
 
     @staticmethod
+    @profile_account
     def _simulate(plan, snapshot, *, start, end, settings, portfolio_registry, allocation_mode,
-                  entry_percentage, initial_available_holdings, progress, alpha_cache=None):
+                  entry_percentage, initial_available_holdings, progress, alpha_cache=None, report_mode="full",
+                  execution_engine="auto"):
         """Keep all decisions, account state and valuation warnings local to this strategy."""
         worker, inputs, allocation, original = plan
         trade_valid_stretches = snapshot.manifest.get("trade_valid_stretches", False)
         skip_problematic_tickers = snapshot.manifest.get("skip_problematic_tickers", False)
         manifest = dict(mode=inputs.mode, allocation_mode=allocation_mode, warnings=[])
+        if inputs.mode != "signals":
+            native_backend.python_only(execution_engine, manifest, "This strategy owns its portfolio execution.")
         if original["name"] == "file_strategy":
             manifest["strategy_files"] = {key: original["config"][key] for key in
                                           ("alpha_file", "strategy_file", "strategy_id", "fingerprints")}
@@ -318,10 +366,11 @@ class Research:
             from .backtesting.factor_engine import run_target_portfolio
             if trade_valid_stretches:
                 common["observed"] = snapshot.observed
-            features = prepare_portfolio(worker, feeds, progress=progress, alpha_cache=alpha_cache)
+            with measure("signal_preparation"):
+                features = prepare_portfolio(worker, feeds, progress=progress, alpha_cache=alpha_cache)
             result = run_target_portfolio(frames, allocation, features=features, strategy=worker,
                                           bar_times=times, portfolio_registry=portfolio_registry,
-                                          progress=progress, **common)
+                                          progress=progress, report_mode=report_mode, **common)
             manifest.update(allocation_mode="factor_targets",
                             factor_execution={"sale_proceeds": allocation.sale_proceeds,
                                               "funding": allocation.funding,
@@ -337,16 +386,19 @@ class Research:
                     or strategy_spec(isolated) != strategy_spec(worker) or result.settings != settings):
                 raise ValueError("Portfolio strategy returned an inconsistent symbol, specification, or settings.")
             result.metadata["strategy_owned_execution"] = True
+            apply_custom_report(result, report_mode)
         else:
-            signals = (prepare_signals(worker, feeds, progress=progress, alpha_cache=alpha_cache)
-                       if isinstance(worker, UnifiedStrategy) else None)
+            with measure("signal_preparation"):
+                signals = (prepare_signals(worker, feeds, progress=progress, alpha_cache=alpha_cache)
+                           if isinstance(worker, UnifiedStrategy) else None)
             if trade_valid_stretches:
                 common.update(entry_readiness=snapshot.entry_readiness, availability=snapshot.availability,
                               observed=snapshot.observed)
             result = run_portfolio_backtest(frames, worker, bar_times=times, signals=signals,
+                                            execution_engine=execution_engine, engine_diagnostics=manifest,
                                             allocation_mode=allocation_mode, entry_percentage=entry_percentage,
                                             initial_available_holdings=initial_available_holdings,
-                                            progress=progress, **common)
+                                            progress=progress, report_mode=report_mode, **common)
             if allocation_mode == "holding_slots":
                 manifest["initial_available_holdings"] = initial_available_holdings
             if allocation_mode == "fixed_tenth":

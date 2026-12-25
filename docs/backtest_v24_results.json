@@ -1,0 +1,399 @@
+{
+  "comparison": "V2.4 vs frozen V2.3, structured SMA grid, Standard reports, independent accounts",
+  "input_from_run": "12d428aace0b4c06a030cbbc7f8ae5c0",
+  "as_of": "2026-12-24T12:47:25.769501+00:00",
+  "resume": false,
+  "timing": "Research.backtest wall time in seconds. Fresh interpreters and serial cases. Separate instrumented profiles are excluded from the speedup calculation.",
+  "profiling": "The V2.3 profiling copy includes extra timers for each table and cProfile samples of two accounts per process. Its source hash differs from the frozen timing controls. V2.4 uses the built-in profile. The main thread records wait time for background Parquet writes.",
+  "verification": "Both V2.4 reports were reopened and compared to their corresponding V2.3 controls, including rankings, metadata, evidence, raw floating-point bits and exact decimal strings. All six reports have identical Parquet checksums. Rejection reasons and counts were independently regrouped from saved orders for each account.",
+  "parquet_files_per_run": 720,
+  "runs": {
+    "v23-build": {
+      "case": "standard",
+      "engine": "246a2c658ee600cb79ef303b39415cf37c97259a4868ceceb9000a299fc7805b",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 130.728332,
+      "planning_s": 0.995918,
+      "validation_s": 76.228516,
+      "execution_s": 51.191587,
+      "publication_s": 2.312311,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869376977,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "built",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "built",
+            "bytes": 54308966
+          }
+        }
+      },
+      "execution_engine": "auto",
+      "engines_used": {
+        "native": 144
+      },
+      "fallbacks": {},
+      "run_id": "37cc6172ad2b4206b2fff6830f559f05",
+      "manifest_sha256": "6bc064d7acefc1aeb9e6147e1f7e370bb08df959102cdd192993791d60dc8521",
+      "parquet_checksums_matching_v23_build": 720
+    },
+    "v23-reuse": {
+      "case": "standard",
+      "engine": "246a2c658ee600cb79ef303b39415cf37c97259a4868ceceb9000a299fc7805b",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 62.311484,
+      "planning_s": 0.984721,
+      "validation_s": 9.439593,
+      "execution_s": 49.678656,
+      "publication_s": 2.208514,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869376973,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "hit",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "hit",
+            "bytes": 54308966
+          }
+        }
+      },
+      "execution_engine": "auto",
+      "engines_used": {
+        "native": 144
+      },
+      "fallbacks": {},
+      "run_id": "a8bef26f1310447ca67ea3b8601a34ed",
+      "manifest_sha256": "0027d99d2a3f7835a7928619444c7ae575a6fc9c133de4d97a6b90b7c2c5595f",
+      "parquet_checksums_matching_v23_build": 720
+    },
+    "v24-build": {
+      "case": "standard",
+      "engine": "cd5e7a544ced4d0ee97138837416b626c528aaaddd8d2cb93a45f822809b7d56",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 116.236309,
+      "planning_s": 0.967505,
+      "validation_s": 74.55862,
+      "execution_s": 38.470292,
+      "publication_s": 2.239892,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869376977,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "built",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "built",
+            "bytes": 54308966
+          }
+        }
+      },
+      "execution_engine": "auto",
+      "engines_used": {
+        "native": 144
+      },
+      "fallbacks": {},
+      "run_id": "426b635fc0224a2ea9dbf9b63ec174f5",
+      "manifest_sha256": "829aa4b6003ff2a54b3ea130b71678da3f9648dcfdaea6694dc4f7fba89fb87b",
+      "parquet_checksums_matching_v23_build": 720
+    },
+    "v24-reuse": {
+      "case": "standard",
+      "engine": "cd5e7a544ced4d0ee97138837416b626c528aaaddd8d2cb93a45f822809b7d56",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 51.189293,
+      "planning_s": 0.961185,
+      "validation_s": 9.481207,
+      "execution_s": 38.490822,
+      "publication_s": 2.256079,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869376973,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "hit",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "hit",
+            "bytes": 54308966
+          }
+        }
+      },
+      "execution_engine": "auto",
+      "engines_used": {
+        "native": 144
+      },
+      "fallbacks": {},
+      "run_id": "7e90767df37f46c4bb6a10321eff5636",
+      "manifest_sha256": "7af911564c3287cc36497c8f2966b7ef546c8363279803a33c456f153bd16377",
+      "parquet_checksums_matching_v23_build": 720
+    }
+  },
+  "profiles": {
+    "v23-profile": {
+      "case": "standard",
+      "engine": "1ed1d429a02d6a4fc3702e305581cb01e33bba593223eb67338bdfe23a0e5fe9",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 133.685467,
+      "planning_s": 0.983298,
+      "validation_s": 76.276287,
+      "execution_s": 54.100067,
+      "publication_s": 2.325814,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869528301,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "built",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "built",
+            "bytes": 54308966
+          }
+        }
+      },
+      "execution_engine": "auto",
+      "engines_used": {
+        "native": 144
+      },
+      "fallbacks": {},
+      "profile": {
+        "planning_s": 0.983267,
+        "validation_s": 76.276284,
+        "execution_s": 54.100042,
+        "peak_rss_bytes": 1671184384
+      },
+      "worker_seconds": {
+        "alphas": 4.155861,
+        "completed_trades_arrow": 2.857885,
+        "completed_trades_digest": 0.251343,
+        "completed_trades_parquet": 1.24001,
+        "completed_trades_read": 0.579881,
+        "completed_trades_verify_digest": 0.130578,
+        "native_execution": 2.150581,
+        "native_inputs": 1.709738,
+        "order_records": 23.09115,
+        "orders_arrow": 8.679417,
+        "orders_digest": 2.814428,
+        "orders_parquet": 8.488459,
+        "orders_read": 5.128997,
+        "orders_verify_digest": 1.46051,
+        "save_tables": 1.994327,
+        "schedule": 9.050556,
+        "signal_evidence": 8.470059,
+        "signal_preparation": 18.136673,
+        "simulation": 33.589864,
+        "trades_arrow": 3.540272,
+        "trades_digest": 0.412862,
+        "trades_parquet": 2.485302,
+        "trades_read": 1.214314,
+        "trades_verify_digest": 0.244031,
+        "verify_ledger": 0.435348,
+        "write_ledger": 1.636669
+      },
+      "peak_worker_rss_bytes": 1826123776,
+      "run_id": "7acb398a135e4f77add1a7982df95c65",
+      "manifest_sha256": "7bb26c246119ebc041bf31c351fe662ff6dc50918d4949dce11acf3a31ccc9d1",
+      "parquet_checksums_matching_v23_build": 720
+    },
+    "v24-profile": {
+      "case": "standard",
+      "engine": "cd5e7a544ced4d0ee97138837416b626c528aaaddd8d2cb93a45f822809b7d56",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 52.102643,
+      "planning_s": 0.963731,
+      "validation_s": 9.448379,
+      "execution_s": 39.466992,
+      "publication_s": 2.223542,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869438878,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "hit",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "hit",
+            "bytes": 54308966
+          }
+        }
+      },
+      "execution_engine": "auto",
+      "engines_used": {
+        "native": 144
+      },
+      "fallbacks": {},
+      "profile": {
+        "planning_s": 0.963701,
+        "validation_s": 9.448377,
+        "execution_s": 39.466967,
+        "peak_rss_bytes": 1275662336
+      },
+      "worker_seconds": {
+        "alphas": 3.432593,
+        "native_execution": 2.136352,
+        "native_inputs": 1.541906,
+        "order_records": 15.031731,
+        "save_tables": 1.880896,
+        "schedule": 7.54812,
+        "signal_evidence": 7.504132,
+        "signal_preparation": 16.910164,
+        "simulation": 18.952009,
+        "verify_ledger": 7.991136,
+        "write_ledger": 18.433299
+      },
+      "peak_worker_rss_bytes": 1892790272,
+      "run_id": "96db1696a8e348c2810dc20984e22a35",
+      "manifest_sha256": "32e25a54e0e1b0fd2542206d478d3497ed0e5570e5cd82af4927cccfbf5df94a",
+      "parquet_checksums_matching_v23_build": 720
+    }
+  }
+}

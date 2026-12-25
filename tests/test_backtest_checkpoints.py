@@ -49,6 +49,7 @@ def test_partial_results_invisible_restart_in_another_process_pool(app, tmp_path
     progress = []
     actual = reopened.backtest(**_options(), strategies=_variants(), workers=2, progress=progress.append)
     stats = actual.manifest["batch_execution"]
+    assert actual.manifest["snapshot_cache"]["feeds"]["15m"]["status"] == "hit"
     assert stats["resumed"] == 1 and stats["workers"] == 2 and stats["backend"] == "processes"
     assert any(e.stage == "parallel" and e.reused == 1 and e.completed == 1 for e in progress)
     assert not partial.exists()
@@ -155,7 +156,7 @@ def test_revalidation_is_required_and_changed_inputs_never_reuse_results(app, tm
 
 def test_fresh_comparison_does_not_leave_checkpoints(app):
     _interrupt(app, _variants(), 1, resume=False)
-    assert not list(app.runs_dir.iterdir())
+    assert list(app.runs_dir.iterdir()) == [app.runs_dir / ".market-snapshots"]
     with pytest.raises(ResearchError, match="resume"):
         app.backtest(**_options(), strategies=_variants(), resume="yes")
 

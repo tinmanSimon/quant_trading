@@ -11,6 +11,8 @@ from data_pipeline.providers import YFinanceProvider
 
 from .api import Research
 from .backtesting import ExecutionSettings
+from .backtesting.native_backend import ENGINE_CHOICES
+from .backtesting.reporting import REPORT_MODES
 from .errors import PreflightError
 from .timeframes import BACKTEST_TIMEFRAMES, fetch_timeframes, normalize_timeframe
 
@@ -102,11 +104,24 @@ def main(argv=None):
             sub.add_argument("--workers", type=int, metavar="N",
                              help="Maximum strategies to run at once. Use 1 for sequential runs. "
                                   "Omit to choose automatically.")
+            sub.add_argument("--execution-engine", choices=ENGINE_CHOICES, default="auto",
+                             help="Auto uses native C++ for supported signal strategies with "
+                                  "--allocation-mode holding_slots and falls back to Python. "
+                                  "Choose native to require C++ or python to disable it.")
             sub.add_argument("--no-share-alphas", action="store_true",
-                             help="Calculate indicators separately for each strategy. Combine with "
+                             help="Calculate indicators and signals separately for each strategy. Combine with "
                                   "--workers 1 for a sequential reference run.")
+            sub.add_argument("--no-share-signals", action="store_true",
+                             help="Evaluate each strategy's market rules separately, still sharing indicators.")
+            sub.add_argument("--no-snapshot-cache", action="store_true",
+                             help="Skip reading and writing market snapshots. Each reuse verifies checksums "
+                                  "of source and parent files.")
             sub.add_argument("--no-resume", action="store_true",
                              help="Start fresh without reading or retaining comparison checkpoints.")
+            sub.add_argument("--report-mode", choices=REPORT_MODES, default="full",
+                             help="Standard omits rejected order evidence. Research also omits rejected "
+                                  "orders and all signal evidence. All modes count every attempt.")
+            sub.add_argument("--profile", action="store_true", help="Record stage timings and peak process memory.")
             sub.add_argument("--calendar", default="XNYS")
             sub.add_argument("--layer", choices=("raw", "processed"), default="raw")
             sub.add_argument("--pipeline-id", action="append", metavar="[TIMEFRAME=]ID",
@@ -186,10 +201,20 @@ def main(argv=None):
                                      fractional_shares=args.fractional_shares)
         if args.workers is not None:
             query["workers"] = args.workers
+        if args.execution_engine != "auto":
+            query["execution_engine"] = args.execution_engine
         if args.no_share_alphas:
             query["share_alphas"] = False
+        if args.no_share_signals:
+            query["share_signals"] = False
+        if args.no_snapshot_cache:
+            query["reuse_snapshot"] = False
         if args.no_resume:
             query["resume"] = False
+        if args.report_mode != "full":
+            query["report_mode"] = args.report_mode
+        if args.profile:
+            query["profile"] = True
         run = app.backtest(**query, strategies=specs, settings=settings, calendar=args.calendar,
                            provider=args.provider, skip_problematic_tickers=args.skip_problematic_tickers,
                            layer=args.layer, **pipelines, research_mode=args.research_mode,
@@ -201,6 +226,11 @@ def main(argv=None):
             print(run.comparison.select([name for name in columns if name in run.comparison.columns]))
         else:
             print(run.comparison)
+        if args.profile:
+            profile = dict(run.manifest["profile"])
+            if cache := run.manifest.get("snapshot_cache"):
+                profile["snapshot_cache"] = cache
+            print(json.dumps(profile, indent=2))
         print(f"Saved run: {run.run_id}\nFiles: {run.path}")
         return 0
     except PreflightError as exc:

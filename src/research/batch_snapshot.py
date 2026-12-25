@@ -84,6 +84,8 @@ def _load_feed(path, manifest, grid, sizes, masked):
             batch += count
             frames[symbol] = frame
             n = frame.height
+            if not 0 < n <= len(grid):
+                raise ValueError(f"{symbol} has an inconsistent snapshot length.")
             if n not in grids:
                 grids[n] = grid[-n:]
             bars[symbol] = grids[n]
@@ -91,6 +93,8 @@ def _load_feed(path, manifest, grid, sizes, masked):
                 availability[symbol] = masks[offset:offset + n]
                 observed[symbol] = masks[offset + n:offset + 2 * n]
                 offset += 2 * n
+        if batch != reader.num_record_batches or (masked and offset != masks.size):
+            raise ValueError("Inconsistent snapshot batch or mask counts.")
     return dict(frames=frames, bars=bars, availability=availability, observed=observed, manifest=manifest)
 
 

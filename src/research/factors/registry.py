@@ -188,6 +188,12 @@ class FactorRegistry(_Registry):
         key = spec.name, spec.version
         return self._file_sources.get(key, id(self._factories[key]))
 
+    def _builtin(self, spec):
+        """Return a stateless implementation only for a resolved built-in."""
+        if self._factories[spec.name, spec.version] is _PriceFactor:
+            return _PriceFactor(spec)
+        return None
+
     def register_window(self, name, version, callback, **metadata):
         """Register a scalar callback(window, **config). Booleans map to 0/1."""
         if not callable(callback):

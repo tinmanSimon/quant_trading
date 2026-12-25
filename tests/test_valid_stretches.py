@@ -8,9 +8,11 @@ import polars as pl
 import pytest
 
 from data_pipeline import DataRequest
-from research import Research, ResearchError, UnifiedStrategy
+from research import FactorRegistry, Research, ResearchError, UnifiedStrategy
 from research.availability import gap_record
+from research.instruments import ExpectedBar
 from research.runs import comparison_identity
+from research.strategies.rules import FactorStore
 from backtest_helpers import EveryBar
 from test_file_definitions import catalog
 from test_mtf_portfolio import MONDAY, STEP, bars
@@ -18,6 +20,40 @@ from test_mtf_research import _at, _feed, _query
 
 
 TIMES = [MONDAY + i * STEP for i in range(13)]
+
+
+@pytest.mark.parametrize("period", [1, 2, 10, 50])
+def test_builtin_columns_and_sma_match_separate_gap_resets(period):
+    class ReferenceRegistry(FactorRegistry):
+        """Use the ordinary factory and a new calculator on every stretch."""
+
+    rng = np.random.default_rng(42)
+    stamps = [MONDAY + i * STEP for i in range(400)]
+    available = rng.random(len(stamps)) > .08
+    available[200:280] = True
+    available[[0, 199, 280, -1]] = False
+    observed = available.copy()
+    observed[253] = False  # A confirmed isolated fill can contribute to the mean.
+    prices = np.where(available, rng.uniform(.001, 1000, len(stamps)), 1e100)
+    frame = bars(stamps, "A", prices=prices.tolist())
+    feed = SimpleNamespace(frames={"A": frame}, availability={"A": available}, observed={"A": observed},
+                           bars={"A": tuple(ExpectedBar(t, t, t + STEP) for t in stamps)})
+    factors = [dict(id=field, name=field) for field in ("open", "high", "low", "close", "volume")]
+    factors.append(dict(id="mean", name="sma", lookback=period))
+
+    def store(registry):
+        strategy = UnifiedStrategy(execution_timeframe="15m", factors=factors, factor_registry=registry,
+                                   rules=[dict(name="buy", role="entry", condition=dict(op="always"))])
+        return FactorStore(strategy, {"15m": feed})
+
+    baseline, optimized = store(ReferenceRegistry()), store(FactorRegistry())
+    for spec in factors:
+        expected = baseline.factor("A", spec["id"]).values
+        actual = optimized.factor("A", spec["id"]).values
+        assert np.isnan(actual[~available]).all()
+        assert np.isfinite(actual[253])
+        np.testing.assert_array_equal(actual, expected)
+        assert actual[np.isfinite(actual)].tobytes() == expected[np.isfinite(expected)].tobytes()
 
 
 def _insert(app, symbol, *, gaps=(), prices=None, high=None, first=0):

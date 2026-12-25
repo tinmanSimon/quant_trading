@@ -6,9 +6,10 @@ from pathlib import Path
 from ..strategies import BracketStrategy, PortfolioStrategy, UnifiedStrategy, strategy_spec
 from ..strategies.base import Strategy as BaseStrategy
 from .discovery import discover_files, import_pair, sources_changed
+from .expressions import Alpha
 from .library import AlphaLibrary, Strategy, StrategyLibrary
 
-__all__ = ["AlphaLibrary", "Strategy", "StrategyLibrary", "FileStrategy", "discover_files",
+__all__ = ["Alpha", "AlphaLibrary", "Strategy", "StrategyLibrary", "FileStrategy", "discover_files",
            "load_files", "sources_changed"]
 
 

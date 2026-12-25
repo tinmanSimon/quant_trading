@@ -5,6 +5,7 @@ from pathlib import Path
 import loky
 
 from .errors import ResearchError
+from .signal_cache import EVIDENCE_BYTES
 from .strategies import UnifiedStrategy
 
 
@@ -83,6 +84,9 @@ def _working_set(snapshot, plans=(), layout=None):
                 shared = layout.accounts[i] if layout is not None else {}
                 private = sum(8 * sizes[f["timeframe"]] for f in worker.factors if f["id"] not in shared)
                 if not hasattr(worker, "functions"):
+                    if (getattr(worker, "action_evidence", False) and layout is not None
+                            and layout.signals.accounts[i]):
+                        private += EVIDENCE_BYTES
                     for rule in worker.rules:
                         # Passed and known masks, plus int32 rank and Float64 score.
                         ranked = rule["condition"]["op"] in ("top_n", "percentile")
@@ -119,9 +123,13 @@ def schedule(snapshot, layout, requested):
 class MemoryGuard:
     """Throttle before launching more work. In-flight accounts normally finish."""
 
-    def __init__(self, snapshot, count, *, plans=(), layout=None):
+    def __init__(self, snapshot, count, *, plans=(), layout=None, native=False):
         self.ceiling = count
         _, self.private = _working_set(snapshot, plans, layout)
+        if native:
+            # Private input copies (64 MiB), order and capacity vectors
+            # plus their replay copies (128 MiB), and bounded market quotes.
+            self.private += 240 * _MIB
         self.critical = max(128 * _MIB, min(1024 * _MIB, self.private // 2))
         self.reserve = 2 * self.critical
 

@@ -7,7 +7,8 @@ from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction
 
 from ..factors import FactorRegistry
 from ..strategies.base import positive_integer
-from ..strategies.unified import UnifiedStrategy, _check_clock, _factor, _name
+from ..strategies.unified import UnifiedStrategy, _DURATIONS, _check_clock, _factor, _name
+from .expressions import compile_condition
 
 
 _ACTION_ROLES = {"buy": "entry", "sell": "exit", "short": "short_entry", "cover": "short_exit"}
@@ -97,10 +98,16 @@ def _rule_id(rule):
 
 
 class Strategy:
-    """Collect named callbacks without running them or loading their alpha values."""
+    """Collect market expressions or named callbacks without loading data."""
 
-    def __init__(self, id, name, execution_timeframe, *, mode="signals", version="1",
+    def __init__(self, id, name=None, execution_timeframe=None, *, timeframe=None, mode="signals", version="1",
                  weights=None, selection=None, portfolio=None, **options):
+        if timeframe is not None:
+            if execution_timeframe is not None:
+                raise ValueError("Provide either timeframe or execution_timeframe.")
+            execution_timeframe = timeframe
+        if name is None:
+            name = id
         self.id, self.name = _name(id, "Strategy ID"), _name(name, "Strategy name")
         self.version = _name(version, "Version")
         _check_clock(execution_timeframe, execution_timeframe)
@@ -135,6 +142,8 @@ class Strategy:
     def _rule(self, role, *, alphas=(), requires=(), timeframe=None, history=1, match="all",
               vectorized=False, id=None):
         def decorate(fn):
+            if len(self.functions) != len(self._rules):
+                raise ValueError("Use structured expressions or Python callbacks within one strategy.")
             _callback(fn)
             name = _name(fn.__name__ if id is None else id, "Rule ID")
             if name in self.functions:
@@ -162,13 +171,34 @@ class Strategy:
             return fn
         return decorate
 
-    def filter(self, *, required_for=(), **kwargs):
-        """Optionally require this filter on every rule for one or more actions."""
+    def _expression(self, role, conditions, *, id=None, timeframe=None, requires=()):
+        if self.functions:
+            raise ValueError("Use structured expressions or Python callbacks within one strategy.")
+        name = _name(id if id is not None else f"{role}_{1 + len(self._rules)}", "Rule ID")
+        if any(r["name"] == name for r in self._rules):
+            raise ValueError(f"Duplicate rule ID {name!r} in {self.id}.")
+        condition, inputs = compile_condition(conditions)
+        if role != "filter" and condition["op"] != "expression":
+            raise ValueError("Use a ranking as a filter before an action.")
+        self._rules.append(dict(name=name, role=role, timeframe=timeframe,
+                                depends_on=_unique(requires, "prerequisite"), match="all",
+                                condition=dict(condition, alphas=inputs)))
+        return name
+
+    def filter(self, *conditions, required_for=None, **kwargs):
+        """Structured filters gate all entries by default. Decorators opt in explicitly."""
+        if required_for is None:
+            required_for = ("buy", "short") if conditions else ()
         if isinstance(required_for, str):
             required_for = [required_for]
         actions = _unique(required_for, "required_for action")
         if set(actions) - _ACTION_ROLES.keys():
             raise ValueError("required_for must name buy, sell, short or cover.")
+        if conditions:
+            name = self._expression("filter", conditions, **kwargs)
+            for action in actions:
+                self._required_filters.setdefault(_ACTION_ROLES[action], []).append(name)
+            return name
         register = self._rule("filter", **kwargs)
 
         def decorate(fn):
@@ -177,6 +207,18 @@ class Strategy:
                 self._required_filters.setdefault(_ACTION_ROLES[action], []).append(_rule_id(fn))
             return fn
         return decorate
+
+    def buy_when(self, *conditions, **kwargs):
+        return self._expression("entry", conditions, **kwargs)
+
+    def sell_when(self, *conditions, **kwargs):
+        return self._expression("exit", conditions, **kwargs)
+
+    def short_when(self, *conditions, **kwargs):
+        return self._expression("short_entry", conditions, **kwargs)
+
+    def cover_when(self, *conditions, **kwargs):
+        return self._expression("short_exit", conditions, **kwargs)
 
     def buy(self, **kwargs):
         return self._rule(_ACTION_ROLES["buy"], **kwargs)
@@ -215,17 +257,26 @@ class Strategy:
         for key in ("selection", "exit_on_screen_failure"):
             if key in options:
                 options[key] = _rule_id(options[key])
-        return Program(self.functions, factors=factors, factor_registry=registry, rules=self.rules,
-                       execution_timeframe=self.execution_timeframe, **options)
+        options.update(factors=factors, factor_registry=registry, execution_timeframe=self.execution_timeframe)
+        if self.functions or not self._rules:
+            return Program(self.functions, rules=self.rules, **options)
+        rules = deepcopy(self.rules)
+        for rule in rules:
+            aliases = rule["condition"].pop("alphas")
+            if rule["timeframe"] is None:
+                rule["timeframe"] = (min((definitions[a]["timeframe"] for a in aliases), key=_DURATIONS.get)
+                                     if rule["role"] == "filter" else self.execution_timeframe)
+        return StructuredProgram(rules=rules, **options)
 
 
-class Program(UnifiedStrategy):
-    """Use unified factor, temporal dependency, risk and portfolio validation."""
+class StructuredProgram(UnifiedStrategy):
+    """Vectorized rules with the same alpha dependencies as file callbacks."""
 
-    name = "python_rules"
+    name = "structured_rules"
+    action_evidence = True
+    freeze_membership = True
 
-    def __init__(self, functions, **kwargs):
-        self.functions = dict(functions)
+    def __init__(self, **kwargs):
         super().__init__(**kwargs)
         roles = {r["name"]: r["role"] for r in self.rules}
         for rule in self.rules:
@@ -261,12 +312,24 @@ class Program(UnifiedStrategy):
         return {alias: definitions[alias] for alias in order}
 
     def parse_condition(self, name, condition, factors):
-        inputs = condition["alphas"]
+        if condition["op"] not in ("expression", "python"):
+            return super().parse_condition(name, condition, factors)
+        inputs = condition.get("alphas", list(condition["history"]))
         for alias in inputs:
             tf = factors[alias]["timeframe"]
             required = self.observations[alias] + condition["history"][alias] - 1
             self.lookbacks[tf] = max(self.lookbacks[tf], required)
         return condition, inputs
+
+
+class Program(StructuredProgram):
+    """Execute arbitrary Python decisions on the live account clock."""
+
+    name = "python_rules"
+
+    def __init__(self, functions, **kwargs):
+        self.functions = dict(functions)
+        super().__init__(**kwargs)
 
 
 class _Bound(Strategy):

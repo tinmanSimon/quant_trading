@@ -2,9 +2,11 @@
 
 from contextlib import contextmanager
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import file_digest
+from itertools import batched, chain
 import os
 from pathlib import Path
 from threading import local
@@ -15,7 +17,7 @@ import polars as pl
 
 from ..exceptions import (
     ConfirmationRequiredError, DataAlreadyExistsError, DataIntegrityError,
-    DatasetNotFoundError, OverlappingDataError, RequestDataMismatchError,
+    DatasetNotFoundError, InvalidDataRequestError, OverlappingDataError, RequestDataMismatchError,
     StorageError, StorageWriteError,
 )
 from ..models import DataQuery, DataRequest
@@ -27,7 +29,7 @@ from .deletion import DeletionPlan, DeletionReport
 from .layout import contained_path, relative_path
 from .locking import store_lock
 from .models import DatasetRef, StoredDataset
-from .recipes import compact_metadata, validate_recipe
+from .recipes import compact_metadata, recipe_session, validate_recipe
 from .validation_cache import ValidationCache, source_fingerprint
 
 
@@ -499,6 +501,45 @@ class LocalDataStore:
             if query is not None:
                 return catalog.select(connection, query)
             return catalog.select(connection, DataQuery()) + catalog.select(connection, DataQuery(layer="processed"))
+
+    def verify_snapshot_sources(
+        self, query: DataQuery, symbols: tuple[str, ...],
+    ) -> dict[str, tuple[tuple[StoredDataset, ...], tuple[StoredDataset, ...]]]:
+        """Check active revisions and pinned raw inputs without loading their bars.
+
+        Include empty selections so that new data for a skipped symbol invalidates
+        a prior snapshot. Each batch holds the store lock through file verification.
+        """
+        if (query.symbol is not None or query.include_history or not query.provider
+                or (query.layer == "processed") != bool(query.pipeline_id)):
+            raise InvalidDataRequestError("Supply one active feed query without a symbol.")
+        normalized = {s: replace(query, symbol=s).symbol for s in symbols}
+        result = {}
+        with recipe_session():
+            for batch in batched(dict.fromkeys(normalized.values()), 512):
+                with self._session(create=False) as connection:
+                    if connection is None:
+                        result.update(dict.fromkeys(batch, ((), ())))
+                        continue
+                    selected, parents = catalog.snapshot_sources(connection, query, batch)
+                    grouped = {s: [] for s in batch}
+                    for item in selected:
+                        if ((item.layer == "processed") != bool(item.parent_ids)
+                                or len(set(item.parent_ids)) != len(item.parent_ids)):
+                            raise DataIntegrityError(f"Invalid source lineage: {item.dataset_id}")
+                        for key in item.parent_ids:
+                            parent = parents[key]
+                            if parent.layer != "raw" or _identity(parent.request)[:3] != _identity(item.request)[:3]:
+                                raise DataIntegrityError(f"Invalid raw parent: {key}")
+                        grouped[item.request.symbol].append(item)
+                    # Only file I/O runs in worker threads. Keep DuckDB on the
+                    # caller's thread and join workers before releasing the lock.
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        list(pool.map(self._verified_path, chain(selected, parents.values())))
+                    for symbol, items in grouped.items():
+                        keys = sorted({key for item in items for key in item.parent_ids})
+                        result[symbol] = tuple(items), tuple(parents[key] for key in keys)
+        return {s: result[key] for s, key in normalized.items()}
 
     def read_dataset(self, dataset_id: str) -> pl.DataFrame:
         # Physical deletion can remove an immutable file. Keep lookup,

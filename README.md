@@ -1100,7 +1100,8 @@ basis. Its volume is zero. It contributes to indicators and valuation, and
 orders cannot execute on it. With this option alone, signals can still request
 orders for later bars.
 
-Only the in-memory snapshot changes. The run records synthetic timestamps in
+The stored source bars stay unchanged. Prepared market snapshots can include
+the filled rows. The run records synthetic timestamps in
 `synthetic_bars` by ticker on each affected feed and displays counts in the
 dashboard. Daily gaps, consecutive missing slots, session boundaries and bars
 explicitly discarded during ingestion remain subject to normal validation.
@@ -1163,7 +1164,8 @@ Each strategy has its own cash account shared across tickers. The dashboard
 and CLI enable fractional shares by default. Python defaults to whole shares
 for signal strategies and enables fractional shares for all accounts if a
 comparison includes portfolio targets. Costs, share precision
-and available cash constrain fills. Rejections are reported in the order log.
+and available cash constrain fills. Full audit and Standard keep individual
+rejections in the order log. Every report keeps the counts and reasons.
 The exact cash ledger uses Decimal arithmetic. Display columns use floating
 point, with `*_exact` columns for ledger values.
 
@@ -1294,13 +1296,22 @@ decision evidence. Existing JSON strategies remain usable through the CLI.
    daily and 15-minute data, choose `signals`, `custom` and `intraday`.
 3. Click **Validate all data and run**. Each required feed is checked once.
    The strategies share a validated universe, dates and cost settings. Each
-   starts with the full initial capital and uses its own indicators and orders.
+   starts with the full initial capital and keeps its own positions and orders.
 4. **Strategy ranking** lists the highest total P&L first, including open
    positions and trading costs. Select **Inspect result** to review another
    account. The same ranking and account details are available in **Saved runs**.
 
-See [how comparisons work](docs/factor_backtesting.md#compare-strategies)
-for timing, warm-up, concurrency and Python examples.
+For a parameter sweep, pair [structured_strategies.py](examples/structured_strategies.py)
+with [alphas.py](examples/alphas.py). This example runs 12 moving-average
+strategies. Matching indicators and market signals can be reused across
+accounts. Keep Python callbacks for decisions that depend on cash or holdings.
+**Reuse market snapshots** is on by default for local backtests. Matching
+feeds can be reused across runs after checking each source and raw parent
+file again. To bypass this cache, turn off the checkbox, pass
+`reuse_snapshot=False` in Python or use `--no-snapshot-cache` on the CLI.
+See [how comparisons work](docs/factor_backtesting.md#compare-strategies) and
+[backtest performance](docs/backtest_performance.md) for profiling, report
+settings and measured timings.
 
 ### Saved results and reproducibility
 
@@ -1310,15 +1321,32 @@ to see another strategy in the same comparison. On either results page,
 including account metrics, return and drawdown percentages, and strategy
 configurations.
 
-The ranking and CSV also report order counts and rejection rates. In
-**Inspect result**, open [**Order rejections**](docs/factor_backtesting.md#inspect-rejected-orders)
-to check the reasons, filter rejected orders and inspect their signal evidence.
+The ranking and CSV also report order counts and rejection rates. Open
+[**Order rejections**](docs/factor_backtesting.md#inspect-rejected-orders)
+in **Inspect result** to see reasons. **Report detail** defaults to **Full audit**,
+which keeps individual rejected orders and their signal evidence. **Standard**
+keeps those orders without their evidence. **Research** saves rejection totals
+and reasons, omits rejected rows and drops signal evidence for all orders.
+For a holding-slot sweep, **Standard** automatically batches entries rejected
+because the portfolio is full. Every rejected order is still searchable.
+
+**Execution engine** defaults to **Auto**. Structured signals with holding
+slots can run the account simulation in C++ on Linux with a system C++17
+`g++`. Other accounts use Python. Keep writing alphas and strategies in
+Python. Choose **Python** to run the reference loop or **Native (C++)**
+to require native execution for every account. See the
+[engine guide](docs/backtest_performance.md#choosing-an-execution-engine).
+
+V2.4 overlaps large Parquet writes with simulation and reuses exact
+accounting values when building reports. These changes apply automatically.
+See the [V2.4 comparison with V2.3](docs/backtest_benchmark_results.md#v24-ledger-performance)
+and [how the saved ledgers are verified](docs/backtest_performance.md#writing-and-verifying-ledgers).
 
 To keep a portable copy, choose **Download full run ZIP**. For runs of
 128 MiB or more, **Save full run ZIP** writes directly to a local path on
 the dashboard computer (by default in `~/Downloads`). This keeps multi-GB
 files out of browser memory. The ZIP contains the summary CSV, original
-manifest and every account's result tables, including order evidence.
+manifest and every account's result tables at the chosen detail level.
 It omits market data and strategy source code.
 
 In **Saved runs → Import backtest ZIP**, upload a trusted ZIP or enter its
@@ -1357,6 +1385,7 @@ src/
 ├── research/
 │   ├── api.py            # Research application interface
 │   ├── datasets.py       # All-ticker checks and pinned revision snapshots
+│   ├── snapshot_cache.py # Verified market feeds for repeat backtests
 │   ├── instruments.py    # Explicit exchange calendars and bar intervals
 │   ├── timeframes.py     # Shared interval durations and workflow choices
 │   ├── files/           # Local alpha libraries, strategy callbacks and discovery
@@ -2354,6 +2383,12 @@ outputs; rerun processing on the compacted raw ID. Compaction reduces files
 read by active queries, but retaining history uses additional disk space.
 
 ### Delete local data and reclaim storage
+
+Backtests can keep a separate copy of prepared price and volume data in
+`<runs_dir>/.market-snapshots/`. Deleting market data invalidates reuse
+of affected snapshots. To erase these copies too, remove that cache
+directory in each results root while backtests are idle. Saved results
+remain separate. See [market snapshot storage](docs/backtest_performance.md#reusing-market-snapshots).
 
 To remove processed outputs across tickers, go to **Delete data → Processed
 pipelines**. Choose a provider and select **Pipeline ID**, **Pipeline name** or

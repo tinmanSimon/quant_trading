@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 from tempfile import mkdtemp
+from time import perf_counter
 from uuid import uuid4
 
 import cloudpickle
@@ -39,7 +40,7 @@ def _write_document(path, document):
     runs._sync(checksum)
 
 
-def resume_key(manifest, plans, options, *, as_of, share_alphas):
+def resume_key(manifest, plans, options, *, as_of, share_alphas, share_signals=True):
     """Fingerprint the freshly validated inputs, excluding scheduling decisions."""
     # An implicit validation timestamp changes on each retry. The exact bar
     # range, data revisions, pipeline recipes and coverage are all pinned.
@@ -49,7 +50,7 @@ def resume_key(manifest, plans, options, *, as_of, share_alphas):
     request = dict(manifest=pinned, allocation_mode=options["allocation_mode"],
                    entry_percentage=str(options["entry_percentage"]),
                    initial_available_holdings=options["initial_available_holdings"],
-                   share_alphas=share_alphas)
+                   share_alphas=share_alphas, share_signals=share_signals, profile=options.get("profile", False))
     digest = sha256()
     # File programs already include source hashes and dependency declarations.
     # Programmatic hooks can have different implementations under one spec.
@@ -121,8 +122,9 @@ def account_writer(work, index, *, stream):
         raise
 
 
-def finish_account(directory, index, written, result, details, hits=0, misses=0):
+def finish_account(directory, index, written, result, details, hits=0, misses=0, *, signal_hits=0, signal_misses=0):
     """Commit after the engine has closed and verified the streamed row groups."""
+    started = perf_counter()
     entry = dict(symbol=result.symbol, strategy_spec=result.strategy_spec,
                  settings=result.settings.to_dict(), metrics=result.metrics,
                  metadata=result.metadata, files={})
@@ -140,8 +142,11 @@ def finish_account(directory, index, written, result, details, hits=0, misses=0)
         identities[name] = runs._file_id(path)
         entry["files"][name] = dict(path=path.name, sha256=runs._stable_checksum(path, identities[name]))
     work = directory.parent
+    if "account_profile" in details:
+        details["account_profile"]["seconds"]["save_tables"] = perf_counter() - started
     _write_document(directory / "account.json", dict(request=work.name, index=index,
-                    entry=entry, details=details, identities=identities, hits=hits, misses=misses))
+                    entry=entry, details=details, identities=identities, hits=hits, misses=misses,
+                    signal_hits=signal_hits, signal_misses=signal_misses))
     _sync_dir(directory)
     directory.rename(work / f"account-{index}")
     _sync_dir(work)
@@ -213,6 +218,9 @@ def publish(work, manifest, *, stats=None):
                 document["strategy_runs"].append(details)
                 stats["alpha_hits"] += item["hits"]
                 stats["alpha_misses"] += item["misses"]
+                if stats.get("shared_signals"):
+                    stats["signal_hits"] += item["signal_hits"]
+                    stats["signal_misses"] += item["signal_misses"]
             else:
                 document["warnings"] = [*manifest["warnings"], *details.pop("warnings")]
                 document.update(details)

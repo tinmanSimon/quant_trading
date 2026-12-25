@@ -101,3 +101,33 @@ def test_cached_recipe_still_checks_each_revision_and_registry(tmp_path, monkeyp
     check(registry=other)
     check(registry=other)
     assert load.call_count == 2
+
+
+def test_daily_and_intraday_reuse_one_adjustment_without_reusing_file_checks(tmp_path, monkeypatch):
+    app = Research(tmp_path / "data", tmp_path / "runs")
+    snapshot = ActionSnapshot("massive", _at(12).date(), _at(13), (
+        ActionCoverage("A", _at(7).date(), _at(12).date(), source_basis="unadjusted", security_id="A"),
+    ), ())
+    for tf in ("15m", "1d"):
+        raw = _feed(app, "A", tf)
+        output = app.pipeline.process(raw.dataset_id, adjust_corporate_actions=False,
+                                      processors=[AdjustCorporateActions(snapshot)])
+    load = ProcessorRegistry.load
+    calls = []
+
+    def record(registry, specs):
+        result = load(registry, specs)
+        calls.append(result.fingerprint)
+        return result
+
+    monkeypatch.setattr(ProcessorRegistry, "load", record)
+    opts = dict(strategies=[rising("1d"), rising("15m")], provider="massive", start=_at(11), end=_at(13),
+                layer="processed", pipeline_id=output.pipeline_id, research_mode="adjusted_price")
+    assert app.preflight(["A"], **opts).ok
+    assert calls == [output.pipeline_id]
+    path = tmp_path / "data" / raw.relative_path
+    payload = bytearray(path.read_bytes())
+    payload[len(payload) // 2] ^= 1
+    path.write_bytes(payload)
+    report = app.preflight(["A"], **opts)
+    assert not report.ok and any("Checksum mismatch" in error.message for error in report.issues)

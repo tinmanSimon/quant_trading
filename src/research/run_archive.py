@@ -46,6 +46,7 @@ def summary_csv(run: ResearchRun) -> bytes:
     accounts = [details[i] for i in indices] if details else [run.manifest] * data.height
     columns = [
         pl.Series("timeframe", [account.get("timeframe") for account in accounts]),
+        pl.lit(run.manifest.get("report_mode", "full")).alias("report_mode"),
         pl.Series("stale_positions", [len(account.get("stale_positions", {})) for account in accounts]),
         pl.lit(run.run_id).alias("run_id"),
         *(pl.lit(run.manifest.get(key)).alias(key) for key in ("start", "end")),

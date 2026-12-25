@@ -1,0 +1,366 @@
+{
+  "comparison": "V2.3 vs frozen V2.2, structured SMA grid, Standard reports, independent accounts",
+  "input_from_run": "12d428aace0b4c06a030cbbc7f8ae5c0",
+  "as_of": "2026-12-24T12:47:25.769501+00:00",
+  "resume": false,
+  "timing": "Research.backtest wall time in seconds. Fresh interpreters, serial cases. Separate instrumented profiles are excluded from the speedup calculation.",
+  "verification": "Both V2.3 reports were reopened and compared to their corresponding V2.2 controls, including rankings, metadata, evidence, raw floating-point bits and exact decimal strings. All six reports have identical Parquet checksums. Rejection reasons and counts were independently regrouped from saved orders for each account.",
+  "parquet_files_per_run": 720,
+  "runs": {
+    "v22-build": {
+      "case": "standard",
+      "engine": "f951bd7983e706d749bb484b86f19824f91d4a2140ef3dc0471063452bd82d76",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 145.760894,
+      "planning_s": 0.978126,
+      "validation_s": 76.687989,
+      "execution_s": 65.833126,
+      "publication_s": 2.261654,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869372199,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "built",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "built",
+            "bytes": 54308966
+          }
+        }
+      },
+      "run_id": "9c694330d4654f508b05bc7cf066369a",
+      "manifest_sha256": "e14701910048a630f221e555023196ad1d93351f132d84245696fda872f85c11",
+      "parquet_checksums_matching_v22_build": 720
+    },
+    "v22-reuse": {
+      "case": "standard",
+      "engine": "f951bd7983e706d749bb484b86f19824f91d4a2140ef3dc0471063452bd82d76",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 79.759089,
+      "planning_s": 1.009465,
+      "validation_s": 9.839248,
+      "execution_s": 66.652574,
+      "publication_s": 2.257801,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869372195,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "hit",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "hit",
+            "bytes": 54308966
+          }
+        }
+      },
+      "run_id": "42347c88e8df4881847000cfad4d30eb",
+      "manifest_sha256": "3d4f78ec675fa026e2b4d1f272888a26a6f64db99466ba953b4c80508ab0dee0",
+      "parquet_checksums_matching_v22_build": 720
+    },
+    "v23-build": {
+      "case": "standard",
+      "engine": "246a2c658ee600cb79ef303b39415cf37c97259a4868ceceb9000a299fc7805b",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 132.180087,
+      "planning_s": 1.003239,
+      "validation_s": 77.145708,
+      "execution_s": 51.775165,
+      "publication_s": 2.255975,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869376977,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "built",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "built",
+            "bytes": 54308966
+          }
+        }
+      },
+      "execution_engine": "auto",
+      "engines_used": {
+        "native": 144
+      },
+      "fallbacks": {},
+      "run_id": "4f88c0e9234c4d1983c92c67c65c54de",
+      "manifest_sha256": "b9acc7636275985bcf8755b129fc7ef91045130d67b884bfd334b1cc4c0d5621",
+      "parquet_checksums_matching_v22_build": 720
+    },
+    "v23-reuse": {
+      "case": "standard",
+      "engine": "246a2c658ee600cb79ef303b39415cf37c97259a4868ceceb9000a299fc7805b",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 64.16817,
+      "planning_s": 1.003251,
+      "validation_s": 9.742905,
+      "execution_s": 51.183039,
+      "publication_s": 2.238974,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869376973,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "hit",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "hit",
+            "bytes": 54308966
+          }
+        }
+      },
+      "execution_engine": "auto",
+      "engines_used": {
+        "native": 144
+      },
+      "fallbacks": {},
+      "run_id": "f4dbac82d9a84a7dbeea86b5bdfc51a8",
+      "manifest_sha256": "520d4316611ac06608fe9a5fc71d7afc4f94b9ffe2561a25a58d794c83ba6551",
+      "parquet_checksums_matching_v22_build": 720
+    }
+  },
+  "profiles": {
+    "v22-profile": {
+      "case": "standard",
+      "engine": "f951bd7983e706d749bb484b86f19824f91d4a2140ef3dc0471063452bd82d76",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 147.040502,
+      "planning_s": 0.994672,
+      "validation_s": 76.253272,
+      "execution_s": 67.530477,
+      "publication_s": 2.262081,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869422788,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "built",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "built",
+            "bytes": 54308966
+          }
+        }
+      },
+      "profile": {
+        "planning_s": 0.994642,
+        "validation_s": 76.253269,
+        "execution_s": 67.530453,
+        "peak_rss_bytes": 1670070272
+      },
+      "worker_seconds": {
+        "alphas": 3.64771,
+        "order_records": 30.134854,
+        "save_tables": 2.019233,
+        "schedule": 7.437425,
+        "signal_evidence": 8.272282,
+        "signal_preparation": 15.503218,
+        "simulation": 74.68938,
+        "verify_ledger": 9.090422,
+        "write_ledger": 32.32426
+      },
+      "peak_worker_rss_bytes": 1770586112,
+      "run_id": "dde8359578ad491bad8bd2bbafb94971",
+      "manifest_sha256": "8074224c1a5448a4a3f7dcaed95e85095f5ec2273deb65f977b0409de88c835b",
+      "parquet_checksums_matching_v22_build": 720
+    },
+    "v23-profile": {
+      "case": "standard",
+      "engine": "246a2c658ee600cb79ef303b39415cf37c97259a4868ceceb9000a299fc7805b",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 64.463963,
+      "planning_s": 0.973777,
+      "validation_s": 9.800005,
+      "execution_s": 51.463148,
+      "publication_s": 2.227034,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869438836,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "hit",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "hit",
+            "bytes": 54308966
+          }
+        }
+      },
+      "execution_engine": "auto",
+      "engines_used": {
+        "native": 144
+      },
+      "fallbacks": {},
+      "profile": {
+        "planning_s": 0.973747,
+        "validation_s": 9.800001,
+        "execution_s": 51.463123,
+        "peak_rss_bytes": 1286934528
+      },
+      "worker_seconds": {
+        "alphas": 3.658214,
+        "native_execution": 2.13925,
+        "native_inputs": 1.441228,
+        "order_records": 21.99715,
+        "save_tables": 1.985583,
+        "schedule": 7.524259,
+        "signal_evidence": 7.861695,
+        "signal_preparation": 16.033679,
+        "simulation": 32.407934,
+        "verify_ledger": 9.079076,
+        "write_ledger": 32.143097
+      },
+      "peak_worker_rss_bytes": 1823846400,
+      "run_id": "18a55212dc764c799a44095394c41c74",
+      "manifest_sha256": "df79e1169b22eeaed6b607af8888e63e03155a8c43ed7b8a655033155fdb5bcd",
+      "parquet_checksums_matching_v22_build": 720
+    }
+  }
+}

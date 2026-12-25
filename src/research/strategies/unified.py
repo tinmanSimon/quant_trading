@@ -23,6 +23,16 @@ def default_schedule(factors, rules=()):
     return "daily" if all(item["timeframe"] == "1d" for item in (*factors, *rules)) else "every_n_bars"
 
 
+def entry_rules(strategy):
+    """Filters shared with entry rules use the full entry readiness window."""
+    names = {strategy.selection} if strategy.selection else set()
+    for rule in reversed(strategy.ordered_rules):
+        if rule["role"] in ("entry", "short_entry") or rule["name"] in names:
+            names.add(rule["name"])
+            names.update(rule["depends_on"])
+    return names
+
+
 def _name(value, label):
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise ValueError(f"{label} must be a nonempty string without surrounding spaces.")

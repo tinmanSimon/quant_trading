@@ -64,6 +64,11 @@ def _inputs(frame: pl.DataFrame, columns: tuple[str, ...], *, unstable: tuple[st
     return arrays
 
 
+def _check_output(indicator, name, array, warmup):
+    if np.isinf(array).any() or np.isnan(array[min(warmup, len(array)):]).any():
+        raise ValueError(f"{indicator} produced non-finite {name} values; check input magnitudes")
+
+
 def _result(
     frame: pl.DataFrame,
     indicator: str,
@@ -75,8 +80,7 @@ def _result(
     initialization: str,
 ) -> IndicatorResult:
     for name, array in values.items():
-        if np.isinf(array).any() or np.isnan(array[min(warmup[name], len(array)):]).any():
-            raise ValueError(f"{indicator} produced non-finite {name} values; check input magnitudes")
+        _check_output(indicator, name, array, warmup[name])
     output = frame.select("timestamp").with_row_index("source_index").with_columns(
         [pl.Series(name, array, dtype=pl.Float64, nan_to_null=True) for name, array in values.items()]
     )
@@ -96,6 +100,23 @@ def _result(
         "backend_core_version": talib.__ta_version__.decode("ascii").split()[0],
         "algorithm_version": ALGORITHM_VERSION,
     })
+
+
+def _sma_stretches(frame, period, stretches):
+    """Validate one ticker once, but restart TA-Lib on each usable slice.
+
+    Backtests already have the clock and metadata. No extra output frame is
+    needed for each slice. Values outside the slices never enter TA-Lib.
+    """
+    period = _period(period, "period")
+    close = _inputs(frame, ("close",))["close"]
+    values = np.full(frame.height, np.nan)
+    for start, end in stretches:
+        if end - start >= period:
+            result = talib.SMA(close[start:end], timeperiod=period)
+            _check_output("moving_average", "value", result, period - 1)
+            values[start:end] = result
+    return values
 
 
 def moving_average(frame: pl.DataFrame, *, kind: str = "sma", period: int = 20, price_col: str = "close") -> IndicatorResult:

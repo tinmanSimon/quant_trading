@@ -77,7 +77,7 @@ def get(connection, dataset_id: str) -> StoredDataset:
     return decode(connection, row[0], active=row[1], pipeline_id=row[2])
 
 
-def select(connection, query: DataQuery) -> list[StoredDataset]:
+def _filters(query: DataQuery):
     conditions = ["layer=?", "dataset=?"]
     values = [query.layer, query.dataset]
     if not query.include_history:
@@ -99,6 +99,11 @@ def select(connection, query: DataQuery) -> list[StoredDataset]:
     if query.end is not None:
         conditions.append("first_timestamp < ?")
         values.append(query.end)
+    return conditions, values
+
+
+def select(connection, query: DataQuery) -> list[StoredDataset]:
+    conditions, values = _filters(query)
     rows = connection.execute(
         "SELECT metadata_json, active, pipeline_id FROM datasets WHERE " + " AND ".join(conditions)
         + " ORDER BY symbol, first_timestamp, dataset_id", values,
@@ -106,6 +111,46 @@ def select(connection, query: DataQuery) -> list[StoredDataset]:
     with recipe_session():
         return [decode(connection, text, active=active, pipeline_id=pipeline_id)
                 for text, active, pipeline_id in rows]
+
+
+def _snapshot_rows(connection, predicate, values):
+    # Check the indexing fields before grouping by decoded metadata. A damaged
+    # row must not redirect a selection or a parent lookup to another revision.
+    rows = connection.execute(
+        "SELECT dataset_id, layer, dataset, provider, symbol, timeframe, first_timestamp, "
+        "last_timestamp, relative_path, metadata_json, active, pipeline_id FROM datasets WHERE "
+        + predicate + " ORDER BY symbol, first_timestamp, dataset_id", values,
+    ).fetchall()
+    items = []
+    for key, layer, dataset, provider, symbol, tf, first, last, path, text, active, pipeline_id in rows:
+        item = decode(connection, text, active=active, pipeline_id=pipeline_id)
+        request = item.request
+        if provider == "yahoo":
+            symbol = symbol.upper()
+        if ((key, layer, dataset, provider, symbol, tf, first, last, path) !=
+                (item.dataset_id, item.layer, request.dataset, request.provider, request.symbol,
+                 request.timeframe, item.first_timestamp, item.last_timestamp, item.relative_path)):
+            raise DataIntegrityError(f"Catalog metadata mismatch: {key}")
+        items.append(item)
+    return items
+
+
+def snapshot_sources(connection, query: DataQuery, symbols: tuple[str, ...]):
+    """Select one batch of normalized symbols and their exact, possibly historical, inputs."""
+    conditions, values = _filters(query)
+    column = "upper(symbol)" if query.provider == "yahoo" else "symbol"
+    conditions.append(f"{column} IN (SELECT unnest(?))")
+    values.append(symbols)
+    selected = _snapshot_rows(connection, " AND ".join(conditions), values)
+    parent_ids = {key for item in selected for key in item.parent_ids}
+    parents = {}
+    if parent_ids:
+        rows = _snapshot_rows(connection, "dataset_id IN (SELECT unnest(?))", [list(parent_ids)])
+        parents = {item.dataset_id: item for item in rows}
+        missing = parent_ids - parents.keys()
+        if missing:
+            raise DatasetNotFoundError(f"Dataset {min(missing)!r} was not found.")
+    return selected, parents
 
 
 def insert(connection, item: StoredDataset) -> None:

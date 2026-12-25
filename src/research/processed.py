@@ -1,9 +1,11 @@
 """Verify processed provenance and the availability of derived price bars."""
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 import json
+from operator import attrgetter
 
 import polars as pl
 
@@ -36,6 +38,9 @@ class AdjustmentValidation:
     processors: tuple[Processor, ...] = ()
     grid: tuple[ExpectedBar, ...] = ()
     quarters: tuple[tuple[datetime, ...], ...] = ()
+    raw_grid: tuple[ExpectedBar, ...] = ()
+    raw_duration: timedelta | None = None
+    expected: frozenset[datetime] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -138,8 +143,9 @@ def validate_processed_source(
     adjustment_json = None
     other_price_transformation = False
     native = True
-    selected_bars = tuple(bar for bar in bars
-                          if item.first_timestamp <= bar.timestamp <= item.last_timestamp)
+    first = bisect_left(bars, item.first_timestamp, key=attrgetter("timestamp"))
+    end = bisect_right(bars, item.last_timestamp, key=attrgetter("timestamp"))
+    selected_bars = bars[first:end]
     for spec, processor in zip(specs, processors, strict=True):
         definition = registry.definition(spec["name"], spec["version"])
         built_in_adjustment = (
@@ -193,6 +199,7 @@ def validate_processed_source(
     else:
         coverage = SourceCoverage(fillable=_validate_parent_coverage(
             parents, selected_bars, item.contract, parent_cache,
+            cache=adjustment_cache if selected_bars is bars else None,
             fillable_timestamps=fillable_timestamps,
             unavailable_timestamps=unavailable_timestamps if native else frozenset(),
         ))
@@ -299,7 +306,26 @@ def _resampled_coverage(parents, parent_cache, item, bars, absent, *, drop, sign
     return SourceCoverage(partial=frozenset(partial), stale_closes=frozenset(stale))
 
 
-def _validate_parent_coverage(parents, bars, output_contract, parent_cache, *,
+def _expected_source_times(bars, duration, cache):
+    """Reuse only the required calendar, never a parent's actual observations."""
+    if cache is not None and cache.raw_grid is bars and cache.raw_duration == duration:
+        return cache.expected
+    if duration is None:
+        expected = frozenset(bar.timestamp for bar in bars)
+    else:
+        stamps = set()
+        for bar in bars:
+            stamp = bar.open
+            while stamp < bar.close:
+                stamps.add(stamp)
+                stamp += duration
+        expected = frozenset(stamps)
+    if cache is not None:
+        cache.raw_grid, cache.raw_duration, cache.expected = bars, duration, expected
+    return expected
+
+
+def _validate_parent_coverage(parents, bars, output_contract, parent_cache, *, cache=None,
                               fillable_timestamps: frozenset[datetime] = frozenset(),
                               unavailable_timestamps: frozenset[datetime] = frozenset()) -> frozenset[datetime]:
     """A complete output grid must not conceal gaps in its actual raw inputs.
@@ -328,17 +354,7 @@ def _validate_parent_coverage(parents, bars, output_contract, parent_cache, *,
         first = min(first, lower) if bars else lower
         last = max(last, upper) if bars else upper
     actual = _source_timestamps(parents, parent_cache, first, last)
-    missing = set()
-    for bar in bars:
-        if duration is None:
-            if bar.timestamp not in actual:
-                missing.add(bar.timestamp)
-            continue
-        stamp = bar.open
-        while stamp < bar.close:
-            if stamp not in actual:
-                missing.add(stamp)
-            stamp += duration
+    missing = set(_expected_source_times(bars, duration, cache).difference(actual))
     if not missing and not unavailable_timestamps:
         return frozenset()
     omissions = {bar.timestamp: bar.reason for parent in parents for bar in parent.quality.omitted_bars}

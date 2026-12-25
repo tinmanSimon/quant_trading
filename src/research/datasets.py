@@ -110,25 +110,37 @@ def _valid_coverage_receipt(receipt, frame, bars, allow_prefix):
 
 
 def _regular_sessions(instrument, bars):
-    """Map XNYS dates to actual UTC regular hours, including early closes."""
+    """Sorted UTC intervals on the same millisecond clock as canonical OHLCV."""
     sessions = expected_bars(instrument, start=bars[0].open.replace(hour=0, minute=0),
                              end=bars[-1].close, timeframe="1d")
-    return pl.DataFrame({
-        "_session": [s.timestamp.date() for s in sessions],
-        "_open": [s.open for s in sessions],
-        "_close": [s.close for s in sessions],
-    }, schema_overrides={"_open": pl.Datetime("ms", "UTC"), "_close": pl.Datetime("ms", "UTC")})
+    return (np.array([int(s.open.timestamp()) * 1000 for s in sessions]),
+            np.array([int(s.close.timestamp()) * 1000 for s in sessions]))
+
+
+def _session_rows(frame, windows):
+    # Keep every timestamp inside the actual session, including off-grid
+    # timestamps that the subsequent coverage check must flag as unexpected.
+    opens, closes = windows
+    stamps = frame["timestamp"].cast(pl.Datetime("ms", "UTC")).to_physical().to_numpy()
+    session = np.searchsorted(opens, stamps, side="right") - 1
+    keep = (session >= 0) & (stamps < closes[session])
+    return frame if keep.all() else frame.filter(keep)
 
 
 def _read_window(pipeline, items, start, end):
-    frame = pl.concat([pipeline.read_dataset(item.dataset_id) for item in items]).sort("symbol", "timestamp")
+    parts = [pipeline.read_dataset(item.dataset_id) for item in items]
+    # One verified revision is already a sorted, single-instrument batch.
+    frame = parts[0] if len(parts) == 1 else pl.concat(parts).sort("symbol", "timestamp")
     timestamp = pl.col("timestamp").cast(pl.Datetime("us", "UTC"))
     return frame.filter((timestamp >= start) & (timestamp < end))
 
 
-def _isolated_gaps(bars, actual, items):
+def _isolated_gaps(bars, actual, items, *, unavailable=None, neighbors=None):
     """Only bridge a single missing slot between observed bars in one session."""
     omitted = {bar.timestamp for item in items for bar in item.quality.omitted_bars}
+    if neighbors is not None:
+        return frozenset(t for t in unavailable if t not in omitted and t in neighbors
+                         and neighbors[t][0] in actual and neighbors[t][1] in actual)
     return frozenset(
         bar.timestamp for prev, bar, following in zip(bars, bars[1:], bars[2:])
         if bar.timestamp not in actual and bar.timestamp not in omitted
@@ -162,7 +174,7 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                      trading_period: str = "regular",
                      research_mode: str = "strict", progress=None,
                      signal_feed: bool = False,
-                     feed_validation: AdjustmentValidation | None = None) -> DatasetSnapshot:
+                     feed_validation: AdjustmentValidation | None = None, snapshot_cache=None) -> DatasetSnapshot:
     validate_research_mode(research_mode, layer=layer)
     if type(skip_initial_missing_bars) is not bool:
         raise ResearchError("skip_initial_missing_bars must be a boolean.")
@@ -202,11 +214,32 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
     registry = None
     if layer == "processed":
         from data_pipeline.processing import discover_processors
-        registry = discover_processors()
+        # A single adjustment recipe can back both daily and intraday bars.
+        # Only verified built-ins populate this preflight-local cache. Each
+        # revision, parent file, contract and calendar is still checked below.
+        registry = (feed_validation.registry
+                    if feed_validation is not None and feed_validation.registry is not None
+                    and feed_validation.pipeline_id == pipeline_id else discover_processors())
+    # Resolve and validate the request before consulting a prepared feed.
+    # Common-universe filtering and strategy-specific readiness run after this.
+    prepared = None
+    if snapshot_cache is not None and feed_validation is not None:
+        prepared = snapshot_cache.feed(
+            pipeline, query, symbols, instruments, as_of, calendar, lookback, trading_period,
+            signal_feed=signal_feed, research_mode=research_mode, trade_valid_stretches=trade_valid_stretches,
+            skip_initial_missing_bars=skip_initial_missing_bars, skip_problematic_tickers=skip_problematic_tickers,
+            fill_isolated_intraday_bars=fill_gaps)
+        if prepared is not None:
+            cached = prepared.load(registry, feed_validation)
+            if cached is not None:
+                report_progress(progress, "validation", completed=len(symbols), total=len(symbols),
+                                unit="tickers", reused=len(symbols))
+                return cached
     frames, bar_map, sources, instrument_specs = {}, {}, {}, {}
     schedule_cache = {}
     schedule_issues = {}
     session_windows = {}
+    grid_labels, neighbors = {}, {}
     schedule_fingerprints = {}
     cache = pipeline.store.validation_cache
     validator_version = source_fingerprint([
@@ -241,7 +274,7 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                 # A snapshot has one interval/timeframe/lookback, and instruments
                 # on the same exchange share the immutable expected-bar schedule.
                 if instrument.calendar not in schedule_cache:
-                    schedule_cache[instrument.calendar] = expected_bars(
+                    schedule_cache[instrument.calendar] = prepared.grid if prepared else expected_bars(
                         instrument, start=start, end=end, timeframe=timeframe, lookback=lookback,
                         **({"trading_period": trading_period} if trading_period != "regular" else {}),
                     )
@@ -262,6 +295,12 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                         # Reuse the same label for tickers missing the same slot.
                         timestamp_labels.update((b.timestamp, b.timestamp.isoformat())
                                                 for b in schedule_cache[instrument.calendar])
+                        grid_labels[instrument.calendar] = {b.timestamp: i for i, b in enumerate(grid)}
+                        if fill_gaps:
+                            neighbors[instrument.calendar] = {
+                                bar.timestamp: (prev.timestamp, following.timestamp)
+                                for prev, bar, following in zip(grid, grid[1:], grid[2:])
+                                if prev.close == bar.open and bar.close == following.open}
                     if feed_validation is not None and timeframe != "1d" and trading_period == "regular":
                         session_windows[instrument.calendar] = _regular_sessions(
                             instrument, schedule_cache[instrument.calendar])
@@ -305,10 +344,11 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                     if fill_gaps or trade_valid_stretches:
                         frame = _read_window(pipeline, items, bars[0].timestamp, end)
                         actual = timestamp_set(frame["timestamp"])
-                        if fill_gaps:
-                            candidates = _isolated_gaps(bars, actual, items)
                         if trade_valid_stretches:
-                            absent = frozenset(b.timestamp for b in bars if b.timestamp not in actual)
+                            absent = frozenset(grid_labels[instrument.calendar].keys() - actual)
+                        if fill_gaps:
+                            candidates = _isolated_gaps(bars, actual, items, unavailable=absent,
+                                                        neighbors=neighbors.get(instrument.calendar))
                     for item in items:
                         specs, parents, basis, coverage = validate_processed_source(
                             pipeline, item, pipeline_id=pipeline_id, registry=registry,
@@ -336,22 +376,23 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                 if instrument.calendar in session_windows:
                     windows = session_windows[instrument.calendar]
                     count = frame.height
-                    frame = (frame.with_columns(pl.col("timestamp").dt.date().alias("_session"))
-                             .join(windows, on="_session", how="inner", maintain_order="left")
-                             .filter((pl.col("timestamp") >= pl.col("_open")) &
-                                     (pl.col("timestamp") < pl.col("_close")))
-                             .select(frame.columns))
+                    frame = _session_rows(frame, windows)
                     if frame.height != count:
                         warnings.append({"ticker": symbol, "code": "extended_hours",
                                          "timeframe": timeframe, "count": count - frame.height,
                                          "message": f"Excluded {count - frame.height} {timeframe} bars outside regular sessions."})
+                # Include selections subsequently excluded for an empty window
+                # or too little history. They can change the next eligible set.
+                revisions = [compact_metadata(item) if feed_validation is not None else item.to_json()
+                             for item in items]
+                parent_text = [parent.to_json() for _, parent in sorted(selected_parents.items())]
+                if prepared:
+                    prepared.record(symbol, revisions, parent_text)
                 if frame.is_empty() and skip_initial_missing_bars:
                     reason = "No local bars in the required trading and warm-up interval."
                     skipped_tickers[symbol] = reason
                     notes.append(f"{symbol}: skipped. {reason}")
                     continue
-                revisions = [compact_metadata(item) if feed_validation is not None else item.to_json()
-                             for item in items]
                 coverage_key = {
                     "version": validator_version, "polars": pl.__version__, "calendar_version": xcals.__version__,
                     "revisions": revisions, "symbol": symbol, "regular_session_filter": bool(session_windows),
@@ -438,12 +479,17 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                     # A repaired frame never certifies observed coverage.
                     cache.put("coverage", coverage_key, {"prefix_count": prefix_count, "row_count": frame.height})
                 if trade_valid_stretches and not extra:
-                    availability[symbol] = np.fromiter(
-                        (b.timestamp not in unavailable for b in bars), dtype=bool, count=len(bars))
-                    observed[symbol] = np.fromiter(
-                        (b.timestamp not in unavailable and b.timestamp not in fillable
-                         and b.timestamp not in stale for b in bars),
-                        dtype=bool, count=len(bars))
+                    # Most clocks are complete or have only a few missing
+                    # slots. Mark those indices directly on the trimmed grid.
+                    indices = grid_labels[instrument.calendar]
+                    usable = availability[symbol] = np.ones(len(bars), dtype=bool)
+                    for stamp in unavailable:
+                        usable[indices[stamp] - prefix_count] = False
+                    real = observed[symbol] = usable.copy()
+                    for stamp in fillable | stale:
+                        i = indices[stamp] - prefix_count
+                        if i >= 0:
+                            real[i] = False
                     if partial:
                         partial_bars[symbol] = resampled_record(bars, partial)
                     if stale:
@@ -461,7 +507,7 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                 instrument_specs[symbol] = {"calendar": instrument.calendar, "currency": instrument.currency}
                 effective_starts[symbol] = effective_start
                 if layer == "processed":
-                    parent_sources[symbol] = [json.loads(parent.to_json()) for _, parent in sorted(selected_parents.items())]
+                    parent_sources[symbol] = [json.loads(text) for text in parent_text]
             except Exception as exc:
                 issues.append(DataIssue(symbol, type(exc).__name__, str(exc)))
     report_progress(progress, "validation", completed=len(symbols), total=len(symbols), unit="tickers", reused=reused)
@@ -520,5 +566,8 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
              "timestamps": [stamp.isoformat() for stamp in issue.timestamps]}
             for issue in issues
         ])
-    return DatasetSnapshot(frames, bar_map, manifest, report, effective_starts,
-                           availability=availability, observed=observed)
+    snapshot = DatasetSnapshot(frames, bar_map, manifest, report, effective_starts,
+                               availability=availability, observed=observed)
+    if prepared:
+        prepared.publish(snapshot, feed_validation)
+    return snapshot

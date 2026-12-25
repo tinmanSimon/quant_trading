@@ -15,6 +15,7 @@ from .engine import TIMESTAMP, _bound, _display_number, _execution_frame
 from .factor_execution import execute_targets
 from .metrics import OrderTotals, TradeTotals, calculate_metrics
 from .models import BacktestResult, ExecutionSettings
+from .reporting import validate_report_mode
 from .streaming import LedgerTable, claim_tables
 
 ZERO = Decimal(0)
@@ -118,8 +119,9 @@ class _Timeline:
 
 def run_target_portfolio(frames, spec, *, strategy, features, start: datetime, end: datetime,
                          settings=None, bar_times=None, effective_starts=None, portfolio_registry=None,
-                         session_timezone="America/New_York", progress=None, observed=None):
+                         session_timezone="America/New_York", progress=None, observed=None, report_mode="full"):
     """Rank eligible graph outputs at decision time and fill at the following open."""
+    validate_report_mode(report_mode)
     destination = claim_tables()
     start, end = _bound(start, "start"), _bound(end, "end")
     if start >= end:
@@ -274,8 +276,9 @@ def run_target_portfolio(frames, spec, *, strategy, features, start: datetime, e
                         row = {**order, "rebalance_id": last_rebalance, "timestamp": opened,
                                "decision_timestamp": times[previous][1], "bar_timestamp": label,
                                "decision_bar_timestamp": previous}
-                        orders.append(row)
                         order_totals.add(row["status"], row["reason"])
+                        if report_mode != "research" or row["status"] != "rejected":
+                            orders.append(row)
                         if row["quantity"] > 0:
                             fills.add(row)
                             trades.append(row)
@@ -320,7 +323,7 @@ def run_target_portfolio(frames, spec, *, strategy, features, start: datetime, e
         symbol="PORTFOLIO", strategy_spec=strategy_spec(strategy),
         settings=settings, equity=equity_frame, trades=trades.finish(), orders=orders.finish(), metrics=metrics,
         metadata={"flow": "unified", "mode": "portfolio", "account_model": "shared_cash_long_only_factor",
-                  "order_rejections": rejections,
+                  "order_rejections": rejections, "report_mode": report_mode,
                   "start": start.isoformat(), "end": end.isoformat(), "settings": settings.to_dict(),
                   "execution": "next_bar_open", "decision_timestamp_semantics": "actual_calendar_bar_close",
                   "cash_arithmetic": "Decimal_800_significant_digits", "sale_proceeds": spec.sale_proceeds,

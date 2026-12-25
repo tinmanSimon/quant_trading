@@ -20,12 +20,57 @@ from dashboard.pages.processing import backtest_memory, pipeline_label
 from research import PreflightError, Research, ResearchError, ResearchRun
 from research.backtesting import ExecutionSettings
 from research.backtesting.compare import strategy_name
+from research.backtesting.native_backend import ENGINE_CHOICES
+from research.backtesting.reporting import REPORT_MODES
 from research.strategies import PortfolioStrategy, strategy_spec
 from research.simulation.clock import completed_end
 from dashboard.backtest_progress import BacktestProgressDisplay
 from dashboard.return_columns import account_returns, completed_trade_returns, summary_returns
 from dashboard.trade_summary import most_traded_tickers
 from research.timeframes import BACKTEST_TIMEFRAMES, INTRADAY_DURATIONS
+
+
+_ENGINE_LABELS = {"auto": "Auto", "python": "Python", "native": "Native (C++)"}
+_REPORT_LABELS = {"full": "Full audit", "standard": "Standard", "research": "Research"}
+_REPORT_HELP = {
+    "full": "Save every order and all signal evidence.",
+    "standard": "Save every order and keep signal evidence for executed orders only.",
+    "research": "Keep executed orders and rejection totals by reason. Omit rejected rows and all signal evidence.",
+}
+
+
+def _show_profile(ui, manifest):
+    if engine := manifest.get("execution_engine_used"):
+        caption = f"Execution engine · {_ENGINE_LABELS.get(engine, engine)}"
+        if requested := manifest.get("execution_engine"):
+            caption += f" · Requested {_ENGINE_LABELS.get(requested, requested)}"
+        if reason := manifest.get("engine_fallback"):
+            caption += f" · {reason}"
+        ui.caption(caption)
+    if cache := manifest.get("snapshot_cache"):
+        if not cache["enabled"]:
+            ui.caption("Market snapshot cache off")
+        elif cache["feeds"]:
+            labels = {"hit": "reused", "built": "saved"}
+            statuses = [f"{tf} {labels.get(feed['status'], feed['status'])}"
+                        for tf, feed in cache["feeds"].items()]
+            ui.caption("Market snapshots · " + " · ".join(statuses))
+    profile = manifest.get("profile")
+    if not profile:
+        return
+    with ui.expander("Backtest performance"):
+        ui.caption(f"Planning {profile['planning_s']:,.2f} s · Validation {profile['validation_s']:,.2f} s · "
+                   f"Execution {profile['execution_s']:,.2f} s · Main process peak "
+                   f"{profile['peak_rss_bytes'] / 2**20:,.0f} MiB")
+        ui.caption("Run times include worker setup and checkpoints through the start of final publication.")
+        if account := manifest.get("account_profile"):
+            times = account["seconds"]
+            ui.write("Selected strategy")
+            ui.dataframe(pl.DataFrame([{"Stage": stage.replace("_", " ").capitalize(), "Seconds": value}
+                                       for stage, value in times.items()]).sort("Seconds", descending=True),
+                         hide_index=True)
+            ui.caption(f"Worker process peak {account['peak_rss_bytes'] / 2**20:,.0f} MiB. "
+                       "This can include earlier work in the same process. Strategy times can overlap.")
 
 
 def _short_account_caption():
@@ -143,6 +188,10 @@ def _show_strategy_ranking(run, ui):
                "Ranks use unrounded P&L. Equal results share a rank.")
     if details := run.manifest.get("strategy_runs"):
         ranking = ranking.with_columns(pl.Series("timeframe", [details[i]["timeframe"] for i in indices]))
+        engines = [details[i].get("execution_engine_used") for i in indices]
+        if len(set(engines)) > 1:
+            ranking = ranking.with_columns(pl.Series("execution_engine_used", [
+                _ENGINE_LABELS.get(engine, engine) for engine in engines]))
         stale = [len(details[i].get("stale_positions", {})) for i in indices]
         if any(stale):
             ranking = ranking.with_columns(pl.Series("stale_positions", stale))
@@ -155,7 +204,7 @@ def _show_strategy_ranking(run, ui):
         "max_drawdown_pct": ui.column_config.NumberColumn("Max drawdown (%)", format="%.2f%%"),
         "trade_count": "Fills", "total_fees": ui.column_config.NumberColumn("Fees ($)", format="$%.2f"),
         **rejection_columns(ui),
-        "stale_positions": "Stale positions",
+        "execution_engine_used": "Engine", "stale_positions": "Stale positions",
     }
     ui.dataframe(ranking.select([c for c in columns if c in ranking.columns]),
                  hide_index=True, column_config=columns)
@@ -195,6 +244,9 @@ def _show_result(run, *, ui=st):
             else:
                 status = "No matching indicators" if stats["share_alphas"] else "Indicator sharing off"
                 st.caption(f"{execution} · {status}")
+            if stats.get("shared_signals"):
+                st.caption(f"Shared market rules {stats['shared_signals']:,} · Evaluations "
+                           f"{stats['signal_misses']:,} · Reuses {stats['signal_hits']:,}")
             if reason := stats.get("fallback"):
                 st.warning(f"Used local threads for this comparison. {reason}")
             if reason := stats.get("resume_unavailable"):
@@ -207,6 +259,7 @@ def _show_result(run, *, ui=st):
             warnings = [*manifest.get("warnings", []), *overrides.get("warnings", [])]
             # The primary feed's gap records cover the shared validation clock.
             manifest = {**manifest, **overrides, "timeframe": manifest["timeframe"], "warnings": warnings}
+    _show_profile(st, manifest)
     if len(set(run.manifest.get("pipeline_ids", {}).values())) > 1:
         with st.expander("Processing pipelines used"):
             for tf in (*INTRADAY_DURATIONS, "1d"):
@@ -342,6 +395,9 @@ def _show_result(run, *, ui=st):
     st.plotly_chart(line_chart(drawdown, columns=["drawdown"], title="Drawdown", timeframe="1h",
                                y_title="Fraction below prior peak"), config=CHART_CONFIG, width="stretch",
                     key=f"drawdown-{run.run_id}-{selected}")
+    reporting = result.metadata.get("report_mode", "full")
+    if reporting != "full":
+        st.caption(f"Saved report · {_REPORT_LABELS[reporting]} · {_REPORT_HELP[reporting]}")
     orders = result.scan_table("orders")
     schema = orders.collect_schema()
     if "status" in schema or "signal_evidence" in schema:
@@ -376,9 +432,9 @@ def _show_result(run, *, ui=st):
             paged_table(st, positions, key=f"positions-page-{run.run_id}-{selected}", label="Open positions")
         st.write("Executed trades")
         paged_table(st, result.scan_table("trades"), key=f"trades-page-{run.run_id}-{selected}", label="Executed trades")
-        st.write("Orders")
+        st.write("Orders" if reporting != "research" else "Orders excluding rejections")
         paged_table(st, orders, key=f"orders-page-{run.run_id}-{selected}", label="Orders")
-        if "signal_evidence" in schema:
+        if "signal_evidence" in schema and reporting != "research":
             order_evidence(st, orders, key=f"order-evidence-{run.run_id}-{selected}")
     with st.expander("Account values and metrics"):
         initial_cash = float(result.settings.initial_cash)
@@ -594,6 +650,7 @@ def _render_backtest_page(research: Research, memory):
     strategies = strategy if isinstance(strategy, list) else [strategy]
     workers = "Auto"
     share_alphas = True
+    share_signals = True
     resume = True
     if len(strategies) > 1:
         scheduling, caching = st.columns([1, 2], vertical_alignment="bottom")
@@ -609,6 +666,12 @@ def _render_backtest_page(research: Research, memory):
                  "Turn this off for custom alphas that depend on mutable state. "
                  "For a sequential reference run, also set Strategy workers to 1.",
         )
+        if share_alphas:
+            share_signals = memory.widget(
+                caching.checkbox, "Share market signals", value=True, key="backtest-share-signals",
+                help="Reuse matching structured rules on the same market history. Python callbacks and "
+                     "account decisions still run independently. Requires shared indicators.",
+            )
         resume = memory.widget(
             caching.checkbox, "Resume interrupted comparisons", value=True, key="backtest-resume",
             help="Rerun the same comparison to reuse completed strategies after validation. "
@@ -702,8 +765,31 @@ def _render_backtest_page(research: Research, memory):
                                     if item.request.timeframe in required and item.request.symbol in chosen_set)))
     st.session_state["backtest-source-identity"] = source_identity
     options = _execution(memory, mode)
+    reports, engines, snapshots, timings = st.columns(4, vertical_alignment="bottom")
+    report_mode = memory.widget(reports.selectbox, "Report detail", options=list(REPORT_MODES),
+                                format_func=_REPORT_LABELS.get, key="backtest-report-mode")
+    execution_engine = memory.widget(
+        engines.selectbox, "Execution engine", options=list(ENGINE_CHOICES),
+        format_func=_ENGINE_LABELS.get, key="backtest-execution-engine",
+        help="Auto uses C++ for supported signal strategies with holding slots and falls back to Python. "
+             "Native requires C++ for every selected strategy. Python disables native execution.",
+    )
+    reuse_snapshot = memory.widget(
+        snapshots.checkbox, "Reuse market snapshots", value=True, key="backtest-reuse-snapshot",
+        help="Save validated market data locally for matching runs. Each reuse checks the source and "
+             "parent file checksums again. Turn this off to skip reading and writing snapshots.",
+    )
+    profile = memory.widget(timings.checkbox, "Profile performance", value=False, key="backtest-profile",
+                            help="Record stage timings and peak process memory. Adds some overhead.")
+    st.caption(_REPORT_HELP[report_mode] + " Every mode counts all order attempts.")
+    if report_mode != "full":
+        options["report_mode"] = report_mode
+    if profile:
+        options["profile"] = True
     if not share_alphas:
         options["share_alphas"] = False
+    if not share_signals:
+        options["share_signals"] = False
     if fill_isolated_intraday_bars:
         options["fill_isolated_intraday_bars"] = True
     if trade_valid_stretches:
@@ -718,10 +804,14 @@ def _render_backtest_page(research: Research, memory):
         if memory.values.pop("last_run_id", None) and not submitted:
             st.info("Settings changed. Your previous result is available in Saved runs.")
     if submitted and not blocked:
-        # Concurrency affects scheduling only. Keep the last result visible
-        # when adjusting this setting for the next run.
+        # Keep the last result visible when changing performance preferences
+        # that leave the trading rules and reports unchanged.
         if workers != "Auto":
             options["workers"] = workers
+        if execution_engine != "auto":
+            options["execution_engine"] = execution_engine
+        if not reuse_snapshot:
+            options["reuse_snapshot"] = False
         if not resume:
             options["resume"] = False
         if pipeline_ids is not None:

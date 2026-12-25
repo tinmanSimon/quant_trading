@@ -7,6 +7,7 @@ import polars as pl
 
 from research.availability import is_bar_suffix
 from research.instruments import Instrument, expected_bars
+from research.signal_cache import BatchSignals
 
 from .engine import _bound, _execution_frame
 
@@ -14,11 +15,17 @@ from .engine import _bound, _execution_frame
 class _Rows:
     """Materialize only candidate or held bars, not a dict per input row."""
 
-    __slots__ = ("frame", "_index", "_row")
+    __slots__ = ("frame", "_index", "_row", "_opens")
 
     def __init__(self, frame):
         self.frame = frame
-        self._index = self._row = None
+        self._index = self._row = self._opens = None
+
+    def opening_price(self, index):
+        """A capacity rejection needs only the canonical Float64 open."""
+        if self._opens is None:
+            self._opens = self.frame["open"]
+        return self._opens.item(index)
 
     def __getitem__(self, index):
         # A held bar is visited for exits, entries and valuation. Keep only
@@ -66,6 +73,27 @@ class SignalSchedule:
     """
 
     def __init__(self, frames, strategy, signals, start, end, bar_times, effective_starts):
+        # The batch binds these signals to exactly one validated clock, window,
+        # warm-up and universe. Row cursors and holding policies stay private.
+        if isinstance(signals, BatchSignals) and signals.grid is not None:
+            (self.symbols, self.times, self.warmup, self.offsets, self.steps,
+             self.previous_close, self.entries) = signals.grid
+            self.rows = {s: _Rows(frames[s]) for s in self.symbols}
+        else:
+            self._prepare_grid(frames, strategy, signals, start, end, bar_times, effective_starts)
+            if isinstance(signals, BatchSignals):
+                self.entries.setflags(write=False)
+                signals.grid = (self.symbols, self.times, self.warmup, self.offsets, self.steps,
+                                self.previous_close, self.entries)
+
+        self.max_days = strategy.max_holding_days if strategy.allow_overnight else 1
+        self.end_reason = "max_holding_days" if strategy.allow_overnight else "session_close"
+        if self.max_days is not None:
+            sessions = expected_bars(Instrument("XNYS"), timeframe="1d",
+                                     start=start.replace(hour=0, minute=0, second=0, microsecond=0), end=end)
+            self.sessions = {bar.open.date(): (i, bar.close) for i, bar in enumerate(sessions)}
+
+    def _prepare_grid(self, frames, strategy, signals, start, end, bar_times, effective_starts):
         dynamic = hasattr(signals, "decide")
         if not frames or (not dynamic and set(frames) != set(signals)) or bar_times is None or not frames.keys() <= bar_times.keys():
             raise ValueError("Provide calendar times and prepared signals for every ticker.")
@@ -135,13 +163,6 @@ class SignalSchedule:
                 if not daily and pairs[i - 1][1] != pairs[i][0]:
                     bit = i - begin
                     self.entries[bit // 8] &= 255 ^ (1 << (bit % 8))
-
-        self.max_days = strategy.max_holding_days if strategy.allow_overnight else 1
-        self.end_reason = "max_holding_days" if strategy.allow_overnight else "session_close"
-        if self.max_days is not None:
-            sessions = expected_bars(Instrument("XNYS"), timeframe="1d",
-                                     start=start.replace(hour=0, minute=0, second=0, microsecond=0), end=end)
-            self.sessions = {bar.open.date(): (i, bar.close) for i, bar in enumerate(sessions)}
 
     def holding_exit(self, position, stamp):
         """Use actual closes (including half days), never a truncated test cutoff."""

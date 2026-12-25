@@ -1,0 +1,212 @@
+{
+  "comparison": "V2.2 vs V2.1, Standard mode, independent accounts, structured SMA grid",
+  "input_from_run": "12d428aace0b4c06a030cbbc7f8ae5c0",
+  "as_of": "2026-12-24T12:47:25.769501+00:00",
+  "resume": false,
+  "profile": false,
+  "timing": "Wall time of Research.backtest in seconds. Each case used a fresh interpreter. Checks ran outside the timer.",
+  "verification": "Both V2.2 reports matched their V2.1 controls in all 144 accounts. Reopened rankings and per-account metadata match. Rejection counts were independently checked against all saved order rows.",
+  "parquet_files_per_run": 720,
+  "runs": {
+    "v21-build": {
+      "case": "standard",
+      "engine": "caa14f88f129b8db5f6cdbfd0b64950bdf64d10d9f10ada135c791678c56f19a",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 166.314165,
+      "planning_s": 0.9902,
+      "validation_s": 76.939723,
+      "execution_s": 86.119459,
+      "publication_s": 2.264783,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "fills": 1396751,
+      "bytes": 869372199,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "built",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "built",
+            "bytes": 54308966
+          }
+        }
+      },
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "parquet_checksums_matching_v21_build": 720,
+      "run_id": "116773f28f264a639d58cc097c51fa7e",
+      "manifest_sha256": "d795ecb2edf9695766519385bf6a11614eabd0f410ebdd2fc6b90d022612afd5"
+    },
+    "v21-reuse": {
+      "case": "standard",
+      "engine": "caa14f88f129b8db5f6cdbfd0b64950bdf64d10d9f10ada135c791678c56f19a",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 100.004605,
+      "planning_s": 0.998789,
+      "validation_s": 9.866251,
+      "execution_s": 86.89744,
+      "publication_s": 2.242125,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "fills": 1396751,
+      "bytes": 869372195,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "hit",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "hit",
+            "bytes": 54308966
+          }
+        }
+      },
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "parquet_checksums_matching_v21_build": 720,
+      "run_id": "8469d09b834b48ec8cc949448cd3d101",
+      "manifest_sha256": "d049dc01731a2bce8e27e8d78c712809b308017fa82bd33f0630f3b6746cbfea"
+    },
+    "v22-build": {
+      "case": "standard",
+      "engine": "f951bd7983e706d749bb484b86f19824f91d4a2140ef3dc0471063452bd82d76",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 147.04452,
+      "planning_s": 1.003623,
+      "validation_s": 77.380653,
+      "execution_s": 66.398179,
+      "publication_s": 2.262065,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869372199,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "built",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "built",
+            "bytes": 54308966
+          }
+        }
+      },
+      "parquet_checksums_matching_v21_build": 720,
+      "run_id": "377bd4693bdb4fa2b930913fa62d83c1",
+      "manifest_sha256": "301de4a07f08cab6962d3612ec3f7677e4289427e676bca2f66a755cf136e0e5"
+    },
+    "v22-reuse": {
+      "case": "standard",
+      "engine": "f951bd7983e706d749bb484b86f19824f91d4a2140ef3dc0471063452bd82d76",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 78.805845,
+      "planning_s": 0.981432,
+      "validation_s": 9.592762,
+      "execution_s": 65.964813,
+      "publication_s": 2.266837,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "rejected_by_reason": {
+        "no_available_holdings": 9432686,
+        "no_reported_volume": 64762
+      },
+      "fills": 1396751,
+      "bytes": 869372195,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "hit",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "hit",
+            "bytes": 54308966
+          }
+        }
+      },
+      "parquet_checksums_matching_v21_build": 720,
+      "run_id": "8b9654fd53204582ab5e34eabd414f92",
+      "manifest_sha256": "364cb57692d9eb5cad0ecfbf0b41e4c8b413d823931b46227d1be6633e4b26e7"
+    }
+  }
+}

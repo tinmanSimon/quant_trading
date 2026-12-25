@@ -4,12 +4,14 @@ from collections import Counter
 from dataclasses import dataclass
 import json
 import os
+from threading import local
 
 import numpy as np
 
 from .errors import ResearchError
 from .factors import FactorRegistry
 from .multi_timeframe import _plan_key
+from .signal_cache import SIGNAL_LOCKS, SharedSignals, SignalLayout
 from .strategies import UnifiedStrategy
 
 
@@ -45,9 +47,14 @@ class AlphaLayout:
     offsets: dict
     size: int
     shared: int
+    signals: SignalLayout
+
+    @property
+    def lock_count(self):
+        return 32 + (SIGNAL_LOCKS if self.signals.size else 0)
 
     @classmethod
-    def build(cls, plans, snapshot, enabled):
+    def build(cls, plans, snapshot, enabled, *, share_signals=True):
         identities = {}
         keys = [_keys(p, snapshot, identities) if enabled else {} for p in plans]
         counts = Counter(k for account in keys for k in set(account.values()))
@@ -70,7 +77,8 @@ class AlphaLayout:
             blocks[key] = (tf, size, len(blocks))
             size += lengths[tf]
         accounts = [{alias: blocks[k] for alias, k in account.items() if k in blocks} for account in keys]
-        return cls(accounts, offsets, size, len(blocks))
+        signals = SignalLayout.build(plans, feeds, keys, enabled and share_signals)
+        return cls(accounts, offsets, size + (signals.size + 7) // 8, len(blocks), signals)
 
     def allocate(self, path):
         """Reserve disk before mapping so low disk space cannot cause a SIGBUS."""
@@ -94,20 +102,32 @@ class BatchAlphas:
 
     def __init__(self, layout, locks, path=None):
         self.layout = layout
-        self.locks = locks
+        self.locks = locks[:32]
+        self.signal_locks = locks[32:]
+        self.recent = local()
         if path is not None and layout.size:
             self.data = np.asarray(np.memmap(path, dtype=np.float64, mode="r+", shape=(layout.size,)))
         else:
             self.data = np.zeros(layout.size, dtype=np.float64)
 
     def account(self, index):
-        return AlphaReader(self, self.layout.accounts[index])
+        reader = AlphaReader(self, self.layout.accounts[index])
+        signals = self.layout.signals
+        blocks = signals.accounts[index]
+        if blocks != getattr(self.recent, "blocks", None):
+            self.recent.blocks = blocks
+            self.recent.prepared = None
+        if blocks:
+            data = self.data.view(np.uint8)[-signals.size:]
+            reader.signals = SharedSignals(blocks, data, self.signal_locks, self.recent)
+        return reader
 
 
 class AlphaReader:
     def __init__(self, batch, blocks):
         self.batch = batch
         self.blocks = blocks
+        self.signals = None
         self.hits = self.misses = 0
 
     def values(self, symbol, alias, height, compute):

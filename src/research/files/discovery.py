@@ -64,7 +64,7 @@ def discover_files(project_dir=None) -> tuple[list[str], list[str]]:
                     result.append(f"private_strategies/{kind}/{path.name}")
         return result
 
-    return options("alphas"), options("strategies", "generated_strategies.py")
+    return options("alphas"), options("strategies", "generated_strategies.py", "structured_strategies.py")
 
 
 def sources_changed(fingerprints, *, project_dir=None) -> bool:

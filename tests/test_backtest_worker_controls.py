@@ -59,10 +59,14 @@ for identifier in ("first", "second", "third"):
     variant.buy()(lambda ctx: True)
 """)
     key = "backtest-workers"
+    engine = "backtest-execution-engine"
     sharing = "backtest-share-alphas"
     resume = "backtest-resume"
+    snapshots = "backtest-reuse-snapshot"
     assert not any(w.key == key for w in app.selectbox)
+    assert app.selectbox(key=engine).value == "auto"
     assert not any(w.key == sharing for w in app.checkbox)
+    assert app.checkbox(key=snapshots).value
     app.checkbox(key="backtest-compare-strategies").check().run()
     assert app.selectbox(key=key).options == ["Auto", "1", "2", "3"]
     assert app.selectbox(key=key).value == "Auto"
@@ -70,22 +74,33 @@ for identifier in ("first", "second", "third"):
     assert app.checkbox(key=resume).value
     app.button(key="backtest-submit").click().run()
     assert "workers" not in calls[-1] and "share_alphas" not in calls[-1]
+    assert "execution_engine" not in calls[-1]
+    assert "reuse_snapshot" not in calls[-1]
+    app.selectbox(key=engine).set_value("native")
     app.checkbox(key=sharing).uncheck().run()
     app.checkbox(key=resume).uncheck().run()
+    app.checkbox(key=snapshots).uncheck().run()
     app.button(key="backtest-submit").click().run()
     assert "workers" not in calls[-1] and calls[-1]["share_alphas"] is False
+    assert calls[-1]["execution_engine"] == "native"
+    app.selectbox(key=engine).set_value("python")
     app.selectbox(key=key).set_value(3).run()
     app = _open(monkeypatch, research)
     assert app.selectbox(key=key).value == 3
+    assert app.selectbox(key=engine).value == "python"
     assert not app.checkbox(key=sharing).value
     assert not app.checkbox(key=resume).value
+    assert not app.checkbox(key=snapshots).value
     app.button(key="backtest-submit").click().run()
     assert calls[-1]["workers"] == 3 and calls[-1]["share_alphas"] is False
     assert calls[-1]["resume"] is False
+    assert calls[-1]["reuse_snapshot"] is False
     app.checkbox(key="backtest-compare-strategies").uncheck().run()
     app.button(key="backtest-submit").click().run()
     assert len(calls[-1]["strategies"]) == 1
+    assert calls[-1]["execution_engine"] == "python"
     assert "resume" not in calls[-1]
+    assert calls[-1]["reuse_snapshot"] is False
     assert "workers" not in calls[-1] and "share_alphas" not in calls[-1]
     assert not app.exception
 
@@ -108,6 +123,7 @@ def test_cli_worker_limit_and_sharing(tmp_path, monkeypatch, workers, share_alph
         args.append("--no-resume")
     assert cli.main(args) == 0
     options = service.backtest.call_args.kwargs
+    assert "reuse_snapshot" not in options
     assert options.get("resume", True) is (workers != 1)
     assert options.get("workers") == workers
     assert ("workers" in options) == (workers is not None)

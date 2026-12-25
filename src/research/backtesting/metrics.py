@@ -78,11 +78,19 @@ def calculate_metrics(equity: pl.DataFrame, trades: pl.DataFrame | TradeTotals) 
         context.prec = 800
         values = [Decimal(value) for value in equity["equity_exact"]]
         initial, final = values[0], values[-1]
-        peak = initial
+        peak = trough = initial
         drawdown = Decimal(0)
+        # With one positive running peak, only its lowest subsequent value
+        # can set the maximum drawdown. Retain the original Decimal division
+        # at each peak boundary, including the final unfinished decline.
         for value in values:
-            peak = max(peak, value)
-            drawdown = max(drawdown, (peak - value) / peak)
+            if value > peak:
+                if trough < peak:
+                    drawdown = max(drawdown, (peak - trough) / peak)
+                peak = trough = value
+            elif value < trough:
+                trough = value
+        drawdown = max(drawdown, (peak - trough) / peak)
         if isinstance(trades, TradeTotals):
             fees, count = trades.fees, trades.count
         else:

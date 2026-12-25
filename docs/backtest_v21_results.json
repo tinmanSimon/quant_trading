@@ -1,0 +1,139 @@
+{
+  "comparison": "V2.1 vs V1, independent Standard accounts, structured SMA grid",
+  "input_from_run": "12d428aace0b4c06a030cbbc7f8ae5c0",
+  "as_of": "2026-12-24T12:47:25.769501+00:00",
+  "resume": false,
+  "profile": false,
+  "timing": "Wall time of Research.backtest in seconds. V1 planning rounded to milliseconds. V1 publication inferred from total.",
+  "verification": "Build and reuse each matched V1 across all 144 accounts using benchmark_backtest.py --check.",
+  "reopened_reports": {
+    "parquet_files_per_run": 720,
+    "file_checksums_identical_to_v1": true,
+    "rankings_identical_to_v1": true,
+    "differing_manifest_fields": ["created_at", "engine_sha256", "run_id", "snapshot_cache"]
+  },
+  "runs": {
+    "v1": {
+      "case": "standard",
+      "engine": "362d451489f52afeb05302c4741fa24b79738ca09385617783b901e28378f039",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 168.960518,
+      "validation_s": 78.775458,
+      "execution_s": 86.905588,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "bytes": 869372071,
+      "planning_s": 1.004,
+      "publication_s": 2.275473,
+      "fills": 1396751,
+      "run_id": "7e61ecb4373843f5ab4d121c48a0b34c",
+      "manifest_sha256": "f674c337291c935c88f2062b20a8d696c559951f7abd990bffed8beb8fd70376"
+    },
+    "build": {
+      "case": "standard",
+      "engine": "caa14f88f129b8db5f6cdbfd0b64950bdf64d10d9f10ada135c791678c56f19a",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 173.506302,
+      "planning_s": 0.983741,
+      "validation_s": 83.117477,
+      "execution_s": 87.145979,
+      "publication_s": 2.259105,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "fills": 1396751,
+      "bytes": 869372199,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "built",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "built",
+            "bytes": 54308966
+          }
+        }
+      },
+      "run_id": "d81f32b2aef94417bd11d654b8d74e31",
+      "manifest_sha256": "c4c75ad36b18c85a7d62ab9b300fa6441b10e79492a1e32bf8f70265cadfb179"
+    },
+    "reuse": {
+      "case": "standard",
+      "engine": "caa14f88f129b8db5f6cdbfd0b64950bdf64d10d9f10ada135c791678c56f19a",
+      "start": "2026-09-01T00:00:00+00:00",
+      "end": "2026-12-01T00:00:00+00:00",
+      "accounts": 144,
+      "requested": 5304,
+      "included": 5200,
+      "wall_s": 100.215744,
+      "planning_s": 1.000498,
+      "validation_s": 9.910678,
+      "execution_s": 87.056498,
+      "publication_s": 2.248069,
+      "batch": {
+        "workers": 3,
+        "share_alphas": true,
+        "shared_alphas": 12,
+        "alpha_hits": 336336,
+        "alpha_misses": 50970,
+        "shared_signals": 24,
+        "signal_cache_bytes": 27724176,
+        "signal_hits": 552,
+        "signal_misses": 24,
+        "backend": "processes"
+      },
+      "orders": 10894199,
+      "rejected": 9497448,
+      "fills": 1396751,
+      "bytes": 869372195,
+      "snapshot_cache": {
+        "enabled": true,
+        "feeds": {
+          "15m": {
+            "status": "hit",
+            "bytes": 595095796
+          },
+          "1d": {
+            "status": "hit",
+            "bytes": 54308966
+          }
+        }
+      },
+      "run_id": "2fb42f1a66d04780a2863148603c8a62",
+      "manifest_sha256": "39d980fea3ba872175874eefe47a182a8666fad1f91ab038d0a0b5bb45ef0c7f"
+    }
+  }
+}

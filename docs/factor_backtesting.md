@@ -105,6 +105,59 @@ You can declare alphas in any order. When selecting a strategy, the engine
 checks the required references for missing IDs and circular dependencies.
 Existing custom alphas without dependencies still take just `bars`.
 
+## Express market rules directly
+
+When a decision depends only on completed observations, describe it with
+`Alpha` references. The engine can evaluate these expressions over whole
+arrays and reuse them across accounts. This strategy is one member of
+[the 12-account example](../examples/structured_strategies.py). Pair it with
+[the example alphas](../examples/alphas.py).
+
+```python
+from research import Alpha, Strategy
+
+strategy = Strategy("sma_1d20_15m10_hold3", timeframe="15m", max_holding_days=3)
+strategy.filter(Alpha("momentum") > 0, id="positive_momentum")
+strategy.filter(Alpha("close_1d") > Alpha("sma_1d_20"), id="uptrend")
+
+close, average = Alpha("close_15m"), Alpha("sma_15m_10")
+strategy.buy_when(close.cross_above(average), id="enter")
+strategy.sell_when(close < average, id="exit_position")
+```
+
+The two daily filters use the previous completed session throughout the
+trading day. An upward cross means the close was at or below its average
+and is now above it. A qualifying 15-minute close can trigger an order at
+the next open in the same session. A sell can still fire if the daily
+filters have stopped passing. Holding limits, stops, position checks,
+available slots and cash are applied separately to each account.
+
+- Use `<`, `<=`, `==`, `!=`, `>=`, `>`, `.cross_above()` or `.cross_below()`
+  with another alpha or a finite number. `Alpha("momentum").lag(2)` reads
+  two observations back on that alpha's own clock. Each side of a cross
+  reads the current and preceding native observation, even across clocks.
+- Combine conditions with parentheses and `&`, `|` and `~`, for example
+  `(close > average) & (close > close.lag())`. All referenced histories
+  must be available, including both sides of `|`. Use separate action
+  rules for independent histories. Multiple arguments to one action
+  must all pass. Multiple rules for one action are alternatives.
+- `filter` uses its fastest input clock unless you supply `timeframe=`.
+  By default it gates all `buy_when` and `short_when` rules. Set
+  `required_for=("sell",)` to gate only sells or `required_for=()` to
+  wire the filter explicitly. Use `short_when` and `cover_when` with
+  `enable_shorts=True`.
+- Use a rank as a separate filter. For example, to rank only tickers
+  with positive momentum, first assign
+  `eligible = strategy.filter(Alpha("momentum") > 0, required_for=())`,
+  then call `strategy.filter(Alpha("momentum").top_n(20), requires=[eligible])`.
+  Other options include `.percentile(0.10)` for the top tenth and
+  `.top_n(20, prefer="lower")` for the lowest values. Independent filters
+  intersect after evaluation. Only a prerequisite restricts the ranking pool.
+
+Use the callback API below for decisions that inspect cash, holdings or
+custom Python state. Each strategy uses one API. A comparison can contain
+strategies written with either API. Both can read the same derived alphas.
+
 ## Combine several alphas in one screen
 
 Save this as `private_strategies/strategies/my_rules.py`.
@@ -347,6 +400,14 @@ ticker fails a required check for any strategy, the normal skip or abort
 settings apply to the entire comparison. Adding a strategy with a longer
 warm-up or an extra feed can therefore change the common universe.
 
+**Reuse market snapshots** lets a later backtest reuse matching price
+feeds. Changing a stop or target can leave all feeds reusable. A new
+maximum lookback changes the affected feed's window. Every run checks
+current revisions, file checksums and pinned raw inputs before accepting a
+match, then determines the common universe and each strategy's readiness.
+See [snapshot reuse](backtest_performance.md#reusing-market-snapshots)
+for storage, controls and diagnostic fields.
+
 Each account gets the full initial capital and common execution costs. Each
 strategy sees its own history window and uses its own signals, positions,
 cash and orders. With valid stretches enabled, a shorter lookback can resume
@@ -378,21 +439,26 @@ rule graphs. This includes built-ins, custom window callbacks and vectorized
 alphas. Each shared series is computed on first use for a ticker, timeframe,
 implementation, version, parameters and exact history window. Different
 aliases can share the same series. Gap resets and warm-up rules still apply.
-Each account retains its own filters, decisions and positions. The cache
-expires when the comparison finishes. Allow temporary disk space for the
-shared data and indicator arrays.
+**Share market signals** also reuses matching market-only filters, ranks
+and entry or exit rules when their clocks, warm-up, inputs and prerequisites
+match. Python callbacks still run separately. Each account owns its cash,
+positions, risk controls, decisions and orders. Both caches expire when
+the comparison finishes. Allow temporary disk space for the shared data
+and caches.
 
 For Python rules, several decisions can read the same completed observation.
 For example, a 15m rule can use the same hourly history until the next hour
 closes. The engine can reuse that immutable history within an account. It
 still checks eligibility and calls the rule with the current account state
-at every eligible decision. Orders retain their original evidence.
+at every eligible decision. Full audit orders retain their original evidence.
 
 Use deterministic alphas that depend only on their declared inputs. Disable
 sharing for calculations with side effects or mutable state. For a sequential
 reference run, also set **Strategy workers** to **1**. The Python equivalents
 are `workers=1, share_alphas=False` and the CLI flags are
-`--workers 1 --no-share-alphas`. Auto can use local threads when a custom
+`--workers 1 --no-share-alphas`. Both turn off market signal sharing too.
+To keep shared indicators only, use `share_signals=False` or
+`--no-share-signals`. Auto can use local threads when a custom
 callback cannot be serialized. File strategies get fresh module state per
 account. A failed strategy stops the comparison without publishing a partial run.
 
@@ -409,7 +475,8 @@ Completed runs stay separate and do not supply checkpoints for new runs.
 
 The Python default is `resume=True`. Choose `resume=False` or the CLI flag
 `--no-resume` to run a fresh comparison without reading or retaining its
-checkpoints. Use this for nondeterministic code or callbacks with external
+checkpoints. Prepared market data is controlled independently by
+`reuse_snapshot`. Disable checkpoint recovery for nondeterministic code or callbacks with external
 side effects. Callbacks that cannot be fingerprinted disable recovery.
 Checkpoints require this version of the engine. Previous interrupted runs
 that only wrote indicator caches have no recoverable strategy results.
@@ -417,7 +484,7 @@ that only wrote indicator caches have no recoverable strategy results.
 During a comparison, the runs directory needs free space for the shared
 market snapshot, indicators and output tables. The built-in engines write
 orders, trades and large position and factor tables in compressed Parquet
-chunks, including rejected orders and their decision evidence. Each completed
+chunks at the selected report detail level. Each completed
 account is saved in a private `.backtest-*` directory. Only a complete
 comparison appears in **Saved runs**. Its files are linked into place on
 the same filesystem, then temporary data is removed. An interrupted attempt
@@ -436,6 +503,10 @@ The results page and `run.manifest["batch_execution"]` record the execution
 method, worker count and cache statistics. Misses count the first computation
 of each shared series. Hits count subsequent uses. These counts exclude
 calculations unique to one account.
+
+Enable **Profile performance**, pass `profile=True` or use `--profile` to
+save stage timings and peak process memory. [Backtest performance](backtest_performance.md)
+explains these fields and how to reproduce the benchmark.
 
 **Strategy ranking** sorts total P&L from highest to lowest. It uses final
 equity less initial capital, including open positions and execution costs.
@@ -461,7 +532,28 @@ and exit percentages use their respective attempt counts, including short
 entries and covers. An empty denominator has no rate. Rebalancing orders
 without an explicit position action have only an overall rate.
 
-Expand **Rejected orders** to filter by ticker, reason and inclusive UTC
+**Report detail** controls what you can inspect later. Choose it before the
+run using `report_mode=` in Python or `--report-mode` on the CLI.
+
+| Detail | Value | Individual rejected orders | Signal evidence |
+|---|---|---|---|
+| Full audit (default) | `full` | All | All available evidence |
+| Standard | `standard` | All | Executed orders only |
+| Research | `research` | None | None |
+
+All three modes retain the financial results, order counts, rejection
+rates and reason totals. In Research mode the saved orders table can be
+shorter than `metrics["order_count"]`. Rerun with more detail to recover
+individual rejections. This setting is independent of `research_mode`,
+which controls the price basis.
+
+In [Standard mode with holding slots](backtest_performance.md#standard-reports-with-holding-slots),
+the writer can group capacity rejections that share one opening time.
+Each attempt keeps its own row, symbol, direction, price, cash and
+timestamps. A rejection caused by zero volume still uses the normal
+execution path, including any later retry of an exit.
+
+In Full audit and Standard, expand **Rejected orders** to filter by ticker, reason and inclusive UTC
 dates. **Inspect rejected order** opens the original signal evidence when
 available. Order numbers match **Trades and orders → Orders**, even after
 filtering and pagination. Reopening an older run calculates missing metrics
@@ -723,7 +815,7 @@ most to least significant within each byte. A set bit marks a gap of that kind.
 
 `research.load_run(run_id)` verifies stored artifacts. The manifest includes
 the strategy version and configuration, required lookbacks, source revisions,
-effective start times, exclusions and assumptions. Signal orders carry
+effective start times, exclusions and assumptions. Full audit signal orders carry
 `signal_evidence` with rule outcomes and factor close times. Portfolio runs
 include `factor_values`, `targets`, `positions` and `rebalances`. Inspect
 `__closed_at` and `__selected` alongside the score to diagnose a rebalance.

@@ -4,6 +4,7 @@ runs/
 /private_strategies/
 /secrete_analysis/
 *.csv
+!/docs/backtest_benchmarks.csv
 *.parquet
 *.db
 *.sqlite

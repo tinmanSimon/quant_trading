@@ -26,7 +26,7 @@ def _account(index, label, work, plan, snapshot, simulate, options, alphas, noti
         options = dict(options, allocation_mode="per_entry")
     with account_writer(work, index, stream=plan.inputs.mode != "custom") as (directory, written):
         result, details = simulate(plan, view, **options, progress=notify,
-                                   alpha_cache=reader if reader.blocks else None)
+                                   alpha_cache=reader if reader.blocks or reader.signals else None)
     for key in ("timeframe", "lookback", "lookbacks", "pipeline_id", "pipeline_ids",
                 "alignment", "first_execution_open", "effective_starts", "entry_windows"):
         if key in view.manifest:
@@ -34,7 +34,9 @@ def _account(index, label, work, plan, snapshot, simulate, options, alphas, noti
     result.metadata["strategy_label"] = details["strategy_label"] = label
     # The worker owns its output. Never send a large ledger through a pipe
     # or retain it on a completed Future in the dashboard process.
-    finish_account(directory, index, written, result, details, reader.hits, reader.misses)
+    finish_account(directory, index, written, result, details, reader.hits, reader.misses,
+                   signal_hits=reader.signals.hits if reader.signals else 0,
+                   signal_misses=reader.signals.misses if reader.signals else 0)
 
 
 # Only set inside a child. Each pool belongs to exactly one backtest.
@@ -118,7 +120,7 @@ def _local(labels, plans, snapshot, simulate, options, progress, layout, count, 
     if layout.size * 8 > 128 << 20:
         path = work / ".writing-alphas"
         layout.allocate(path)
-    alphas = BatchAlphas(layout, [Lock() for _ in range(32)], path)
+    alphas = BatchAlphas(layout, [Lock() for _ in range(layout.lock_count)], path)
 
     def run(index):
         last = 0.0
@@ -149,7 +151,7 @@ def _pool(labels, work, payloads, directory, layout, progress, count, ready, gua
     context = get_context("loky")
     env = {k: "1" for k in ("POLARS_MAX_THREADS", "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
                             "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")}
-    locks = [context.Lock() for _ in range(32)] if layout.size else []
+    locks = [context.Lock() for _ in range(layout.lock_count)] if layout.size else []
     events = context.Queue() if progress is not None else None
     pool = loky.ProcessPoolExecutor(max_workers=count, context=context, env=env,
                                     initializer=_initialize, initargs=(directory, layout, locks, events))
@@ -165,13 +167,17 @@ def _pool(labels, work, payloads, directory, layout, progress, count, ready, gua
             events.join_thread()
 
 
-def run_accounts(labels, plans, snapshot, simulate, options, progress, *, workers, share_alphas, work):
+def run_accounts(labels, plans, snapshot, simulate, options, progress, *, workers, share_alphas, work,
+                 share_signals=True):
     ready = completed_accounts(work, len(plans))
-    layout = AlphaLayout.build(plans, snapshot, share_alphas)
+    layout = AlphaLayout.build(plans, snapshot, share_alphas, share_signals=share_signals)
     count, processes = _schedule(snapshot, layout, workers)
     count = min(count, len(plans) - len(ready))
     stats = dict(workers=count, share_alphas=share_alphas, shared_alphas=layout.shared,
                  alpha_hits=0, alpha_misses=0)
+    if layout.signals.shared:
+        stats.update(shared_signals=layout.signals.shared, signal_cache_bytes=layout.signals.size,
+                     signal_hits=0, signal_misses=0)
     if ready:
         stats["resumed"] = len(ready)
         report_progress(progress, "parallel", completed=len(ready), total=len(plans),
@@ -188,7 +194,9 @@ def run_accounts(labels, plans, snapshot, simulate, options, progress, *, worker
             processes = False
             count = min(2, count)
             stats["fallback"] = "One or more strategy objects could not be serialized."
-    guard = MemoryGuard(snapshot, count, plans=plans, layout=layout)
+    guard = MemoryGuard(snapshot, count, plans=plans, layout=layout,
+                        native=options.get("execution_engine") != "python"
+                        and options.get("allocation_mode") == "holding_slots")
     if not processes:
         count = stats["workers"] = min(count, guard.limit(0))
         stats["backend"] = "threads" if count > 1 else "sequential"
