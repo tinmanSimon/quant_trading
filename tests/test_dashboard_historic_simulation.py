@@ -66,7 +66,8 @@ def test_trade_advance_remember_reopen_and_exit(workspace):
     assert "Historic simulation" in app.sidebar.radio[0].options
     start(app)
     assert all(w.disabled for w in app.sidebar.text_input)
-    assert set(app.sidebar.radio[0].options) == {"Historic simulation", "Market data", "Analysis", "Backtest", "Saved runs"}
+    assert set(app.sidebar.radio[0].options) == {
+        "Historic simulation", "Market data", "Analysis", "Screening", "Backtest", "Saved runs"}
     assert sim.active().start == datetime(2024, 1, 5, 14, 29, 53, tzinfo=UTC)
     assert sim.active().cash == 12500
     assert app.selectbox(key="simulation-symbol").options == ["ABC"]

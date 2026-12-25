@@ -132,7 +132,7 @@ def _rules(strategy, items, factors):
         tf = rule.setdefault("timeframe", strategy.execution_timeframe)
         _check_clock(tf, strategy.execution_timeframe)
         role = _name(rule.get("role"), "Rule role")
-        if role not in _ROLES or (strategy.mode == "portfolio" and role != "filter"):
+        if role not in _ROLES or (strategy.mode != "signals" and role != "filter"):
             raise ValueError(f"Unsupported {strategy.mode} role {role!r}.")
         if role != "filter" and tf != strategy.execution_timeframe:
             raise ValueError(f"{name}: entry and exit rules must use the execution timeframe.")
@@ -176,7 +176,7 @@ def _rules(strategy, items, factors):
         used.add(strategy.exit_on_screen_failure)
     for name in ordered:
         rule = rules[name]
-        if rule["role"] == "filter" and name not in used:
+        if strategy.mode != "screen" and rule["role"] == "filter" and name not in used:
             raise ValueError(f"{name}: filter has no dependent rule.")
         for dep in graph[name]:
             parent = rules[dep]["timeframe"]
@@ -201,11 +201,8 @@ def _example(mode, timeframe):
     ], None
 
 
-class UnifiedStrategy(BracketStrategy):
-    """Compute factors at their native closes, then produce orders or portfolio scores."""
-
-    name = "unified"
-    version = "1"
+class _MarketGraph:
+    """Validate factors and rules without requiring a portfolio or an order."""
 
     def parse_condition(self, name, condition, factors):
         return _condition(condition, factors)
@@ -223,6 +220,21 @@ class UnifiedStrategy(BracketStrategy):
             self.observations[key] = spec.lookback + int(spec.name in _EXTRA_CLOSE)
             self.lookbacks[tf] = max(self.lookbacks.get(tf, 0), self.observations[key])
         return by_id
+
+    def _compile_graph(self, factors, rules):
+        self.rule_inputs, self.clock_dependencies = {}, set()
+        by_id = self._prepare_factors(factors)
+        self.factors = list(by_id.values())
+        self.rules, self.ordered_rules = _rules(self, rules, by_id)
+        self.lookback = self.lookbacks[self.execution_timeframe]
+        return by_id
+
+
+class UnifiedStrategy(_MarketGraph, BracketStrategy):
+    """Compute factors at their native closes, then produce orders or portfolio scores."""
+
+    name = "unified"
+    version = "1"
 
     def __init__(self, *, execution_timeframe="15m", mode="signals", factors=None, rules=None,
                  selection=None, weights=None, portfolio=None, factor_registry=None,
@@ -259,11 +271,7 @@ class UnifiedStrategy(BracketStrategy):
                 weights = example_weights
         if not isinstance(factors, list):
             raise ValueError("Factors must be a list.")
-        self.rule_inputs, self.clock_dependencies = {}, set()
-        by_id = self._prepare_factors(factors)
-        self.factors = list(by_id.values())
-        self.rules, self.ordered_rules = _rules(self, [] if rules is None else rules, by_id)
-        self.lookback = self.lookbacks[execution_timeframe]
+        by_id = self._compile_graph(factors, [] if rules is None else rules)
         self.weights, self.portfolio = None, None
         if mode == "portfolio":
             if weights is None:

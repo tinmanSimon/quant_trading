@@ -31,7 +31,7 @@ def research_mode_control(memory, *, key, simulation=False):
         st.info(SIMULATION_ADJUSTMENTS if simulation else ADJUSTED_PRICE_EXPLANATION)
     elif simulation:
         st.caption("If the selected pipeline adjusts splits and dividends, choose Adjusted-price research "
-                   "to backtest it in the simulation's starting units.")
+                   "to use the simulation's starting units.")
     return mode
 
 

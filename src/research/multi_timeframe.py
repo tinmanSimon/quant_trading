@@ -288,6 +288,16 @@ def _feed_pipelines(layer, required, pipeline_id, pipeline_ids):
     return selected
 
 
+def validate_feed_basis(primary, feed, execution, tf):
+    """Require compatible units before comparing prices across timeframes."""
+    for key in ("price_basis", "corporate_action_adjustment", "price_transformations"):
+        if feed.get(key) != primary.get(key):
+            hint = ("Reuse the same corporate-action snapshot for every timeframe."
+                    if key == "corporate_action_adjustment" else
+                    "Use the same price transformations on every timeframe.")
+            raise ResearchError(f"{tf} has incompatible {key} with the {execution} execution feed. {hint}")
+
+
 def _feed_report(report, timeframe):
     return PreflightReport(
         tuple(replace(issue, message=f"{timeframe} · {issue.message}") for issue in report.issues),
@@ -391,12 +401,7 @@ def prepare_multi_snapshot(pipeline, *, tickers, strategy, timeframe, start, end
         raise PreflightError(PreflightReport(tuple(issues), tuple(notes), tuple(warnings)))
     primary = feeds[execution]
     for tf, feed in feeds.items():
-        for key in ("price_basis", "corporate_action_adjustment", "price_transformations"):
-            if feed.manifest.get(key) != primary.manifest.get(key):
-                hint = ("Reuse the same corporate-action snapshot for every timeframe."
-                        if key == "corporate_action_adjustment" else
-                        "Use the same price transformations on every timeframe.")
-                raise ResearchError(f"{tf} has incompatible {key} with the {execution} execution feed. {hint}")
+        validate_feed_basis(primary.manifest, feed.manifest, execution, tf)
     starts = {}
     for symbol in symbols:
         if symbol in skipped:

@@ -58,13 +58,31 @@ class AlphaLibrary:
 
     def custom(self, id, timeframe, lookback, *, description="", version="1", vectorized=False,
                depends_on=()):
-        """Calculate a number per window or a vectorized Series per valid stretch.
+        """Return one number or None for exactly lookback completed rows.
 
-        With depends_on, the second argument maps each declared ID to a Polars
-        Series aligned with bars. Lookback counts rows of ready inputs.
+        The optional second argument contains the same window of each declared
+        input. The engine can batch pure expressions without changing the window.
         """
         if type(vectorized) is not bool:
-            raise ValueError("vectorized must be True or False.")
+            raise ValueError("Omit vectorized for a window or use @alphas.series for full history.")
+        if vectorized:
+            raise ValueError(
+                f"Alpha {id!r}: vectorized=True used full history. To keep that calculation, "
+                f"use @alphas.series({id!r}, {timeframe!r}, warmup={lookback!r}, ...) with the same "
+                "function. For a strict window, omit vectorized and return one scalar."
+            )
+        return self._register(id, timeframe, lookback, description, version, depends_on, series=False)
+
+    def series(self, id, timeframe, *, warmup, description="", version="1", depends_on=()):
+        """Advanced API. Return one numeric Polars Series per uninterrupted stretch.
+
+        Warmup is the minimum number of ready rows for the first usable result.
+        The whole stretch is visible. Each output must ignore all future rows.
+        """
+        return self._register(id, timeframe, warmup, description, version, depends_on, series=True)
+
+    def _register(self, id, timeframe, rows, description, version, depends_on, *, series):
+        positive_integer(rows, "warmup" if series else "lookback")
         dependencies = _unique(depends_on, "alpha dependency")
 
         def decorate(fn):
@@ -72,11 +90,11 @@ class AlphaLibrary:
             if id in self.definitions:
                 raise ValueError(f"Duplicate alpha ID {id!r}.")
             kind = f"custom.{id}"
-            if vectorized:
+            if series:
                 self.registry.register(kind, version, lambda spec: _VectorCalculation(fn))
             else:
                 self.registry.register_window(kind, version, fn)
-            self.add(id, kind, timeframe, lookback, version=version, description=description)
+            self.add(id, kind, timeframe, rows, version=version, description=description)
             if dependencies:
                 self.definitions[id]["depends_on"] = dependencies
             return fn
@@ -97,7 +115,73 @@ def _rule_id(rule):
     return rule
 
 
-class Strategy:
+def _prerequisites(requires):
+    if not isinstance(requires, (tuple, list)):
+        raise ValueError("requires must be a list of filter functions or IDs.")
+    return _unique([_rule_id(r) for r in requires], "prerequisite")
+
+
+class _RuleBuilder:
+    """Collect expressions and callbacks before binding a particular alpha library."""
+
+    _allow_mixed = False
+
+    def _rule(self, role, *, alphas=(), requires=(), timeframe=None, history=1, match="all",
+              vectorized=False, id=None):
+        def decorate(fn):
+            if not self._allow_mixed and len(self.functions) != len(self._rules):
+                raise ValueError("Use structured expressions or Python callbacks within one strategy.")
+            _callback(fn)
+            name = _name(fn.__name__ if id is None else id, "Rule ID")
+            if any(rule["name"] == name for rule in self._rules):
+                raise ValueError(f"Duplicate rule ID {name!r} in {self.id}.")
+            if type(vectorized) is not bool:
+                raise ValueError("vectorized must be True or False.")
+            if vectorized and role != "filter":
+                raise ValueError("Only universe filters support vectorized rules.")
+            inputs = _unique(alphas, "alpha reference")
+            if isinstance(history, dict):
+                if set(history) - set(inputs):
+                    raise ValueError(f"{name}: history references an undeclared alpha.")
+                counts = {key: positive_integer(history.get(key, 1), "history") for key in inputs}
+            else:
+                counts = dict.fromkeys(inputs, positive_integer(history, "history"))
+            row = dict(name=name, role=role, timeframe=timeframe or self.execution_timeframe,
+                       depends_on=_prerequisites(requires), match=match,
+                       condition=dict(op="python", alphas=inputs, history=counts, vectorized=vectorized))
+            self._rules.append(row)
+            self.functions[name] = fn
+            fn._strategy_rule_id = name
+            return fn
+        return decorate
+
+    def _expression(self, role, conditions, *, id=None, timeframe=None, requires=()):
+        if not self._allow_mixed and self.functions:
+            raise ValueError("Use structured expressions or Python callbacks within one strategy.")
+        name = _name(id if id is not None else f"{role}_{1 + len(self._rules)}", "Rule ID")
+        if any(r["name"] == name for r in self._rules):
+            raise ValueError(f"Duplicate rule ID {name!r} in {self.id}.")
+        condition, inputs = compile_condition(conditions)
+        if role != "filter" and condition["op"] != "expression":
+            raise ValueError("Use a ranking as a filter before an action.")
+        self._rules.append(dict(name=name, role=role, timeframe=timeframe,
+                                depends_on=_prerequisites(requires), match="all",
+                                condition=dict(condition, alphas=inputs)))
+        return name
+
+    def _resolved_rules(self, definitions):
+        rules = deepcopy(self.rules)
+        for rule in rules:
+            if rule["condition"]["op"] == "python":
+                continue
+            aliases = rule["condition"].pop("alphas")
+            if rule["timeframe"] is None:
+                rule["timeframe"] = (min((definitions[a]["timeframe"] for a in aliases), key=_DURATIONS.get)
+                                     if rule["role"] == "filter" else self.execution_timeframe)
+        return rules
+
+
+class Strategy(_RuleBuilder):
     """Collect market expressions or named callbacks without loading data."""
 
     def __init__(self, id, name=None, execution_timeframe=None, *, timeframe=None, mode="signals", version="1",
@@ -138,52 +222,6 @@ class Strategy:
             else:
                 result["condition"] = dict(rule["condition"], mandatory=required.copy())
         return result
-
-    def _rule(self, role, *, alphas=(), requires=(), timeframe=None, history=1, match="all",
-              vectorized=False, id=None):
-        def decorate(fn):
-            if len(self.functions) != len(self._rules):
-                raise ValueError("Use structured expressions or Python callbacks within one strategy.")
-            _callback(fn)
-            name = _name(fn.__name__ if id is None else id, "Rule ID")
-            if name in self.functions:
-                raise ValueError(f"Duplicate rule ID {name!r} in {self.id}.")
-            if type(vectorized) is not bool:
-                raise ValueError("vectorized must be True or False.")
-            if vectorized and role != "filter":
-                raise ValueError("Only universe filters support vectorized rules.")
-            inputs = _unique(alphas, "alpha reference")
-            if isinstance(history, dict):
-                if set(history) - set(inputs):
-                    raise ValueError(f"{name}: history references an undeclared alpha.")
-                counts = {key: positive_integer(history.get(key, 1), "history") for key in inputs}
-            else:
-                counts = dict.fromkeys(inputs, positive_integer(history, "history"))
-            if not isinstance(requires, (tuple, list)):
-                raise ValueError("requires must be a list of filter functions or IDs.")
-            deps = _unique([_rule_id(r) for r in requires], "prerequisite")
-            row = dict(name=name, role=role, timeframe=timeframe or self.execution_timeframe,
-                       depends_on=deps, match=match, condition=dict(op="python", alphas=inputs,
-                                                                  history=counts, vectorized=vectorized))
-            self._rules.append(row)
-            self.functions[name] = fn
-            fn._strategy_rule_id = name
-            return fn
-        return decorate
-
-    def _expression(self, role, conditions, *, id=None, timeframe=None, requires=()):
-        if self.functions:
-            raise ValueError("Use structured expressions or Python callbacks within one strategy.")
-        name = _name(id if id is not None else f"{role}_{1 + len(self._rules)}", "Rule ID")
-        if any(r["name"] == name for r in self._rules):
-            raise ValueError(f"Duplicate rule ID {name!r} in {self.id}.")
-        condition, inputs = compile_condition(conditions)
-        if role != "filter" and condition["op"] != "expression":
-            raise ValueError("Use a ranking as a filter before an action.")
-        self._rules.append(dict(name=name, role=role, timeframe=timeframe,
-                                depends_on=_unique(requires, "prerequisite"), match="all",
-                                condition=dict(condition, alphas=inputs)))
-        return name
 
     def filter(self, *conditions, required_for=None, **kwargs):
         """Structured filters gate all entries by default. Decorators opt in explicitly."""
@@ -260,29 +298,11 @@ class Strategy:
         options.update(factors=factors, factor_registry=registry, execution_timeframe=self.execution_timeframe)
         if self.functions or not self._rules:
             return Program(self.functions, rules=self.rules, **options)
-        rules = deepcopy(self.rules)
-        for rule in rules:
-            aliases = rule["condition"].pop("alphas")
-            if rule["timeframe"] is None:
-                rule["timeframe"] = (min((definitions[a]["timeframe"] for a in aliases), key=_DURATIONS.get)
-                                     if rule["role"] == "filter" else self.execution_timeframe)
-        return StructuredProgram(rules=rules, **options)
+        return StructuredProgram(rules=self._resolved_rules(definitions), **options)
 
 
-class StructuredProgram(UnifiedStrategy):
-    """Vectorized rules with the same alpha dependencies as file callbacks."""
-
-    name = "structured_rules"
-    action_evidence = True
-    freeze_membership = True
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        roles = {r["name"]: r["role"] for r in self.rules}
-        for rule in self.rules:
-            for dep in rule["depends_on"]:
-                if roles[dep] != "filter":
-                    raise ValueError(f"{rule['name']}: {dep} must be a filter.")
+class _FileRules:
+    """Resolve derived alphas and history requirements for file-based rules."""
 
     def _prepare_factors(self, factors):
         graph = {f["id"]: f.get("depends_on", []) for f in factors}
@@ -320,6 +340,22 @@ class StructuredProgram(UnifiedStrategy):
             required = self.observations[alias] + condition["history"][alias] - 1
             self.lookbacks[tf] = max(self.lookbacks[tf], required)
         return condition, inputs
+
+
+class StructuredProgram(_FileRules, UnifiedStrategy):
+    """Vectorized rules with the same alpha dependencies as file callbacks."""
+
+    name = "structured_rules"
+    action_evidence = True
+    freeze_membership = True
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        roles = {r["name"]: r["role"] for r in self.rules}
+        for rule in self.rules:
+            for dep in rule["depends_on"]:
+                if roles[dep] != "filter":
+                    raise ValueError(f"{rule['name']}: {dep} must be a filter.")
 
 
 class Program(StructuredProgram):

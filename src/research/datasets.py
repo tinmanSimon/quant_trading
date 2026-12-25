@@ -149,17 +149,30 @@ def _isolated_gaps(bars, actual, items, *, unavailable=None, neighbors=None):
     )
 
 
-def _fill_gaps(frame, stamps):
+def _fill_gaps(frame, stamps, *, previous=None):
     """Fill verified holes in an otherwise valid OHLCV frame, never in storage."""
     holes = pl.DataFrame({"timestamp": stamps}, schema={"timestamp": frame.schema["timestamp"]})
+    symbol = pl.col("symbol").forward_fill()
+    close = pl.col("close").shift(1).forward_fill()
+    if previous is not None:
+        symbol = symbol.fill_null(previous[0])
+        close = close.fill_null(previous[1])
     return (
         pl.concat([frame, holes], how="diagonal").sort("timestamp")
         .with_columns(
-            pl.col("symbol").forward_fill(),
-            pl.col("open", "high", "low", "close").fill_null(pl.col("close").shift(1).forward_fill()),
+            symbol,
+            pl.col("open", "high", "low", "close").fill_null(close),
             pl.col("volume").fill_null(0.0),
         )
     )
+
+
+class NoUsableHistory(ResearchError):
+    """All requested instruments were skipped before snapshot construction."""
+
+    def __init__(self, skipped_tickers):
+        self.skipped_tickers = skipped_tickers
+        super().__init__("No tickers have enough local history for the requested backtest interval and warm-up.")
 
 
 def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: datetime,
@@ -520,9 +533,10 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                             synthetic_bars, availability, observed, unavailable_bars, partial_bars, stale_closes):
                 mapping.pop(symbol, None)
         if not frames and issues:
-            raise PreflightError(PreflightReport(tuple(issues), tuple(notes), tuple(warnings)))
+            raise PreflightError(PreflightReport(tuple(issues), tuple(notes), tuple(warnings)),
+                                 skipped_tickers=skipped_tickers)
     if not frames:
-        raise ResearchError("No tickers have enough local history for the requested backtest interval and warm-up.")
+        raise NoUsableHistory(skipped_tickers)
     for symbol, stamps in synthetic_bars.items():
         warnings.append({"ticker": symbol, "code": "synthetic_bars", "timeframe": timeframe,
                          "count": len(stamps), "message": "Synthetic bars use the previous close "

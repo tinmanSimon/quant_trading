@@ -42,7 +42,7 @@ def test_parallel_custom_and_builtin_alphas_compute_once_across_gaps(app, tmp_pa
         def floor(bars):
             return bars["low"].min()
 
-        @alphas.custom("ceiling", "15m", 2, vectorized=True)
+        @alphas.series("ceiling", "15m", warmup=2)
         def ceiling(bars):
             with Path({str(tmp_path / "calls")!r}).open("a") as log:
                 print(bars["symbol"][0], bars.height, file=log)

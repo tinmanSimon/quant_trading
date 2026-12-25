@@ -42,7 +42,7 @@ def test_nested_window_and_vector_calculations_share_inputs_across_branches():
     calls = []
 
     # Use forward references, including one whose ID overlaps a raw column.
-    @library.custom("combined", "15m", 1, depends_on=["delta", "scaled"], vectorized=True)
+    @library.series("combined", "15m", warmup=1, depends_on=["delta", "scaled"])
     def combined(bars, inputs):
         assert tuple(inputs) == ("delta", "scaled")
         return inputs["delta"] + inputs["scaled"]
@@ -52,12 +52,12 @@ def test_nested_window_and_vector_calculations_share_inputs_across_branches():
         assert len(bars) == len(inputs["close"]) == 2
         return inputs["close"][-1] - inputs["close"][0]
 
-    @library.custom("scaled", "15m", 1, depends_on=["close"], vectorized=True)
+    @library.series("scaled", "15m", warmup=1, depends_on=["close"])
     def scaled(bars, inputs):
         assert (inputs["close"] == bars["close"] * 2).all()
         return inputs["close"] * 3
 
-    @library.custom("close", "15m", 2, vectorized=True)
+    @library.series("close", "15m", warmup=2)
     def twice(bars):
         calls.append(bars["symbol"][0])
         return bars["close"] * 2
@@ -83,7 +83,7 @@ def test_gap_and_nonfinite_inputs_restart_windows_and_vector_history():
     def source(bars):
         return None if bars["close"][0] == 4 else bars["close"][0]
 
-    @library.custom("sum", "15m", 2, vectorized=True, depends_on=["source"])
+    @library.series("sum", "15m", warmup=2, depends_on=["source"])
     def running(bars, inputs):
         assert inputs["source"].is_finite().all()
         return inputs["source"].cum_sum()
@@ -108,9 +108,9 @@ def test_gap_and_nonfinite_inputs_restart_windows_and_vector_history():
 def test_portfolio_uses_derived_score_and_inherits_builtin_warmup(tmp_path):
     pair = catalog(tmp_path, """
         alphas = AlphaLibrary()
-        @alphas.custom("strength", "15m", 2, depends_on=["m"], vectorized=True)
+        @alphas.custom("strength", "15m", lookback=2, depends_on=["m"])
         def score(bars, inputs):
-            return inputs["m"].rolling_mean(2)
+            return inputs["m"].mean()
 
         alphas.add("m", "momentum", "15m", 2)
         @alphas.custom("unused", "1m", 999, depends_on=["absent"])
@@ -168,9 +168,9 @@ def test_same_derived_spec_with_different_parent_spec_never_shares_cached_values
     library = AlphaLibrary()
     library.add("price", "close", "15m")
 
-    @library.custom("strength", "15m", 1, depends_on=["price"], vectorized=True)
+    @library.custom("strength", "15m", lookback=1, depends_on=["price"])
     def score(bars, inputs):
-        return inputs["price"]
+        return inputs["price"][-1]
 
     strategy = Strategy("test", "Cache", "15m")
     strategy.buy(alphas=["strength"])(lambda ctx: ctx.alpha("strength") > 500)
@@ -187,9 +187,9 @@ def test_process_batch_shares_derived_and_direct_series_and_keeps_order_evidence
         alphas = AlphaLibrary()
         alphas.add("fast", "sma", "15m", 2)
         alphas.add("slow", "sma", "15m", 3)
-        @alphas.custom("spread", "15m", 1, depends_on=["fast", "slow"], vectorized=True)
+        @alphas.custom("spread", "15m", lookback=1, depends_on=["fast", "slow"])
         def spread(bars, inputs):
-            return inputs["fast"] - inputs["slow"]
+            return inputs["fast"][-1] - inputs["slow"][-1]
     """, """
         strategies = StrategyLibrary()
         for key in ("first", "second"):

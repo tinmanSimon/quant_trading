@@ -34,6 +34,25 @@ def _bar_duration(timeframe):
 
 
 @dataclass(frozen=True, slots=True)
+class AdjustmentTiming:
+    """Contract checks for an already validated adjustment. No event schedule is needed."""
+
+    adjustment_json: str
+
+    def output_contract(self, input_contract: DataContract) -> DataContract:
+        _bar_duration(input_contract.timeframe)
+        if input_contract.adjustment_json:
+            raise ProcessingError("Input already has adjustment metadata; double adjustment is prohibited.")
+        if input_contract.source_basis == "vendor_adjusted":
+            raise ProcessingError("Vendor-adjusted source data cannot be adjusted again.")
+        return replace(input_contract, adjustment_json=self.adjustment_json)
+
+    def validate_backtest_calendar(self, bars, *, input_contract, output_contract):
+        if self.output_contract(input_contract) != output_contract:
+            raise ProcessingError("Price adjustment must preserve bar timing and its pinned adjustment metadata.")
+
+
+@dataclass(frozen=True, slots=True)
 class AdjustCorporateActions(BaseProcessor):
     """Backward-adjust US-equity intraday or daily OHLCV to one pinned reference date.
 
@@ -79,19 +98,18 @@ class AdjustCorporateActions(BaseProcessor):
         # evidence fields, preserving saved pipeline identities when reloaded.
         return {"snapshot": self.snapshot.to_dict()}
 
-    def output_contract(self, input_contract: DataContract) -> DataContract:
-        _bar_duration(input_contract.timeframe)
-        if input_contract.adjustment_json:
-            raise ProcessingError("Input already has adjustment metadata; double adjustment is prohibited.")
-        if input_contract.source_basis == "vendor_adjusted":
-            raise ProcessingError("Vendor-adjusted source data cannot be adjusted again.")
+    @property
+    def timing(self) -> AdjustmentTiming:
         metadata = {
             "basis": "split_and_cash_dividend_adjusted", "reference_date": self.snapshot.reference_date.isoformat(),
             "snapshot_checksum": self.snapshot.checksum, "source": self.snapshot.source,
             "methodology": self.snapshot.methodology_version,
             "unsupported_events": "reported_not_adjusted",
         }
-        return replace(input_contract, adjustment_json=json.dumps(metadata, sort_keys=True, separators=(",", ":")))
+        return AdjustmentTiming(json.dumps(metadata, sort_keys=True, separators=(",", ":")))
+
+    def output_contract(self, input_contract: DataContract) -> DataContract:
+        return self.timing.output_contract(input_contract)
 
     def validate_backtest_calendar(self, bars, *, input_contract, output_contract):
         """Adjustment changes units, preserving bar labels and session timing.

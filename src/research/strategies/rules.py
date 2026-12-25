@@ -4,7 +4,7 @@ from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from fractions import Fraction
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import json
 import math
 import operator
@@ -15,7 +15,7 @@ import polars as pl
 
 from ..availability import CloseTimes, _DAY, _indices, execution_readiness, ready_mask
 from ..factors.panel import weighted_score_expr
-from ..factors.registry import FactorRegistry
+from ..factors.registry import FactorExecution, FactorRegistry, _WindowFactor
 from ..progress import report_progress
 from ..profiling import measure
 from .unified import _PRICE_COLUMNS, entry_rules
@@ -260,6 +260,11 @@ def _expression(condition, inputs, clock):
             values[key] = series.clock.align(points, clock, np.nan)
         return values[key]
 
+    return evaluate_expression(condition["tree"], read), available
+
+
+def evaluate_expression(tree, read):
+    """Compare native observations in time order or across one screened universe."""
     def evaluate(node):
         op = node["op"]
         if op == "not":
@@ -277,7 +282,7 @@ def _expression(condition, inputs, clock):
             result &= read(a, i + 1) >= read(b, j + 1)
         return result
 
-    return evaluate(condition["tree"]), available
+    return evaluate(tree)
 
 
 def _eligible_for_rank(row, execution, symbol):
@@ -390,13 +395,102 @@ def _rank(rows, condition):
             start = end
 
 
-class FactorStore:
+class FactorCalculator:
+    """Shared native-bar calculations, independent of order and account clocks."""
+
+    def __init__(self, strategy, *, window_work=None):
+        self.strategy = strategy
+        self.window_work = window_work
+        self.keys = {f["id"]: (f["timeframe"], f["name"], f["version"], f["lookback"],
+                               json.dumps(f["config"], sort_keys=True)) for f in strategy.factors}
+        self.dependencies = {f["id"]: f["depends_on"] for f in strategy.factors if f.get("depends_on")}
+        # A gappy ticker can have thousands of short stretches. Resolve
+        # immutable built-ins once. Custom factories and registry overrides
+        # still receive a fresh calculation for each independent stretch.
+        registry = strategy.factor_registry
+        self._builtins = ({alias: registry._builtin(spec) for alias, spec in strategy.factor_specs.items()}
+                          if type(registry) is FactorRegistry else {})
+        self._resolved = self._builtins.copy()
+
+    @cached_property
+    def execution(self):
+        """Resolve once per graph, never probe callbacks or share user factory state."""
+        registry = self.strategy.factor_registry
+        result = {}
+        for alias, spec in self.strategy.factor_specs.items():
+            builtin = self._builtins.get(alias)
+            calc = builtin or registry.load(spec)
+            info = FactorExecution.describe(calc, self.dependencies.get(alias, ()),
+                                            builtin=builtin is not None, spec=spec)
+            if type(registry) is FactorRegistry and info.kind == "window" and not spec.config:
+                # The default registry's strict wrapper has no per-ticker state.
+                self._resolved[alias] = calc
+            result[alias] = info
+        return result
+
+    def _calculate(self, frame, alias, inputs, required, start=0):
+        spec = self.strategy.factor_specs[alias]
+        calculation = self._resolved.get(alias) or self.strategy.factor_registry.load(spec)
+        series = ({name: pl.Series(name, values[start:start + frame.height]) for name, values in inputs.items()}
+                  if inputs else None)
+        if self.window_work is not None and type(calculation) is _WindowFactor:
+            values = calculation.calculate(frame.clone(), inputs=series, work=self.window_work)
+        elif inputs:
+            values = calculation.calculate(frame.clone(), inputs=series)
+        else:
+            values = calculation.calculate(frame.clone())
+        if (not isinstance(values, pl.Series) or len(values) != frame.height
+                or not (values.dtype.is_numeric() or values.dtype == pl.Null)):
+            raise ValueError(f"{alias} must return one numeric value per input bar.")
+        values = values.cast(pl.Float64).to_numpy()
+        warmup = required - 1
+        if warmup and np.isfinite(values[:warmup]).any():
+            values = values.copy()
+            values[:warmup] = np.nan
+        return values
+
+    def values(self, frame, alias, available, inputs):
+        """Apply warm-up and gap policy to one alpha and its ready dependencies."""
+        required = self.strategy.observations[alias]
+        builtin = self._builtins.get(alias)
+        if builtin is not None and builtin.spec.name in _PRICE_COLUMNS and not inputs:
+            # A direct field has no rolling state. Keep valid observations,
+            # including approved fills, and mask all valuation-only bars.
+            values = frame[builtin.spec.name].cast(pl.Float64).to_numpy()
+            return values if available is None or available.all() else np.where(available, values, np.nan)
+        if inputs:
+            # Input histories are already warm wherever all inputs are finite.
+            required = self.strategy.factor_specs[alias].lookback
+            available = np.ones(frame.height, dtype=bool) if available is None else available.copy()
+            for values in inputs.values():
+                available &= np.isfinite(values)
+            if frame.height < required:
+                return np.full(frame.height, np.nan)
+        if available is None or available.all():
+            return self._calculate(frame, alias, inputs, required)
+        # Restart stateful indicators at every break. A placeholder
+        # for marking a holding must never enter a calculation.
+        edges = np.flatnonzero(np.diff(available, prepend=False, append=False))
+        stretches = edges.reshape(-1, 2)
+        if (builtin is not None and builtin.spec.name == "sma" and not inputs
+                and required > 1 and len(stretches) > 1):
+            from ..analysis.indicators.api import _sma_stretches
+            return _sma_stretches(frame, required, stretches)
+        values = np.full(frame.height, np.nan)
+        for start, end in stretches:
+            if end - start >= required:
+                part = frame.slice(int(start), int(end - start))
+                values[start:end] = self._calculate(part, alias, inputs, required, start)
+        return values
+
+
+class FactorStore(FactorCalculator):
     """Lazy per-symbol factor values and shared native clocks for both rule APIs."""
 
     def __init__(self, strategy, snapshots, *, alpha_cache=None):
         if set(strategy.lookbacks) - snapshots.keys():
             raise ValueError("Missing a required timeframe for unified calculations.")
-        self.strategy = strategy
+        super().__init__(strategy)
         self.snapshots = snapshots
         self.execution = snapshots[strategy.execution_timeframe]
         self.symbols = sorted(self.execution.frames)
@@ -418,15 +512,6 @@ class FactorStore:
                 else:
                     shared[key].shared = True
                 self.clocks[symbol, tf] = shared[key]
-        self.keys = {f["id"]: (f["timeframe"], f["name"], f["version"], f["lookback"],
-                               json.dumps(f["config"], sort_keys=True)) for f in strategy.factors}
-        self.dependencies = {f["id"]: f["depends_on"] for f in strategy.factors if f.get("depends_on")}
-        # A gappy ticker can have thousands of short stretches. Resolve
-        # immutable built-ins once. Custom factories and registry overrides
-        # still receive a fresh calculation for each independent stretch.
-        registry = strategy.factor_registry
-        self._builtins = ({alias: registry._builtin(spec) for alias, spec in strategy.factor_specs.items()}
-                          if type(registry) is FactorRegistry else {})
         self.cache = {s: {} for s in self.symbols}
         self.alpha_cache = alpha_cache
         self.readiness = execution_readiness(snapshots, strategy.lookbacks, strategy.execution_timeframe,
@@ -473,57 +558,6 @@ class FactorStore:
             return {**dict.fromkeys(self.keys), "__closed_at": {}, "__selected": None}
         return None
 
-    def _calculate(self, frame, alias, inputs, required, start=0):
-        spec = self.strategy.factor_specs[alias]
-        calculation = self._builtins.get(alias) or self.strategy.factor_registry.load(spec)
-        if inputs:
-            series = {name: pl.Series(name, values[start:start + frame.height]) for name, values in inputs.items()}
-            values = calculation.calculate(frame.clone(), inputs=series)
-        else:
-            values = calculation.calculate(frame.clone())
-        if (not isinstance(values, pl.Series) or len(values) != frame.height
-                or not (values.dtype.is_numeric() or values.dtype == pl.Null)):
-            raise ValueError(f"{alias} must return one numeric value per input bar.")
-        values = values.cast(pl.Float64).to_numpy()
-        warmup = required - 1
-        if warmup and np.isfinite(values[:warmup]).any():
-            values = values.copy()
-            values[:warmup] = np.nan
-        return values
-
-    def _values(self, frame, alias, available, inputs):
-        required = self.strategy.observations[alias]
-        builtin = self._builtins.get(alias)
-        if builtin is not None and builtin.spec.name in _PRICE_COLUMNS and not inputs:
-            # A direct field has no rolling state. Keep valid observations,
-            # including approved fills, and mask all valuation-only bars.
-            values = frame[builtin.spec.name].cast(pl.Float64).to_numpy()
-            return values if available is None or available.all() else np.where(available, values, np.nan)
-        if inputs:
-            # Input histories are already warm wherever all inputs are finite.
-            required = self.strategy.factor_specs[alias].lookback
-            available = np.ones(frame.height, dtype=bool) if available is None else available.copy()
-            for values in inputs.values():
-                available &= np.isfinite(values)
-            if frame.height < required:
-                return np.full(frame.height, np.nan)
-        if available is None or available.all():
-            return self._calculate(frame, alias, inputs, required)
-        # Restart stateful indicators at every break. A placeholder
-        # for marking a holding must never enter a calculation.
-        edges = np.flatnonzero(np.diff(available, prepend=False, append=False))
-        stretches = edges.reshape(-1, 2)
-        if (builtin is not None and builtin.spec.name == "sma" and not inputs
-                and required > 1 and len(stretches) > 1):
-            from ..analysis.indicators.api import _sma_stretches
-            return _sma_stretches(frame, required, stretches)
-        values = np.full(frame.height, np.nan)
-        for start, end in stretches:
-            if end - start >= required:
-                part = frame.slice(int(start), int(end - start))
-                values[start:end] = self._calculate(part, alias, inputs, required, start)
-        return values
-
     def factor(self, symbol, alias):
         key = self.keys[alias]
         cache = self.cache[symbol]
@@ -536,10 +570,10 @@ class FactorStore:
             inputs = {name: self.factor(symbol, name).values for name in self.dependencies.get(alias, ())}
             with measure("alphas"):
                 if self.alpha_cache is None:
-                    values = self._values(frame, alias, available, inputs)
+                    values = self.values(frame, alias, available, inputs)
                 else:
                     values = self.alpha_cache.values(
-                        symbol, alias, frame.height, lambda: self._values(frame, alias, available, inputs))
+                        symbol, alias, frame.height, lambda: self.values(frame, alias, available, inputs))
             observed = getattr(feed, "observed", {}).get(symbol)
             cache[key] = _Series(self.clocks[symbol, key[0]], values, observed)
         return cache[key]

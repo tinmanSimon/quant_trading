@@ -91,9 +91,9 @@ def test_same_alias_with_different_calculation_and_distinct_upstream_alphas(app,
     pair = catalog(tmp_path, """
         alphas = AlphaLibrary()
         alphas.add("p", "close", "15m")
-        @alphas.custom("derived", "15m", 1, depends_on=["p"], vectorized=True)
+        @alphas.custom("derived", "15m", lookback=1, depends_on=["p"])
         def derived(bars, inputs):
-            return inputs["p"]
+            return inputs["p"][-1]
     """, """
         from research import Alpha
         strategy = Strategy("test", timeframe="15m")

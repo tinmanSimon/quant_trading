@@ -173,10 +173,10 @@ def test_conditions_use_derived_alphas_without_turning_missing_values_into_buys(
         import polars as pl
         alphas = AlphaLibrary()
         alphas.add("p", "close", "15m")
-        @alphas.custom("mean", "15m", 2, depends_on=["p"], vectorized=True)
+        @alphas.custom("mean", "15m", lookback=2, depends_on=["p"])
         def mean(bars, inputs):
-            return inputs["p"].rolling_mean(2)
-        @alphas.custom("missing", "15m", 1, vectorized=True)
+            return inputs["p"].mean()
+        @alphas.series("missing", "15m", warmup=1)
         def missing(bars):
             return pl.Series([None] * len(bars))
     """, """

@@ -113,7 +113,21 @@ def select(connection, query: DataQuery) -> list[StoredDataset]:
                 for text, active, pipeline_id in rows]
 
 
-def _snapshot_rows(connection, predicate, values):
+def screen_series(connection, query, symbols, verification):
+    """Select just the requested universe for the screen's initial bounds."""
+    conditions, values = _filters(query)
+    column = "upper(symbol)" if query.provider == "yahoo" else "symbol"
+    conditions.append(f"{column} IN (SELECT unnest(?))")
+    rows = connection.execute(
+        "SELECT dataset_id, metadata_json, active, pipeline_id FROM datasets WHERE "
+        + " AND ".join(conditions), [*values, tuple(symbols)],
+    ).fetchall()
+    verification.begin_batch()
+    items = (verification.decode(connection, *row) for row in rows)
+    return [item for item in items if item.request.symbol in symbols]
+
+
+def _snapshot_rows(connection, predicate, values, verification=None):
     # Check the indexing fields before grouping by decoded metadata. A damaged
     # row must not redirect a selection or a parent lookup to another revision.
     rows = connection.execute(
@@ -121,9 +135,12 @@ def _snapshot_rows(connection, predicate, values):
         "last_timestamp, relative_path, metadata_json, active, pipeline_id FROM datasets WHERE "
         + predicate + " ORDER BY symbol, first_timestamp, dataset_id", values,
     ).fetchall()
+    if verification is not None:
+        verification.begin_batch()
     items = []
     for key, layer, dataset, provider, symbol, tf, first, last, path, text, active, pipeline_id in rows:
-        item = decode(connection, text, active=active, pipeline_id=pipeline_id)
+        item = (verification.decode(connection, key, text, active, pipeline_id)
+                if verification is not None else decode(connection, text, active=active, pipeline_id=pipeline_id))
         request = item.request
         if provider == "yahoo":
             symbol = symbol.upper()
@@ -135,22 +152,32 @@ def _snapshot_rows(connection, predicate, values):
     return items
 
 
-def snapshot_sources(connection, query: DataQuery, symbols: tuple[str, ...]):
-    """Select one batch of normalized symbols and their exact, possibly historical, inputs."""
-    conditions, values = _filters(query)
-    column = "upper(symbol)" if query.provider == "yahoo" else "symbol"
-    conditions.append(f"{column} IN (SELECT unnest(?))")
-    values.append(symbols)
-    selected = _snapshot_rows(connection, " AND ".join(conditions), values)
+def _with_parents(connection, selected, verification=None):
     parent_ids = {key for item in selected for key in item.parent_ids}
     parents = {}
     if parent_ids:
-        rows = _snapshot_rows(connection, "dataset_id IN (SELECT unnest(?))", [list(parent_ids)])
+        rows = _snapshot_rows(connection, "dataset_id IN (SELECT unnest(?))", [list(parent_ids)], verification)
         parents = {item.dataset_id: item for item in rows}
         missing = parent_ids - parents.keys()
         if missing:
             raise DatasetNotFoundError(f"Dataset {min(missing)!r} was not found.")
     return selected, parents
+
+
+def snapshot_sources(connection, query: DataQuery, symbols: tuple[str, ...], *, verification=None):
+    """Select one batch of normalized symbols and their exact, possibly historical, inputs."""
+    conditions, values = _filters(query)
+    column = "upper(symbol)" if query.provider == "yahoo" else "symbol"
+    conditions.append(f"{column} IN (SELECT unnest(?))")
+    values.append(symbols)
+    selected = _snapshot_rows(connection, " AND ".join(conditions), values, verification)
+    return _with_parents(connection, selected, verification)
+
+
+def pinned_sources(connection, dataset_ids, *, verification=None):
+    """Batch exact IDs, including revisions a later ingestion retired."""
+    selected = _snapshot_rows(connection, "dataset_id IN (SELECT unnest(?))", [dataset_ids], verification)
+    return _with_parents(connection, selected, verification)
 
 
 def insert(connection, item: StoredDataset) -> None:

@@ -56,14 +56,45 @@ Use stable, unique IDs. Built-ins include `open`, `high`, `low`, `close`,
 `wilder_rsi`, `average_volume`, `breakout` and `breakdown`. Add a description
 with `description="..."` and version calculations with `version="2"`.
 
-A custom window receives exactly the declared number of completed OHLCV bars
-as a Polars DataFrame, oldest first. Return a number or `None` for unavailable
-values. Signal callbacks with incomplete or nonfinite inputs are skipped.
-Large rolling calculations can opt into `@alphas.custom(..., vectorized=True)`.
-This passes the **entire** ticker frame and requires one numeric Polars Series
-of the same length. Ensure a value never uses subsequent rows. Test on a short
-prefix and confirm that appending future bars preserves all earlier outputs.
-The framework cannot enforce causality inside arbitrary Python code.
+### Strict custom windows
+
+Declare the window **once** in `@alphas.custom`. For each result, `bars`
+contains exactly that many completed rows for one ticker, oldest first.
+Use ordinary Polars operations such as `.mean()` and `.max()`. Return a
+number, a boolean (converted to 0 or 1), or `None` for an unavailable result.
+For example, the following function sees three closes at a time.
+
+```python
+@alphas.custom("three_day_mean", "1d", lookback=3)
+def three_day_mean(bars):
+    return bars["close"].mean()
+```
+
+| Closes in the current window | Output |
+|---|---:|
+| 10, 20 | Warming up |
+| 10, 20, 30 | 20 |
+| 20, 30, 40 | 30 |
+| 30, 40, 50 | 40 |
+
+An unfilled gap breaks the window. Under [valid stretches](#trading-during-valid-stretches)
+the first result after the gap needs three fresh closes. A rule requiring
+two consecutive results needs four. Signal callbacks with incomplete or
+nonfinite inputs are skipped.
+
+The engine can evaluate many windows together for simple expressions on
+numeric columns. These include index reads such as `[-1]` and `[0]`, basic
+arithmetic, and `.mean()`, `.min()`, `.max()`, `.sum()`, `.median()`, `.var()`
+and `.std()`. Other functions, including Python loops and conditionals, run
+once per complete window. Both paths use the same historical boundary.
+Backtesting and screening give strict windows contiguous inputs. This keeps
+the order of floating-point sums independent of the physical chunks left
+by reading a file or appending bars. Older fragmented inputs could differ
+by a few steps in the last binary digits of a mean.
+Keep the function deterministic and use only its arguments for market data.
+Python can still read external files and mutable global variables.
+See the [benchmark and equivalence checks](backtest_benchmark_results.md#strict-custom-alpha-windows)
+for the example calculations.
 
 ### Reuse other alphas
 
@@ -76,9 +107,9 @@ the library above to compare a new fast average with the existing slow one.
 alphas.add("fast", "sma", "15m", 10)
 
 
-@alphas.custom("spread", "15m", 1, vectorized=True, depends_on=["fast", "average"])
+@alphas.custom("spread", "15m", lookback=1, depends_on=["fast", "average"])
 def spread(bars, inputs):
-    return inputs["fast"] / inputs["average"] - 1
+    return (inputs["fast"] / inputs["average"] - 1)[-1]
 
 
 @alphas.custom("spread_change", "15m", 2, depends_on=["spread"])
@@ -95,15 +126,48 @@ The **Alphas** preview shows direct dependencies under **Depends on**.
 The lookback counts consecutive rows **after all inputs are ready**. Here,
 `spread` first becomes available on bar 20 and `spread_change` on bar 21.
 A rule requesting two observations of `spread_change` needs 22 bars. Missing
-or nonfinite inputs break the derived history. Window callbacks receive exactly
-their declared number of valid rows. Vectorized callbacks run once per
-uninterrupted stretch and return a numeric Series of the same length.
+or nonfinite inputs break the derived history. A two-row window receives
+exactly two rows of `bars` and two values of every input, even if an upstream
+moving average needed much more history to produce those values.
 
 All inputs of a derived alpha must use its timeframe. Combine different
 timeframes in a strategy rule so each series uses its own completed-bar clock.
 You can declare alphas in any order. When selecting a strategy, the engine
 checks the required references for missing IDs and circular dependencies.
 Existing custom alphas without dependencies still take just `bars`.
+
+### Full series and migration
+
+Use `@alphas.series` for a calculation that needs history beyond any fixed
+window. The keyword-only `warmup` sets the number of ready rows needed for
+the first usable result. The function receives an entire uninterrupted
+stretch and must return a numeric Polars Series of the same length.
+
+```python
+@alphas.series("running_volume", "1d", warmup=1)
+def running_volume(bars):
+    return bars["volume"].cum_sum()
+```
+
+For volumes 10, 20, 30, a series with `warmup=2` and `.cum_sum()` yields
+`[None, 30, 60]`. A custom window with `lookback=2` and `.sum()` yields
+`[None, 30, 50]`. Gaps and invalid dependencies restart both calculations.
+Series functions can see future rows within the stretch. Check that appending
+future bars leaves all earlier results unchanged. A whole-series mean or
+negative shift can leak future prices.
+
+| Existing declaration | Migration |
+|---|---|
+| `alphas.add(...)` built-in | Keep the existing declaration. |
+| `@alphas.custom(..., lookback=N)` or explicit `vectorized=False` | Keep the function. The false flag can be removed. |
+| `@alphas.custom(..., N, vectorized=True)` returning a Series | Use `@alphas.series(..., warmup=N)` with the same body to preserve full-series behavior. |
+| A fixed-window calculation returning `.rolling_mean(N)` | Use `@alphas.custom(..., lookback=N)` and return `.mean()` for a strict window. |
+
+The old `vectorized=True` alpha flag raises a migration error when loading
+the file. Keep IDs, dependencies, descriptions and versions when porting an
+unchanged formula. Check results when converting a rolling accumulator to
+independent windows because floating-point rounding can differ. The
+`@strategy.filter(..., vectorized=True)` option still works for ticker screens.
 
 ## Express market rules directly
 
@@ -435,7 +499,7 @@ validation, other programs and temporary allocations inside custom code.
 Worker limits cannot prevent every possible allocation spike.
 
 **Share indicator calculations** is on by default for signal and portfolio
-rule graphs. This includes built-ins, custom window callbacks and vectorized
+rule graphs. This includes built-ins, custom windows and full-series
 alphas. Each shared series is computed on first use for a ticker, timeframe,
 implementation, version, parameters and exact history window. Different
 aliases can share the same series. Gap resets and warm-up rules still apply.

@@ -1,6 +1,7 @@
 # Backtest performance
 
-See the [V2.4 ledger comparison](backtest_benchmark_results.md#v24-ledger-performance),
+See the [custom alpha comparison](backtest_benchmark_results.md#strict-custom-alpha-windows),
+[V2.4 ledger comparison](backtest_benchmark_results.md#v24-ledger-performance),
 [V2.3 native comparison](backtest_benchmark_results.md#v23-native-account-execution),
 [V2.2 Standard comparison](backtest_benchmark_results.md#v22-standard-order-reporting),
 [V2.1 market snapshots](backtest_benchmark_results.md#v21-market-snapshots)
@@ -445,3 +446,53 @@ above with the V2.3 build and reuse directories as the two references.
 Keep Auto enabled in both checkouts. Check for 144 native accounts, no
 fallbacks, 720 matching Parquet checksums and the final verification line.
 Run any `--profile` cases separately from these timed comparisons.
+
+## Benchmarking strict custom windows
+
+The standard 144-account grid reads built-in SMAs. Use
+[benchmark_custom_alphas.py](../scripts/benchmark_custom_alphas.py) to time
+the example library's two custom alphas as well. The three accounts screen
+on the ten-day mean range above 0%, 2% or 4%, enter when the intraday SMA
+spread crosses above zero, and sell below zero or at the holding limit.
+The benchmark reuses the source run's market settings, requests the first
+200 symbols by default, and writes separate Standard reports.
+
+Point `BASE` at a saved pre-migration checkout containing both `src/` and
+`examples/`. Set `SOURCE_RUN` as [above](#reproducing-the-benchmark). The
+following Bash example requests the full 5,304-symbol universe and compares
+both fresh and cached runs. Each path printed in the JSON identifies a
+verified local report. The verification runs outside the backtest timer.
+
+```bash
+output=$(mktemp -d)
+alpha_bench=scripts/benchmark_custom_alphas.py
+prior="$BASE/examples/alphas.py"
+args=(--source-run "$SOURCE_RUN" --start 2026-09-01 --end 2026-12-01
+      --workers 3 --limit 5304)
+for pass in build hit
+do
+  PYTHONPATH="$BASE/src" ./venv/bin/python "$alpha_bench" "${args[@]}" \
+    --alphas "$prior" --output-dir "$output/before" > "$output/$pass.json" || break
+  ref=$(./venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1]))["path"])' "$output/$pass.json")
+  PYTHONPATH=src ./venv/bin/python "$alpha_bench" "${args[@]}" \
+    --output-dir "$output/after" --check "$ref" --reference-alphas "$prior" || break
+done
+```
+
+For the built-in grid, run each revision's own `scripts/benchmark_backtest.py`
+with `--case standard --accounts 144` and separate output directories.
+The old and new example libraries have different source hashes. Keep
+the standard verifier strict for ordinary comparisons. For this migration,
+use the following command on each pair of saved report directories.
+
+```bash
+PYTHONPATH=src ./venv/bin/python scripts/benchmark_custom_alphas.py \
+  --check "$BEFORE_REPORT" --reference-alphas "$BASE/examples/alphas.py" \
+  --candidate "$AFTER_REPORT"
+```
+
+This checks each report's alpha digest against the supplied source before
+excluding that single digest from the strategy comparison. It retains the
+strategy file hash and compares market inputs, eligibility, timing rules,
+results, rankings, all five ledgers, signal evidence, Float64 bits and
+Parquet checksums. No saved report is edited.

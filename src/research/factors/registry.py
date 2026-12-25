@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+import json
 from numbers import Real
 
 import numpy as np
 import polars as pl
 
 from .models import FactorSpec, json_config, finite_number
+from .windows import batch_threshold, batch_windows, window_plan
 
 
 @dataclass(frozen=True)
@@ -128,14 +130,42 @@ class _PriceFactor:
         return frame.select(value.cast(pl.Float64).alias(name)).to_series()
 
 
+@dataclass
+class WindowWork:
+    """Per-invocation counts of ready windows, including null callback results."""
+
+    adaptive: bool
+    batched: int = 0
+    individual: int = 0
+
+
 class _WindowFactor:
     """Only hand a custom calculation its declared completed history window."""
 
-    def __init__(self, spec, callback):
-        self.spec, self.callback = spec, callback
+    def __init__(self, spec, callback, plan=None, batch_from=None):
+        self.spec, self.callback, self.plan = spec, callback, plan
+        self.batch_from = batch_from if not spec.config else None
 
-    def calculate(self, frame, *, inputs=None):
+    def calculate(self, frame, *, inputs=None, work=None):
+        # A Polars reduction can add partial sums in a different order for
+        # each physical chunk. Filtering a feed and appending a cached tail
+        # can give identical rows different chunks. Give both the batch and
+        # scalar paths one contiguous source for each declared window.
+        frame = frame.rechunk()
+        if inputs and any(value.n_chunks() > 1 for value in inputs.values()):
+            inputs = {key: value.rechunk() for key, value in inputs.items()}
         n = self.spec.lookback
+        ready = max(0, frame.height - n + 1)
+        if (self.plan is not None and self.batch_from is not None and ready
+                and (work is None or not work.adaptive or ready >= self.batch_from)
+                and self.callback.__code__.co_argcount == 1 + bool(inputs)):
+            result = batch_windows(self.plan, frame, inputs, n, self.spec.name)
+            if result is not None:
+                if work is not None:
+                    work.batched += ready
+                return result
+        if work is not None:
+            work.individual += ready
         values = [None] * min(frame.height, n - 1)
         for i in range(n, frame.height + 1):
             window = frame.slice(i - n, n).clone()
@@ -147,6 +177,30 @@ class _WindowFactor:
                 raise ValueError(f"{self.spec.name} must return a numeric value, boolean or None.")
             values.append(None if result is None else float(result))
         return pl.Series(self.spec.name, values, dtype=pl.Float64)
+
+
+@dataclass(frozen=True)
+class FactorExecution:
+    """History and execution constraints of a resolved calculation."""
+
+    kind: str
+    dependencies: tuple[str, ...]
+    batch_from: int | None = None
+
+    @classmethod
+    def describe(cls, calculation, dependencies, *, builtin, spec):
+        inputs = tuple(dependencies)
+        # A custom registry can return a built-in with a different period.
+        # Only the standard factory guarantees the declared native recurrence.
+        if builtin:
+            carries = (spec.name in {"wilder_rsi", "rsi", "average_volume", "red_bar_high_percentage"}
+                       or (spec.name in {"sma", "sma_distance"} and spec.lookback > 1))
+            return cls("stateful" if carries else "native", inputs)
+        if type(calculation) is _WindowFactor and calculation.spec == spec:
+            return cls("window", inputs, calculation.batch_from)
+        # warmup alone does not bound the history visible to a series.
+        bounded = getattr(calculation, "window_bounded", False) is True
+        return cls("bounded" if bounded else "series", inputs)
 
 
 class FactorRegistry(_Registry):
@@ -198,7 +252,9 @@ class FactorRegistry(_Registry):
         """Register a scalar callback(window, **config). Booleans map to 0/1."""
         if not callable(callback):
             raise TypeError("Window factor callback must be callable.")
-        self.register(name, version, lambda spec: _WindowFactor(spec, callback), **metadata)
+        plan = window_plan(callback)
+        threshold = batch_threshold(plan)
+        self.register(name, version, lambda spec: _WindowFactor(spec, callback, plan, threshold), **metadata)
 
     def resolve(self, spec):
         """Return the effective specification with all parameter defaults materialized."""
@@ -215,3 +271,19 @@ class FactorRegistry(_Registry):
         if not callable(getattr(result, "calculate", None)):
             raise TypeError("Factor factory must return an object with calculate(frame).")
         return result
+
+
+def factor_key(graph, factor):
+    """In-process identity before binding upstream inputs and a particular feed.
+
+    Both screen checkpoints and account caches must also identify the
+    implementations behind the named dependencies, including relative helpers.
+    """
+    registry = graph.factor_registry
+    alias = factor["id"]
+    spec = graph.factor_specs[alias]
+    # Subclasses may override load(), even for an otherwise built-in factor.
+    implementation = (registry.calculation_identity(spec) if type(registry) is FactorRegistry
+                      else id(registry))
+    return (factor["timeframe"], type(registry), implementation,
+            json.dumps(spec.to_dict(), sort_keys=True), graph.observations[alias])

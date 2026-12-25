@@ -7,9 +7,8 @@ from math import lcm
 import re
 from zoneinfo import ZoneInfo
 
-import exchange_calendars as xcals
-
 from research.analysis.core.input import bar_available_at
+from research.instruments import xnys_schedule
 
 
 _NEW_YORK = ZoneInfo("America/New_York")
@@ -23,7 +22,7 @@ def interval_size(timeframe):
 
 @lru_cache(maxsize=128)
 def _sessions(year):
-    schedule = xcals.get_calendar("XNYS", start=f"{year}-01-01", end=f"{year}-12-31").schedule
+    schedule = xnys_schedule(year)
     return {day.date(): (opened.to_pydatetime().astimezone(UTC), closed.to_pydatetime().astimezone(UTC))
             for day, opened, closed in zip(schedule.index, schedule["open"], schedule["close"])}
 

@@ -5,6 +5,15 @@ runs/
 /secrete_analysis/
 *.csv
 !/docs/backtest_benchmarks.csv
+!/docs/screening_benchmark.csv
+!/docs/screening_v22_benchmark.csv
+!/docs/screening_v22_reads.csv
+!/docs/screening_v23_benchmark.csv
+!/docs/screening_v23_verification.csv
+!/docs/screening_v23_reads.csv
+!/docs/screening_v3_benchmark.csv
+!/docs/screening_v4_benchmark.csv
+!/docs/screening_v4_steady.csv
 *.parquet
 *.db
 *.sqlite

@@ -9,10 +9,16 @@ def bind_simulation(simulator, active):
     st.session_state["simulation-scope"] = simulator, active.run_id if active else None
 
 
-def refresh_if_changed():
+def refresh_if_changed(*, clock=None):
     """A fragment in another tab may still hold a chart or an outside research job."""
     scope = st.session_state.get("simulation-scope")
-    if scope and scope[0].active_id() != scope[1]:
+    if not scope:
+        return
+    if clock is not None:
+        active = scope[0].active()
+        if active is None or (active.run_id, active.now) != (scope[1], clock):
+            st.rerun()
+    elif scope[0].active_id() != scope[1]:
         st.rerun()
 
 

@@ -13,10 +13,15 @@ def _stamp(path):
         return None
 
 
+def catalog_revision(research):
+    """Cheap dashboard scheduling hint. Source validation happens at execution."""
+    path = research.pipeline.store.catalog_path
+    return str(path), _stamp(path), _stamp(path.with_suffix(path.suffix + '.wal'))
+
+
 def local_datasets(research, layer, state):
     """UI discovery cache only; every backtest still does fresh preflight."""
-    path = research.pipeline.store.catalog_path
-    identity = (str(path), layer, _stamp(path), _stamp(path.with_suffix(path.suffix + '.wal')))
+    identity = (layer, catalog_revision(research))
     cached = state.get('backtest-catalog-cache')
     if cached is None or cached[0] != identity:
         items = research.pipeline.list_datasets(DataQuery(layer=layer))

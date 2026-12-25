@@ -180,7 +180,7 @@ def test_custom_window_and_vectorized_calculations_resolve_in_one_program(tmp_pa
             assert window.height == 2
             return window["close"][-1] - window["close"][0]
 
-        @alphas.custom("change", "15m", 2, vectorized=True)
+        @alphas.series("change", "15m", warmup=2)
         def change(frame):
             return frame["close"].diff()
     """, """

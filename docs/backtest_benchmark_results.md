@@ -1,5 +1,101 @@
 # Backtest benchmarks
 
+## Strict custom alpha windows
+
+The [new custom alpha API](factor_backtesting.md#strict-custom-windows)
+uses `lookback` as a hard boundary. The engine batches supported calculations
+over independent windows. Full-history calculations use `@alphas.series`
+with an explicit warm-up.
+
+The cached custom backtest took **11.0% less time** on the final run.
+All compared ledgers were identical.
+
+| Three months, Standard | Before | After | Wall time change |
+|---|---:|---:|---:|
+| 3 custom strategies, building feeds | 94.02 s | 82.61 s | −12.1% |
+| 3 custom strategies, reusing feeds | 18.00 s | 16.03 s | −11.0% |
+| 144 built-in SMA strategies, building feeds | 128.34 s | 118.75 s | −7.5% |
+| 144 built-in SMA strategies, reusing feeds | 54.31 s | 52.73 s | −2.9% |
+
+These are individual wall-time observations of `Research.backtest`, including
+market validation and report writing. An earlier verification pass before
+the final one-row projection and source validation refinements took 131.15 s
+and 56.59 s for the SMA grid, and 91.55 s and 16.72 s for the custom cases.
+Validation alone varied by 10.36 s between the two fresh SMA runs. The SMA
+grid serves as a correctness control. Its timing varies more than the
+observed gain and it does not exercise the custom calculations. See the
+[timings and output digests](custom_alpha_benchmark.json).
+
+### What was compared
+
+Both experiments used the 5,304 requested symbols from the V2.4 source
+run, adjusted Massive 1d and 15m data from 1 September through 30 November
+2026 UTC, Standard reports, three workers, 20 slots, fractional shares
+and zero trading costs. The comparison used local snapshots of the code
+before and after migration. Each timed case used a fresh interpreter, with
+checkpoint recovery off and alpha and signal sharing on. Building starts
+with an empty output directory. Reusing means both feed caches reported hits.
+
+- **Three custom strategies** use both calculations from
+  [examples/alphas.py](../examples/alphas.py). Each requires a ten-day
+  mean range above its threshold (0%, 2% or 4%) and a 15-minute SMA spread
+  crossing above zero. The shorter history requirements admitted 5,293
+  symbols. Each report contained 278,921 orders, 11,113 fills and 267,808
+  rejections.
+- **144 built-in SMA strategies** use the existing V2.4 grid as a regression
+  check. None of its trades depend on the custom formulas. All 144 accounts
+  used the native engine, with 5,200 eligible symbols, 10,894,199 orders,
+  1,396,751 fills and 9,497,448 rejections.
+
+### Equivalence
+
+Both the fresh and cached comparisons matched all five saved tables per
+account byte for byte, **15 files** for the custom strategies and **720
+files** for the SMA grid. The verifier checked the original and migrated
+alpha source digests separately. It then compared the remaining strategy
+definitions, market input revisions, coverage, metrics, timing and sizing
+settings, rankings, rejection reasons, exact strings, Float64 bits and
+retained signal evidence. Run IDs, source hashes and timing diagnostics
+can differ. See the [reproduction commands](backtest_performance.md#benchmarking-strict-custom-windows).
+
+### Direct comparison of alpha values
+
+The two versions also produced byte-identical Float64 arrays across all
+**8,915,310** sample positions, including warm-up and gap markers. This
+check used all 5,294 symbols in each custom market snapshot, before joint
+entry eligibility. Times below are medians of three single-process passes
+after a warm-up. Each pass evaluated the factor across the same captured
+frames and availability masks, with both upstream SMAs already calculated.
+
+| Calculation | Sample positions | Finite outputs | Before | After |
+|---|---:|---:|---:|---:|
+| Daily `mean_range` | 373,934 | 283,910 | 1.444 s | 0.385 s |
+| Intraday `sma_spread_15m` | 8,541,376 | 4,322,485 | 0.633 s | 0.726 s |
+
+The daily calculation was **3.75× faster** than its old per-window loop.
+The spread already used a full-series operation. Enforcing the one-row
+expression cost about 0.09 s extra across all symbols. These component
+times exclude market loading, signal generation, fills and reporting.
+
+### Why the window calculation is batched
+
+Replacing `.mean()` with a rolling accumulator can keep rounding errors
+from an expired price. Instead the optimizer recognizes simple expressions
+in the callback's source, checks them against the loaded function and uses
+Polars to reduce independent windows in bounded batches. This computes
+more arithmetic than an incremental mean, but preserves the scalar formula
+and avoids a Python call per bar. The temporary block holds at most 262,144
+numeric values. A single-row projection can return Polars buffers directly.
+
+The implementation falls back to the original Python window loop for
+unsupported syntax, unavailable source, nulls, multiple chunks, non-Float64
+columns and combinations whose numerical semantics can
+differ. For example, sums of 128 or more observations use the scalar
+calculation. [Optimizer tests](../tests/test_window_optimizer.py) exercise
+cancellation, negative zero, chunk boundaries, invalid indexing and Python
+exceptions. [Window tests](../tests/test_custom_alpha_windows.py) cover
+future and expired prices, dependencies, gaps, warm-up and both examples.
+
 ## V2.4 ledger performance
 
 The cached Standard run fell from **62.31 s to 51.19 s**, saving

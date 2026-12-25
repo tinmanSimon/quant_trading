@@ -28,7 +28,7 @@ def test_stateful_factors_restart_on_real_data_and_custom_windows_do_not_bridge_
     lib = AlphaLibrary()
     lib.add("strength", "wilder_rsi", "15m", 2)
 
-    @lib.custom("running", "15m", 2, vectorized=True)
+    @lib.series("running", "15m", warmup=2)
     def running(frame):
         return frame["close"].cum_sum()
 

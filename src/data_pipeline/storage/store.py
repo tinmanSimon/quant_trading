@@ -26,7 +26,7 @@ from ..processing.contracts import DataContract
 from ..quality import FetchQuality, FetchResult, merge_quality
 from . import catalog
 from .deletion import DeletionPlan, DeletionReport
-from .layout import contained_path, relative_path
+from .layout import contained_files, contained_path, relative_path
 from .locking import store_lock
 from .models import DatasetRef, StoredDataset
 from .recipes import compact_metadata, recipe_session, validate_recipe
@@ -76,6 +76,10 @@ class LocalDataStore:
                 with self.validation_cache.session():
                     yield self
             finally:
+                # Never reuse metadata beyond the lock that selected it.
+                self._read_sessions.revisions = None
+                self._read_sessions.selection = None
+                self._read_sessions.verified = None
                 self._read_sessions.active = False
                 self._read_sessions.connection = None
 
@@ -432,11 +436,24 @@ class LocalDataStore:
                 if not committed:
                     raise
 
+    def _prefetch_pins(self, dataset_ids, *, verification=None):
+        """Prime only immutable metadata for the current batch, never price data."""
+        connection = getattr(self._read_sessions, "connection", None)
+        if connection is not None and dataset_ids:
+            selected, parents = catalog.pinned_sources(connection, dataset_ids, verification=verification)
+            self._read_sessions.revisions = {item.dataset_id: item for item in chain(selected, parents.values())}
+
+    def _metadata(self, connection, dataset_id):
+        revisions = getattr(self._read_sessions, "revisions", None)
+        if revisions and dataset_id in revisions:
+            return revisions[dataset_id]
+        return catalog.get(connection, dataset_id)
+
     def get_metadata(self, dataset_id: str) -> StoredDataset:
         with self._session(create=False) as connection:
             if connection is None:
                 raise DatasetNotFoundError(f"Dataset {dataset_id!r} was not found.")
-            return catalog.get(connection, dataset_id)
+            return self._metadata(connection, dataset_id)
 
     def active_processed_ids(self) -> set[str]:
         """Check saved output availability without loading a full action recipe per ticker."""
@@ -495,6 +512,13 @@ class LocalDataStore:
 
     def list_datasets(self, query: DataQuery | None = None) -> list[StoredDataset]:
         """Without a query, list active datasets in both layers."""
+        selection = getattr(self._read_sessions, "selection", None)
+        if selection and query and query.symbol in selection[1]:
+            # The verified selection starts at the beginning of history.
+            # Only a narrower lower bound for the very same feed can reuse it.
+            if replace(query, symbol=None, start=None) == selection[0]:
+                return [item for item in selection[1][query.symbol][0]
+                        if query.start is None or item.last_timestamp >= query.start]
         with self._session(create=False) as connection:
             if connection is None:
                 return []
@@ -502,8 +526,14 @@ class LocalDataStore:
                 return catalog.select(connection, query)
             return catalog.select(connection, DataQuery()) + catalog.select(connection, DataQuery(layer="processed"))
 
+    def _screen_series(self, query, symbols, verification):
+        with self._session(create=False) as connection:
+            if connection is None:
+                return []
+            return catalog.screen_series(connection, query, symbols, verification)
+
     def verify_snapshot_sources(
-        self, query: DataQuery, symbols: tuple[str, ...],
+        self, query: DataQuery, symbols: tuple[str, ...], *, prefetch: bool = False, verification=None,
     ) -> dict[str, tuple[tuple[StoredDataset, ...], tuple[StoredDataset, ...]]]:
         """Check active revisions and pinned raw inputs without loading their bars.
 
@@ -521,7 +551,7 @@ class LocalDataStore:
                     if connection is None:
                         result.update(dict.fromkeys(batch, ((), ())))
                         continue
-                    selected, parents = catalog.snapshot_sources(connection, query, batch)
+                    selected, parents = catalog.snapshot_sources(connection, query, batch, verification=verification)
                     grouped = {s: [] for s in batch}
                     for item in selected:
                         if ((item.layer == "processed") != bool(item.parent_ids)
@@ -534,11 +564,15 @@ class LocalDataStore:
                         grouped[item.request.symbol].append(item)
                     # Only file I/O runs in worker threads. Keep DuckDB on the
                     # caller's thread and join workers before releasing the lock.
-                    with ThreadPoolExecutor(max_workers=4) as pool:
-                        list(pool.map(self._verified_path, chain(selected, parents.values())))
+                    self._verify_files(chain(selected, parents.values()), prefetch=prefetch, verification=verification)
                     for symbol, items in grouped.items():
                         keys = sorted({key for item in items for key in item.parent_ids})
                         result[symbol] = tuple(items), tuple(parents[key] for key in keys)
+        if prefetch and getattr(self._read_sessions, "active", False):
+            self._read_sessions.revisions = {item.dataset_id: item for pair in result.values()
+                                             for group in pair for item in group}
+            if query.start is None:
+                self._read_sessions.selection = (query, result)
         return {s: result[key] for s, key in normalized.items()}
 
     def read_dataset(self, dataset_id: str) -> pl.DataFrame:
@@ -547,19 +581,92 @@ class LocalDataStore:
         with self._session(create=False) as connection:
             if connection is None:
                 raise DatasetNotFoundError(f"Dataset {dataset_id!r} was not found.")
-            return self._read_verified(catalog.get(connection, dataset_id))
+            return self._read_verified(self._metadata(connection, dataset_id))
 
     def _verified_path(self, item: StoredDataset) -> Path:
-        if item.schema_version != 1:
-            raise DataIntegrityError(f"Unsupported data schema version: {item.schema_version}")
         path = contained_path(self.data_dir, item.relative_path)
         if not path.is_file():
             raise DataIntegrityError(f"Cataloged data file is missing: {path}")
+        self._check_file(item, path)
+        return path
+
+    @staticmethod
+    def _check_file(item, path, *, schema_verified=False):
+        if item.schema_version != 1:
+            raise DataIntegrityError(f"Unsupported data schema version: {item.schema_version}")
         if _checksum(path) != item.checksum_sha256:
             raise DataIntegrityError(f"Checksum mismatch: {path}")
-        if pl.read_parquet_schema(path) != OHLCV_SCHEMA:
+        if not schema_verified and pl.read_parquet_schema(path) != OHLCV_SCHEMA:
             raise DataIntegrityError(f"Stored schema mismatch: {path}")
-        return path
+
+    def _verify_files(self, items, *, prefetch=False, verification=None):
+        """A range read can reuse paths only inside the lock that verified them."""
+        items = tuple(items)
+        if verification is None:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                paths = tuple(pool.map(self._verified_path, items))
+        else:
+            paths = tuple(contained_files(self.data_dir, (i.relative_path for i in items)))
+            self._check_batch(items, paths, verification)
+            verification.record(items)
+        if prefetch and getattr(self._read_sessions, "active", False):
+            self._read_sessions.verified = {
+                item.dataset_id: (item, path) for item, path in zip(items, paths, strict=True)
+            }
+
+    def _check_batch(self, items, paths, verification):
+        """The same checksum certifies the same schema. Always reread the bytes."""
+        def verify(indices):
+            for i in indices:
+                item = items[i]
+                self._check_file(item, paths[i], schema_verified=verification.schema_verified(item))
+
+        # Dispatch a few groups for long feeds. Scheduling a separate task
+        # per small file costs more than reading and hashing it inline.
+        indices = range(len(items))
+        if len(items) >= 4 and sum(i.row_count for i in items) >= 100_000:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(verify, (indices[i::4] for i in range(4))))
+        else:
+            verify(indices)
+
+    def _read_verified_window(self, items, start, end, *, timestamps_only=False, sessions=None):
+        """Materialize [start, end) for exact revisions in the current verified batch.
+
+        Screen boundaries are whole milliseconds. Keep the predicate on the
+        physical column so Parquet can prune row groups. Attribute rows by
+        file, even for multiple output or parent revisions of one symbol.
+        """
+        verified = getattr(self._read_sessions, "verified", None) or {}
+        paths = {}
+        for item in items:
+            if item.last_timestamp < start or item.first_timestamp >= end:
+                continue
+            checked, path = verified.get(item.dataset_id, (None, None))
+            if checked is not item:
+                raise DataIntegrityError("Window requires a current verified revision.")
+            paths[str(path)] = item.dataset_id
+        if not paths:
+            return {}
+        scan = pl.scan_parquet(list(paths), glob=False, hive_partitioning=False, include_file_paths="_file")
+        stamp = pl.col("timestamp")
+        scan = scan.filter((stamp >= pl.lit(start, dtype=OHLCV_SCHEMA["timestamp"]))
+                           & (stamp < pl.lit(end, dtype=OHLCV_SCHEMA["timestamp"])))
+        if sessions is not None:
+            # Alternating open / close instants make odd positions in the
+            # sorted boundary array the inside of a session, including opens.
+            scan = scan.filter(pl.lit(sessions).search_sorted(stamp, side="right") % 2 == 1)
+        if timestamps_only:
+            scan = scan.select("_file", "timestamp")
+        batch = scan.collect()
+        runs = batch["_file"].rle()
+        rows = batch.drop("_file")
+        result = {}
+        offset = 0
+        for count, path in zip(runs.struct.field("len"), runs.struct.field("value"), strict=True):
+            result[paths[path]] = rows.slice(offset, count)
+            offset += count
+        return result
 
     def _read_verified(self, item: StoredDataset) -> pl.DataFrame:
         try:

@@ -12,6 +12,7 @@ from dashboard.pages.runs import _runs_page
 from dashboard.pages.processing import processing_page
 from dashboard.pages.deletion import deletion_page
 from dashboard.pages.analysis import _analysis_page
+from dashboard.pages.screening import monitor_screens, screening_page
 from dashboard.pages.historic_simulation import simulation_page, simulation_sidebar
 from dashboard.state.market_time import bind_market_time
 from dashboard.state.simulation import bind_simulation
@@ -76,10 +77,10 @@ def main():
             st.warning(directories.warning)
         folders.caption(f"Data: {data_path}")
         folders.caption(f"Results: {runs_path}")
-        pages = ["Market data", "Analysis", "Fetch", "Process data", "Backtest", "Historic simulation",
+        pages = ["Market data", "Analysis", "Screening", "Fetch", "Process data", "Backtest", "Historic simulation",
                  "Saved runs", "Delete data"]
         if active:
-            pages = ["Historic simulation", "Market data", "Analysis", "Backtest", "Saved runs"]
+            pages = ["Historic simulation", "Market data", "Analysis", "Screening", "Backtest", "Saved runs"]
             if st.session_state.get("dashboard-page") not in pages:
                 st.session_state["dashboard-page"] = "Historic simulation"
         page = st.radio("Navigate", pages, key="dashboard-page")
@@ -90,7 +91,9 @@ def main():
     if st.session_state.get("store-identity") != identity:
         for key in ("fetch-report", "backtest-run", "backtest-catalog-cache", "backtest-source-identity",
                     "backtest-file-catalog", "backtest-source-fingerprints", "backtest-batch-catalogs",
-                    "market-chart-cache", "_batch_source_catalog", "open-saved-run"):
+                    "market-chart-cache", "_batch_source_catalog", "open-saved-run",
+                    "screen-file-catalog", "screen-result", "screen-cache", "screen-monitor", "screen-stale",
+                    "screen-forget-warning"):
             st.session_state.pop(key, None)
         st.session_state["store-identity"] = identity
     if overlap:
@@ -103,12 +106,14 @@ def main():
         return
     bind_simulation(simulator, active)
     try:
+        if active and (page != "Historic simulation" or "screen-monitor" in st.session_state):
+            research = simulator.research(active)
+        monitor_screens(research, simulator)
         if page == "Historic simulation":
             simulation_page(simulator, active)
             return
-        if active:
-            research = simulator.research(active)
-        {"Market data": _data_page, "Analysis": _analysis_page, "Fetch": _fetch_page, "Process data": processing_page,
+        {"Market data": _data_page, "Analysis": _analysis_page, "Screening": screening_page,
+         "Fetch": _fetch_page, "Process data": processing_page,
          "Backtest": _backtest_page,
          "Saved runs": _runs_page, "Delete data": deletion_page}[page](research)
     except Exception as error:

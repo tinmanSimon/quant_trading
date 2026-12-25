@@ -1,6 +1,7 @@
 """Reproduce the command-line comparison without vendor data or private files."""
 
 from datetime import UTC, datetime
+from hashlib import sha256
 import json
 from pathlib import Path
 import runpy
@@ -69,6 +70,36 @@ def test_standard_verification_checks_provenance_coverage_evidence_and_signed_ze
     reference.manifest["report_mode"] = "research"
     with pytest.raises(ValueError, match="Insufficient reference"):
         verify(reference, candidate)
+
+
+def test_alpha_comparison_accepts_only_the_verified_source_change(tmp_path, monkeypatch):
+    scripts = Path(__file__).parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    compare = runpy.run_path(str(scripts / "benchmark_custom_alphas.py"))["verify_migration"]
+    from research.runs import ResearchRun
+
+    def report(source):
+        run = _standard_run()
+        result = run.results[0]
+        result.metrics["total_pnl"] = 0.
+        result.strategy_spec.update(name="file_strategy", version="1")
+        result.strategy_spec["config"].update(
+            alpha_file="examples/alphas.py", label="test",
+            fingerprints={"examples/alphas.py": sha256(source.read_bytes()).hexdigest(),
+                          "examples/strategies.py": "same"})
+        run.manifest["results"] = [{"files": {"equity": {"sha256": "same"}}}]
+        return ResearchRun("check", "", (result,), pl.DataFrame(), run.manifest, tmp_path)
+
+    old, new = tmp_path / "old.py", tmp_path / "new.py"
+    old.write_text("before")
+    new.write_text("after")
+    left, right = report(old), report(new)
+    compare(left, right, old, new)
+    with pytest.raises(ValueError, match="Unexpected alpha source"):
+        compare(left, right, old, old)
+    right.results[0].strategy_spec["config"]["fingerprints"]["examples/strategies.py"] = "changed"
+    with pytest.raises(AssertionError, match="strategy definitions"):
+        compare(left, right, old, new)
 
 
 def test_command_replays_a_local_universe_and_checks_all_report_modes(tmp_path, benchmark, capsys):

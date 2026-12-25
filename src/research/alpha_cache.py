@@ -2,14 +2,13 @@
 
 from collections import Counter
 from dataclasses import dataclass
-import json
 import os
 from threading import local
 
 import numpy as np
 
 from .errors import ResearchError
-from .factors import FactorRegistry
+from .factors.registry import factor_key
 from .multi_timeframe import _plan_key
 from .signal_cache import SIGNAL_LOCKS, SharedSignals, SignalLayout
 from .strategies import UnifiedStrategy
@@ -21,20 +20,14 @@ def _keys(plan, snapshot, identities):
     if not isinstance(worker, UnifiedStrategy):
         return {}
     windows = snapshot.plans[_plan_key(plan.inputs)].windows
-    registry = worker.factor_registry
     keys = {}
     for factor in worker.factors:
         alias = factor["id"]
         tf = factor["timeframe"]
-        spec = worker.factor_specs[alias]
-        # A custom registry can override load() even for built-in factors.
-        implementation = (registry.calculation_identity(spec) if type(registry) is FactorRegistry
-                          else id(registry))
         # A derived calculation also depends on the identity behind each input
         # name. Intern keys in this batch to keep shared subgraphs compact.
         inputs = tuple((name, keys[name]) for name in factor.get("depends_on", ()))
-        identity = (tf, windows[tf], implementation, type(registry),
-                    json.dumps(spec.to_dict(), sort_keys=True), worker.observations[alias], inputs)
+        identity = (factor_key(worker, factor), windows[tf], inputs)
         keys[alias] = (tf, identities.setdefault(identity, len(identities)))
     return keys
 

@@ -19,7 +19,7 @@ def _advance(app):
     assert app.sidebar.radio(key="dashboard-page").value == current
 
 
-@pytest.mark.parametrize("name, prefix", [("Analysis", "batch"), ("Backtest", "backtest")])
+@pytest.mark.parametrize("name, prefix", [("Analysis", "batch"), ("Screening", "screen"), ("Backtest", "backtest")])
 def test_sidebar_advance_unlocks_first_closed_bar_on_current_page(workspace, name, prefix):
     Simulator(workspace).start(start=datetime(2024, 1, 2, 20, 59, 59, tzinfo=UTC),
                                layer="raw", provider="yahoo", tickers=["ABC"])

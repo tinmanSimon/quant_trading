@@ -7,6 +7,7 @@ import sqlite3
 import streamlit as st
 
 from dashboard.components.simulation_results import count_label, growth, history, ledgers, metrics, money
+from dashboard.pages.screening import active_screens
 from dashboard.state.market_time import display_zone, local_stamp, start_instants, timezone_selector
 from dashboard.state.workspace import market_memory
 from data_pipeline import DataQuery
@@ -265,6 +266,7 @@ def _active(simulator, run):
                   help="Cancel open orders and save the account at its last observed prices.")
     _clock(simulator, run)
     metrics(run)
+    active_screens(compact=True)
     trade, portfolio = st.columns([1, 1.35], border=True)
     with trade:
         _ticket(simulator, run)

@@ -5,7 +5,7 @@ Parquet storage, ordered processors, revision history, and a Python/CLI query AP
 Yahoo Finance, Massive (formerly Polygon.io), and Databento are the included vendor adapters.
 
 The `data_pipeline` package also handles batch fetching and per-ticker outcomes.
-The `research` package adds strict local-data preflight,
+The `research` package adds strict local-data preflight, [stock screening](docs/screening.md),
 independent-account backtests, versioned strategies and saved comparisons.
 A local Streamlit dashboard provides dataset navigation and interactive charts.
 
@@ -171,7 +171,7 @@ between EST and EDT automatically. For a repeated start time, choose which
 occurrence you mean. A skipped local time requires another choice.
 
 **Market data**, its indicators and CSV
-exports, **Analysis**, and **Backtest** use only completed bars from the frozen
+exports, **Analysis**, **Screening**, and **Backtest** use only completed bars from the frozen
 selection. An intraday bar's label is its opening time. A daily UTC-midnight
 label becomes readable at that session's close, including XNYS daylight-saving
 changes and early closes. Longer calendar bars open with the first US session
@@ -190,7 +190,11 @@ shows the new local time, fill count, equity and cash.
 In **Market data**, the default date window follows completed bars. When a
 new bar closes, the chart follows the latest candle at your current zoom
 and updates the indicators you last applied. Draft edits wait for **Apply**.
-A manually shortened date range stays fixed. **Analysis** and **Backtest**
+A manually shortened date range stays fixed. In **Screening**, choose
+**Activate screens** to follow the clock in the background. After a restart,
+choose **Resume screens** in the same run to catch up to its current clock.
+The simulation page summarizes matches, entries and exits. Manual runs keep their original
+cutoff until you choose **Refresh screen**. **Analysis** and **Backtest**
 refresh their available inputs. Start a new calculation to use those inputs
 in a report. Existing jobs and saved results keep their original cutoff.
 
@@ -563,6 +567,24 @@ optional causal trend confirmation. A generic copy is tracked under
 scripts and imports edits; script/helper fingerprints invalidate stale results
 while preserving configured instances. Private Python runs with application
 permissions and should come from trusted local authors.
+
+Use **Screening** to check conditions across tickers at completed bars.
+Pair [examples/alphas.py](examples/alphas.py) with
+[examples/screens.py](examples/screens.py), select **Daily uptrend** and choose
+**Run screen**. The page separates matches, nonmatches and unknowns. You can
+[define your own screens](docs/screening.md) using the same alpha files as Backtest.
+Select **Additional screens** to share market data and alpha calculations.
+Choose **Activate screens** to follow new local data or the simulation clock.
+[Active screens](docs/screening.md#active-screens) track changes and show the
+inputs behind each decision. **Resume screens** restores a saved selection
+and rechecks the market data before displaying the results.
+[V4 checkpoints](docs/screening.md#reusing-calculations-after-a-restart) let
+both single and batched screens reuse calculations across restarts and edits.
+[Incremental screening](docs/screening.md#incremental-refreshes-in-v23)
+checks each selected file's checksum and prepares only newly completed
+bars on verified advances. Expand **Screening performance** to see source
+verification time, schema reuse, price rows loaded and alpha calculations.
+See the [V4 comparison with V3](docs/screening.md#v4-benchmarks).
 
 The **Analysis** page runs these same scripts across multiple local tickers,
 without charts. It shows overall metrics, ranked ticker summaries, and individual
@@ -966,7 +988,7 @@ at a time, and reserve later untouched periods for frozen-configuration review.
 No labeled training dataset is required.
 
 Open the local URL printed by Streamlit. The sidebar selects **Market data**,
-**Analysis**, **Fetch**, **Process data**, **Backtest**, **Historic simulation**, **Saved runs**, or
+**Analysis**, **Screening**, **Fetch**, **Process data**, **Backtest**, **Historic simulation**, **Saved runs**, or
 **Delete data**, and the data/results roots. Dataset
 charts have candlesticks, volume, drag/scroll zoom, an overview navigator and reset
 controls. Charts open on the latest 50 bars (or all bars for smaller datasets);
@@ -1264,6 +1286,13 @@ Save your own copies in `private_strategies/alphas/` and
 **Reload files**. A file can generate many alphas or strategies. Only IDs
 needed by the selected strategies contribute data and warm-up requirements.
 Selecting a Python file executes local code. Use only sources you trust.
+
+For a [custom calculation](docs/factor_backtesting.md#strict-custom-windows),
+declare `@alphas.custom("mean", "1d", lookback=20)` and return
+`bars["close"].mean()`. The engine limits the calculation to the latest
+20 completed bars and batches supported expressions automatically. Move old
+`vectorized=True` alphas to [`@alphas.series(..., warmup=N)`](docs/factor_backtesting.md#full-series-and-migration)
+to retain full-series access.
 
 To [reuse other alphas](docs/factor_backtesting.md#reuse-other-alphas), add
 `depends_on=["fast", "slow"]` to `@alphas.custom`. The callback receives
@@ -2385,9 +2414,14 @@ read by active queries, but retaining history uses additional disk space.
 ### Delete local data and reclaim storage
 
 Backtests can keep a separate copy of prepared price and volume data in
-`<runs_dir>/.market-snapshots/`. Deleting market data invalidates reuse
-of affected snapshots. To erase these copies too, remove that cache
-directory in each results root while backtests are idle. Saved results
+`<runs_dir>/.market-snapshots/`. Normal screens can also cache verified feeds in
+`<runs_dir>/screening/.market-snapshots/`. Screening checkpoints and saved
+selections live in `screening/cache.sqlite` under the results root or the
+individual simulation's run directory. Use **Clear cache** for calculations
+and **Forget saved screens** for the saved selection and comparisons.
+Deleting market data invalidates reuse
+of affected snapshots. To erase these copies too, remove those cache
+directories in each results root while backtests and screens are idle. Saved results
 remain separate. See [market snapshot storage](docs/backtest_performance.md#reusing-market-snapshots).
 
 To remove processed outputs across tickers, go to **Delete data → Processed

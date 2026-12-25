@@ -1,0 +1,200 @@
+{
+  "source_run": "12d428aace0b4c06a030cbbc7f8ae5c0",
+  "dates_utc": "2026-09-01 inclusive through 2026-12-01 exclusive",
+  "report_mode": "standard",
+  "settings": "Three workers, 20 slots, fractional shares, no fees or slippage, no checkpoint recovery.",
+  "comparison": "Frozen local source copies. Both workloads ran before migration and on the final implementation. Earlier verification passes preceded the last one-row projection and source validation refinements. Each candidate report matched all reference Parquet files.",
+  "runs": {
+    "built_in_sma": {
+      "build": {
+        "before": {
+          "engine": "b5b343d55121a07531bdcef494d463d51e6e343e647be8da5c1deaed009374ee",
+          "accounts": 144,
+          "requested": 5304,
+          "included": 5200,
+          "wall_s": 128.342933,
+          "planning_s": 1.053858,
+          "validation_s": 84.363433,
+          "execution_s": 40.623074,
+          "publication_s": 2.302569,
+          "orders": 10894199,
+          "fills": 1396751,
+          "rejected": 9497448,
+          "rejected_by_reason": {
+            "no_available_holdings": 9432686,
+            "no_reported_volume": 64762
+          }
+        },
+        "after": {
+          "engine": "dab4135a6626edfa2622b37c4c992a88cf087dfd95229d48c572940c3a659581",
+          "accounts": 144,
+          "requested": 5304,
+          "included": 5200,
+          "wall_s": 118.748654,
+          "planning_s": 1.009329,
+          "validation_s": 76.226023,
+          "execution_s": 39.274151,
+          "publication_s": 2.239151,
+          "orders": 10894199,
+          "fills": 1396751,
+          "rejected": 9497448,
+          "rejected_by_reason": {
+            "no_available_holdings": 9432686,
+            "no_reported_volume": 64762
+          }
+        },
+        "wall_change_percent": -7.476,
+        "matching_parquet_files": 720
+      },
+      "hit": {
+        "before": {
+          "engine": "b5b343d55121a07531bdcef494d463d51e6e343e647be8da5c1deaed009374ee",
+          "accounts": 144,
+          "requested": 5304,
+          "included": 5200,
+          "wall_s": 54.313748,
+          "planning_s": 1.085194,
+          "validation_s": 9.786767,
+          "execution_s": 41.118938,
+          "publication_s": 2.322848,
+          "orders": 10894199,
+          "fills": 1396751,
+          "rejected": 9497448,
+          "rejected_by_reason": {
+            "no_available_holdings": 9432686,
+            "no_reported_volume": 64762
+          }
+        },
+        "after": {
+          "engine": "dab4135a6626edfa2622b37c4c992a88cf087dfd95229d48c572940c3a659581",
+          "accounts": 144,
+          "requested": 5304,
+          "included": 5200,
+          "wall_s": 52.73453,
+          "planning_s": 1.02215,
+          "validation_s": 9.75666,
+          "execution_s": 39.687242,
+          "publication_s": 2.268479,
+          "orders": 10894199,
+          "fills": 1396751,
+          "rejected": 9497448,
+          "rejected_by_reason": {
+            "no_available_holdings": 9432686,
+            "no_reported_volume": 64762
+          }
+        },
+        "wall_change_percent": -2.908,
+        "matching_parquet_files": 720
+      }
+    },
+    "custom": {
+      "build": {
+        "before": {
+          "engine": "b5b343d55121a07531bdcef494d463d51e6e343e647be8da5c1deaed009374ee",
+          "accounts": 3,
+          "requested": 5304,
+          "included": 5293,
+          "wall_s": 94.016101,
+          "order_count": 278921,
+          "trade_count": 11113,
+          "rejected_order_count": 267808
+        },
+        "after": {
+          "engine": "dab4135a6626edfa2622b37c4c992a88cf087dfd95229d48c572940c3a659581",
+          "accounts": 3,
+          "requested": 5304,
+          "included": 5293,
+          "wall_s": 82.610041,
+          "order_count": 278921,
+          "trade_count": 11113,
+          "rejected_order_count": 267808
+        },
+        "wall_change_percent": -12.132,
+        "matching_parquet_files": 15
+      },
+      "hit": {
+        "before": {
+          "engine": "b5b343d55121a07531bdcef494d463d51e6e343e647be8da5c1deaed009374ee",
+          "accounts": 3,
+          "requested": 5304,
+          "included": 5293,
+          "wall_s": 18.004593,
+          "order_count": 278921,
+          "trade_count": 11113,
+          "rejected_order_count": 267808
+        },
+        "after": {
+          "engine": "dab4135a6626edfa2622b37c4c992a88cf087dfd95229d48c572940c3a659581",
+          "accounts": 3,
+          "requested": 5304,
+          "included": 5293,
+          "wall_s": 16.027888,
+          "order_count": 278921,
+          "trade_count": 11113,
+          "rejected_order_count": 267808
+        },
+        "wall_change_percent": -10.979,
+        "matching_parquet_files": 15
+      }
+    }
+  },
+  "isolated_measurement": "Three timed evaluations after one warm-up per version over the same cached inputs and availability masks. Upstream SMAs were precomputed. Each output digest covers concatenated Float64 values in snapshot ticker order, including unavailable rows.",
+  "alpha_values": {
+    "mean_range": {
+      "tf": "1d",
+      "symbols": 5294,
+      "rows": 373934,
+      "finite": 283910,
+      "digest": "991d33d27f2d2b7c66e397a9b49aae7c78ae4bdd076faaf2b37da5fe54e8f7b4",
+      "before_s": [
+        1.444399,
+        1.441931,
+        1.449561
+      ],
+      "after_s": [
+        0.38476,
+        0.388439,
+        0.383711
+      ]
+    },
+    "sma_spread_15m": {
+      "tf": "15m",
+      "symbols": 5294,
+      "rows": 8541376,
+      "finite": 4322485,
+      "digest": "547720487a507c8ecbe95533c0ffb5ad6b28a6655cba32709849fe192bb8562b",
+      "before_s": [
+        0.632622,
+        0.643382,
+        0.623101
+      ],
+      "after_s": [
+        0.725777,
+        0.731507,
+        0.721553
+      ]
+    }
+  },
+  "earlier_verification_passes": {
+    "built_in_sma": {
+      "build": {
+        "engine": "256034bd66ebe295ca28b2dac99c5a180146e35222c8b7c3cdb05619e6a8dedd",
+        "wall_s": 131.151096
+      },
+      "hit": {
+        "engine": "256034bd66ebe295ca28b2dac99c5a180146e35222c8b7c3cdb05619e6a8dedd",
+        "wall_s": 56.586059
+      }
+    },
+    "custom": {
+      "build": {
+        "engine": "256034bd66ebe295ca28b2dac99c5a180146e35222c8b7c3cdb05619e6a8dedd",
+        "wall_s": 91.545998
+      },
+      "hit": {
+        "engine": "256034bd66ebe295ca28b2dac99c5a180146e35222c8b7c3cdb05619e6a8dedd",
+        "wall_s": 16.720924
+      }
+    }
+  }
+}

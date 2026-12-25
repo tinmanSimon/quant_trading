@@ -1,4 +1,4 @@
-"""Discover and import selected, trusted local backtest files.
+"""Discover and import selected, trusted local research files.
 
 Discovery never executes scripts. Each import uses fresh source bytes and an
 isolated package namespace, without touching sys.path or Python bytecode caches.
@@ -46,8 +46,7 @@ def _location(roots, relative):
     return path
 
 
-def discover_files(project_dir=None) -> tuple[list[str], list[str]]:
-    """Return selectable alpha and strategy paths relative to the project."""
+def _discover_pair(project_dir, kind, *extra_examples):
     roots = _roots(project_dir)
 
     def options(kind, *extra_examples):
@@ -64,7 +63,17 @@ def discover_files(project_dir=None) -> tuple[list[str], list[str]]:
                     result.append(f"private_strategies/{kind}/{path.name}")
         return result
 
-    return options("alphas"), options("strategies", "generated_strategies.py", "structured_strategies.py")
+    return options("alphas"), options(kind, *extra_examples)
+
+
+def discover_files(project_dir=None) -> tuple[list[str], list[str]]:
+    """Return selectable alpha and strategy paths relative to the project."""
+    return _discover_pair(project_dir, "strategies", "generated_strategies.py", "structured_strategies.py")
+
+
+def discover_screens(project_dir=None) -> tuple[list[str], list[str]]:
+    """List selectable alpha and screen files without importing them."""
+    return _discover_pair(project_dir, "screens")
 
 
 def sources_changed(fingerprints, *, project_dir=None) -> bool:
@@ -88,8 +97,9 @@ def sources_changed(fingerprints, *, project_dir=None) -> bool:
 class _PairImporter(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """Serve only modules from a single temporary package, including helpers."""
 
-    def __init__(self, roots):
+    def __init__(self, roots, expected_fingerprints=None):
         self.roots = roots
+        self.expected = dict(expected_fingerprints) if expected_fingerprints is not None else None
         self.namespace = "_quant_files_" + uuid4().hex
         self.fingerprints = {}
 
@@ -121,6 +131,10 @@ class _PairImporter(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             raise ModuleNotFoundError(f"Missing local module {relative}.", name=module.__name__)
         source = path.read_bytes()
         self.fingerprints[relative] = sha256(source).hexdigest()
+        # A background refresh must check the actual bytes about to execute,
+        # even if a helper changed after the dashboard checked the files.
+        if self.expected is not None and self.expected.get(relative) != self.fingerprints[relative]:
+            raise ValueError(f"{relative} changed. Reload and review the files before running.")
         module.__file__ = str(path)
         exec(compile(source, str(path), "exec"), module.__dict__)
 
@@ -135,15 +149,16 @@ class _PairImporter(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             raise ValueError(f"Cannot load {relative}: {exc}") from exc
 
 
-def import_pair(alpha_file, strategy_file, *, project_dir=None):
+def import_pair(alpha_file, strategy_file, *, project_dir=None, screening=False, expected_fingerprints=None):
     """Import only an explicitly chosen pair and its relative dependencies."""
-    alphas, strategies = discover_files(project_dir)
-    alpha, strategy = str(alpha_file), str(strategy_file)
+    alphas, choices = (discover_screens if screening else discover_files)(project_dir)
+    alpha, program = str(alpha_file), str(strategy_file)
     if alpha not in alphas:
         raise ValueError(f"Unknown or unavailable alpha file: {alpha!r}.")
-    if strategy not in strategies:
-        raise ValueError(f"Unknown or unavailable strategy file: {strategy!r}.")
-    importer = _PairImporter(_roots(project_dir))
+    if program not in choices:
+        kind = "screen" if screening else "strategy"
+        raise ValueError(f"Unknown or unavailable {kind} file: {program!r}.")
+    importer = _PairImporter(_roots(project_dir), expected_fingerprints)
     with _LOCK:
         sys.meta_path.insert(0, importer)
         try:
@@ -154,10 +169,12 @@ def import_pair(alpha_file, strategy_file, *, project_dir=None):
             registry = getattr(getattr(left, "alphas", None), "registry", None)
             if type(registry) is FactorRegistry:
                 registry._pin_file_sources((left.__file__, tuple(sorted(importer.fingerprints.items()))))
-            right = importer.load(strategy)
+            right = importer.load(program)
             fingerprints = dict(sorted(importer.fingerprints.items()))
+            if importer.expected is not None and fingerprints != importer.expected:
+                raise ValueError("The imported files changed. Reload and review them before running.")
             if sources_changed(fingerprints, project_dir=project_dir):
-                raise ValueError("Backtest files changed during import. Reload the files.")
+                raise ValueError("Research files changed during import. Reload the files.")
             return left, right, fingerprints
         finally:
             sys.meta_path.remove(importer)

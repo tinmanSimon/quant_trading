@@ -67,6 +67,22 @@ class FileStrategy(BaseStrategy):
         return fresh
 
 
+def _resolve_alphas(alpha_file, alphas, references):
+    """Include transitive inputs in declaration order, leaving unrelated feeds out."""
+    required = set(references)
+    pending = list(required)
+    while pending:
+        alias = pending.pop()
+        for source in alphas.get(alias, {}).get("depends_on", ()):
+            if source not in required:
+                required.add(source)
+                pending.append(source)
+    missing = required - alphas.keys()
+    if missing:
+        raise ValueError(f"Missing alpha IDs in {alpha_file}: {sorted(missing)}.")
+    return {k: deepcopy(v) for k, v in alphas.items() if k in required}
+
+
 class Catalog:
     def __init__(self, alpha_file, strategy_file, library, strategies, fingerprints, *, project_dir=None):
         self.project_dir = Path(project_dir).expanduser().resolve() if project_dir is not None else None
@@ -84,18 +100,7 @@ class Catalog:
             raise ValueError(f"Unknown strategy ID {strategy_id!r} in {self.strategy_file}.")
         definition = self._definitions[strategy_id]
         try:
-            required = definition.dependencies()
-            pending = list(required)
-            while pending:
-                alias = pending.pop()
-                for source in self.alphas.get(alias, {}).get("depends_on", ()):
-                    if source not in required:
-                        required.add(source)
-                        pending.append(source)
-            missing = required - self.alphas.keys()
-            if missing:
-                raise ValueError(f"Missing alpha IDs in {self.alpha_file}: {sorted(missing)}.")
-            factors = {k: deepcopy(v) for k, v in self.alphas.items() if k in required}
+            factors = _resolve_alphas(self.alpha_file, self.alphas, definition.dependencies())
             worker = definition.compile(factors, self.registry)
             return FileStrategy(self, definition, factors, worker)
         except Exception as exc:

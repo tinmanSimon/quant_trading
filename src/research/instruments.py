@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, time
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 import exchange_calendars as xcals
@@ -33,6 +34,12 @@ class ExpectedBar:
     close: datetime
 
 
+@lru_cache(maxsize=16)
+def xnys_schedule(year):
+    """Read-only exchange hours shared with the historic simulation clock."""
+    return xcals.get_calendar("XNYS", start=f"{year}-01-01", end=f"{year}-12-31").schedule
+
+
 def expected_bars(instrument: Instrument, *, start: datetime, end: datetime,
                   timeframe: str, lookback: int = 0, trading_period: str = "regular") -> tuple[ExpectedBar, ...]:
     """Return preceding warm-up bars followed by every requested bar.
@@ -59,8 +66,15 @@ def expected_bars(instrument: Instrument, *, start: datetime, end: datetime,
         try:
             schedule_end = schedule_start - timedelta(days=1) if requested else end.date() + timedelta(days=2)
             schedule_start -= history_chunk
-            calendar = xcals.get_calendar(instrument.calendar, start=str(schedule_start), end=str(schedule_end))
-            sessions = calendar.schedule.iloc[::-1].iterrows()
+            if not lookback and instrument.calendar == "XNYS" and schedule_start.year == schedule_end.year:
+                # Reuse the same public schedule when resolving a screen's
+                # decision and checking a daily label against the pinned clock.
+                annual = xnys_schedule(schedule_start.year)
+                schedule = annual.loc[str(schedule_start):str(schedule_end)]
+            else:
+                calendar = xcals.get_calendar(instrument.calendar, start=str(schedule_start), end=str(schedule_end))
+                schedule = calendar.schedule
+            sessions = schedule.iloc[::-1].iterrows()
         except xcals.errors.NoSessionsError:
             sessions = ()  # A closure can span a whole chunk; keep looking back.
         except (OverflowError, ValueError) as error:

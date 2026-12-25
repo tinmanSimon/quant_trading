@@ -123,7 +123,10 @@ def _set_result_price_metadata(result, manifest: dict, assumptions: dict) -> Non
 
 class Research:
     def __init__(self, data_dir="data", runs_dir="runs", *, providers=None, instruments=None,
-                 strategies: StrategyRegistry | None = None):
+                 strategies: StrategyRegistry | None = None, screen_cache_bytes=512 * 1024**2):
+        if type(screen_cache_bytes) is not int or screen_cache_bytes < 0:
+            raise ValueError("screen_cache_bytes must be a nonnegative integer.")
+        self.screen_cache_bytes = screen_cache_bytes
         data_root = Path(data_dir).expanduser().resolve()
         self.runs_dir = Path(runs_dir).expanduser().resolve()
         if data_root == self.runs_dir or data_root in self.runs_dir.parents or self.runs_dir in data_root.parents:
@@ -131,6 +134,50 @@ class Research:
         self.pipeline = DataPipeline(data_root, providers=providers)
         self.instruments = dict(instruments or {})
         self.strategies = strategies
+        self._screen_cache = {}
+
+    def screen_cache_info(self):
+        """Report disk use for this workspace or pinned simulation."""
+        from .screening.storage import ScreenStore
+
+        return ScreenStore(self).info()
+
+    def clear_screen_cache(self):
+        """Forget calculation checkpoints in this view. Keep the saved dashboard selection."""
+        from .screening.storage import ScreenStore
+
+        simulation = getattr(self, "simulation", None) is not None
+        self._screen_cache.pop(("batch", simulation), None)
+        self._screen_cache.pop(simulation, None)
+        return ScreenStore(self).clear()
+
+    def screen(self, plan, *, tickers, provider=None, layer=None, pipeline_ids=None,
+               as_of=None, research_mode="strict", progress=None, incremental=True):
+        """Evaluate a resolved screen once, using this workspace's market clock.
+
+        Normal research defaults to raw Yahoo data and the latest local close.
+        Simulation research defaults to the pinned source and simulation cutoff.
+        Set incremental=False to run the independent full-history reference.
+        """
+        from .screening.engine import run_screen
+
+        return run_screen(self, plan, tickers=tickers, provider=provider, layer=layer,
+                          pipeline_ids=pipeline_ids, as_of=as_of, research_mode=research_mode,
+                          progress=progress, incremental=incremental)
+
+    def screen_many(self, plans, *, tickers, provider=None, layer=None, pipeline_ids=None,
+                    as_of=None, research_mode="strict", progress=None, incremental=True):
+        """Evaluate resolved screens on one universe and return results by screen ID.
+
+        Supply unique IDs and, for processed data, a pipeline for each timeframe
+        used across the batch. Each screen keeps its own completed decision clock
+        and eligible universe. All results share one physical-work stats dict.
+        """
+        from .screening.batch import run_batch
+
+        return run_batch(self, plans, tickers=tickers, provider=provider, layer=layer,
+                         pipeline_ids=pipeline_ids, as_of=as_of, research_mode=research_mode,
+                         progress=progress, incremental=incremental)
 
     @property
     def strategy_registry(self):

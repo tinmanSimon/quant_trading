@@ -22,6 +22,31 @@ def _raw(store, frame, provider="yahoo"):
     return store.write_raw(request, frame)
 
 
+def test_window_is_exclusive_to_the_current_verified_batch(tmp_path, sample_ohlcv_frame):
+    store = LocalDataStore(tmp_path / "data")
+    frame = sample_ohlcv_frame
+    revision = _raw(store, frame)
+    query = DataQuery(provider="yahoo", timeframe="1h")
+    start, end = frame["timestamp"][1], frame["timestamp"][2]
+
+    def window(selected):
+        return store._read_verified_window(selected, start, end)
+
+    with store.read_session():
+        with pytest.raises(DataIntegrityError):
+            window([revision])
+        selected, _ = store.verify_snapshot_sources(query, ("AAPL",), prefetch=True)["AAPL"]
+        assert window(selected)[revision.dataset_id].equals(frame.slice(1, 1))
+        with pytest.raises(DataIntegrityError):
+            window([replace(selected[0], checksum_sha256="changed")])
+        store.verify_snapshot_sources(query, ("OTHER",), prefetch=True)
+        with pytest.raises(DataIntegrityError):
+            window(selected)
+        selected, _ = store.verify_snapshot_sources(query, ("AAPL",), prefetch=True)["AAPL"]
+    with pytest.raises(DataIntegrityError):
+        window(selected)
+
+
 def test_bulk_selection_matches_active_queries_and_preserves_empty_symbols(tmp_path, sample_ohlcv_frame):
     store = LocalDataStore(tmp_path / "data")
     frame = sample_ohlcv_frame
@@ -56,6 +81,54 @@ def processed(tmp_path, sample_ohlcv_frame):
     query = DataQuery(layer="processed", provider="yahoo", timeframe="1h", pipeline_id=pipeline_id,
                       start=output.last_timestamp, end=output.request.end)
     return store, query, output, parents
+
+
+def test_prefetched_selection_is_bounded_by_query_and_read_lock(tmp_path, sample_ohlcv_frame, monkeypatch):
+    store = LocalDataStore(tmp_path / "data")
+    frame = sample_ohlcv_frame
+    old = _raw(store, frame.head(1))
+    later = _raw(store, frame.tail(2))
+    query = DataQuery(provider="yahoo", timeframe="1h", end=later.last_timestamp)
+    calls = []
+    get, select = storage.catalog.get, storage.catalog.select
+
+    def lookup(connection, key):
+        calls.append(key)
+        return get(connection, key)
+
+    def find(connection, selection):
+        calls.append(selection)
+        return select(connection, selection)
+
+    monkeypatch.setattr(storage.catalog, "get", lookup)
+    monkeypatch.setattr(storage.catalog, "select", find)
+    lower = replace(query, start=later.first_timestamp, symbol="AAPL")
+    with store.read_session():
+        store.verify_snapshot_sources(query, ("AAPL",), prefetch=True)
+        with store.read_session():
+            assert store.list_datasets(lower) == [later]
+            assert store.get_metadata(old.dataset_id) == old
+            assert store.read_dataset(later.dataset_id).equals(frame.tail(2))
+        assert not calls
+        different = replace(lower, end=None)
+        assert store.list_datasets(different) == [later]
+        assert calls == [different]
+    assert store.list_datasets(lower) == [later]
+    assert store.get_metadata(later.dataset_id) == later
+    assert calls == [different, lower, later.dataset_id]
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_prefetch_never_waives_file_integrity_checks(processed, pinned):
+    store, query, output, _ = processed
+    with store.read_session():
+        if pinned:
+            store._prefetch_pins([output.dataset_id])
+        else:
+            store.verify_snapshot_sources(query, ("AAPL",), prefetch=True)
+        (store.data_dir / output.relative_path).write_bytes(b"corrupt")
+        with pytest.raises(DataIntegrityError, match="Checksum mismatch"):
+            store.read_dataset(output.dataset_id)
 
 
 def test_checks_every_file_and_pinned_history_without_reading_bars(processed, monkeypatch):

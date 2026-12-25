@@ -35,6 +35,29 @@ def _invoke(fn, ctx, rule):
         raise ValueError(f"{rule['name']} · {ticker} at {ctx.timestamp.isoformat()}: {exc}") from exc
 
 
+def select_tickers(function, rule, timestamp, data):
+    """Apply the same immutable universe and output checks to both filter APIs."""
+    name = rule["name"]
+    selected = frozenset()
+    if data:
+        ctx = screen_context(timestamp, data, rule["condition"]["alphas"])
+        output = _invoke(function, ctx, rule)
+        try:
+            if isinstance(output, (str, bytes, dict)):
+                raise TypeError
+            items = tuple(output)
+            if not all(isinstance(s, str) for s in items):
+                raise TypeError
+            selected = frozenset(items)
+        except TypeError as exc:
+            raise ValueError(f"{name}: return a collection of eligible ticker strings.") from exc
+        if len(items) != len(selected):
+            raise ValueError(f"{name}: duplicate tickers in filter result.")
+        if missing := selected - data.keys():
+            raise ValueError(f"{name}: filter returned ineligible tickers {sorted(missing)}.")
+    return selected
+
+
 def _observation(timeframe, closed_at, values):
     observation = dict(timeframe=timeframe, closed_at=closed_at, value=values[-1])
     if len(values) > 1:
@@ -228,23 +251,7 @@ class Evaluator(FactorStore):
                 unknown.add(symbol)
             else:
                 data[symbol] = values
-        selected = frozenset()
-        if data:
-            ctx = screen_context(datetime.fromtimestamp(stamp, UTC), data, rule["condition"]["alphas"])
-            output = _invoke(self.strategy.functions[name], ctx, rule)
-            try:
-                if isinstance(output, (str, bytes, dict)):
-                    raise TypeError
-                items = tuple(output)
-                if not all(isinstance(s, str) for s in items):
-                    raise TypeError
-                selected = frozenset(items)
-            except TypeError as exc:
-                raise ValueError(f"{name}: return a collection of eligible ticker strings.") from exc
-            if len(items) != len(selected):
-                raise ValueError(f"{name}: duplicate tickers in filter result.")
-            if missing := selected - data.keys():
-                raise ValueError(f"{name}: filter returned ineligible tickers {sorted(missing)}.")
+        selected = select_tickers(self.strategy.functions[name], rule, datetime.fromtimestamp(stamp, UTC), data)
         screen = Screen(rule, stamp, selected, frozenset(unknown), parents)
         self.screens[name] = screen
         return screen

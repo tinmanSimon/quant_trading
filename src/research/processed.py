@@ -4,6 +4,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
+from hashlib import sha256
 import json
 from operator import attrgetter
 
@@ -14,6 +15,7 @@ from data_pipeline.processing import (
     DataContract, Pipeline, Processor, ProcessorRegistry, ResampleRegularHours1h, ResampleRegularHours4h,
 )
 from data_pipeline.processing.processors.price_adjustment import AdjustCorporateActions
+from data_pipeline.processing.processors.price_adjustment.processor import AdjustmentTiming
 from data_pipeline.storage.models import StoredDataset
 
 from .errors import ResearchError
@@ -35,12 +37,25 @@ class AdjustmentValidation:
     pipeline_id: str = ""
     registry: ProcessorRegistry | None = None
     specs: list | None = None
-    processors: tuple[Processor, ...] = ()
+    processors: tuple[Processor | AdjustmentTiming, ...] = ()
     grid: tuple[ExpectedBar, ...] = ()
     quarters: tuple[tuple[datetime, ...], ...] = ()
     raw_grid: tuple[ExpectedBar, ...] = ()
     raw_duration: timedelta | None = None
     expected: frozenset[datetime] = frozenset()
+    adjustment_digest: bytes | None = None
+
+    def timing_digest(self):
+        """Only the exact one-step built-in may resume without its full event snapshot."""
+        if not self.processors:
+            return self.adjustment_digest
+        if len(self.processors) == 1:
+            step = self.processors[0]
+            if type(step) is AdjustCorporateActions:
+                step = step.timing
+            if type(step) is AdjustmentTiming:
+                return sha256(step.adjustment_json.encode()).digest()
+        return None
 
 
 @dataclass(frozen=True)
@@ -56,6 +71,19 @@ def _load_processors(item, registry, cache):
     if (cache is not None and cache.registry is registry and cache.pipeline_id == item.pipeline_id
             and cache.text == item.processors_json):
         return cache.specs, cache.processors
+    # A screen can restore the contract of an exact, previously validated
+    # adjustment pipeline. Bind it to fresh recipe bytes and output metadata.
+    # All per-revision, calendar, registry and raw parent checks still run.
+    if (cache is not None and cache.adjustment_digest and cache.pipeline_id == item.pipeline_id
+            and item.adjustment_json and sha256(item.adjustment_json.encode()).digest() == cache.adjustment_digest
+            and sha256(item.processors_json.encode()).hexdigest() == item.pipeline_id):
+        specs = json.loads(item.processors_json)
+        if (len(specs) == 1 and specs[0]["name"] == AdjustCorporateActions.name
+                and specs[0]["version"] == AdjustCorporateActions.version):
+            registry.definition(AdjustCorporateActions.name, AdjustCorporateActions.version)
+            cache.registry, cache.text, cache.specs = registry, item.processors_json, specs
+            cache.processors = (AdjustmentTiming(item.adjustment_json),)
+            return specs, cache.processors
     configured = registry.load(item.processors_json)
     specs = configured.identities
     if not specs or configured.fingerprint != item.pipeline_id:
@@ -149,7 +177,7 @@ def validate_processed_source(
     for spec, processor in zip(specs, processors, strict=True):
         definition = registry.definition(spec["name"], spec["version"])
         built_in_adjustment = (
-            type(processor) is AdjustCorporateActions
+            type(processor) in (AdjustCorporateActions, AdjustmentTiming)
             and spec["name"] == "adjust_corporate_actions" and spec["version"] == "1"
         )
         if not definition.causal and not (research_mode == "adjusted_price" and built_in_adjustment):
@@ -187,7 +215,7 @@ def validate_processed_source(
     # Only these built-ins preserve the correspondence between raw 15m
     # labels and output buckets. An intermediate filter or custom processor
     # could remove inputs even when the pinned parent is complete.
-    steps = [p for p in processors if type(p) is not AdjustCorporateActions]
+    steps = [p for p in processors if type(p) not in (AdjustCorporateActions, AdjustmentTiming)]
     resampled = (trade_valid_stretches and len(steps) == 1
                  and type(steps[0]) in (ResampleRegularHours1h, ResampleRegularHours4h)
                  and steps[0].incomplete in ("aggregate_available", "drop"))

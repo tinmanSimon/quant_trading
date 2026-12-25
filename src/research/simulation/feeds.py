@@ -5,18 +5,22 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
+from hashlib import sha256
 import heapq
+from itertools import chain
 import json
 
 import polars as pl
 
 from data_pipeline.corporate_actions.models import ActionSnapshot
-from data_pipeline.exceptions import DatasetNotFoundError, RequestDataMismatchError
+from data_pipeline.exceptions import DataPipelineError, DatasetNotFoundError, RequestDataMismatchError
 from data_pipeline.processing import discover_processors
 from data_pipeline.processing.processors.price_adjustment.factors import build_schedule
 from data_pipeline.processing.processors.price_adjustment.validation import EXCHANGE_ZONE
 from data_pipeline.schemas import OHLCV_SCHEMA
 from data_pipeline.storage.models import DatasetRef
+from data_pipeline.storage.recipes import compact_metadata
+from data_pipeline.storage.store import LocalDataStore
 
 from .account import SimulationError
 from .clock import BarClock
@@ -203,12 +207,17 @@ class SimulationPipeline:
             for ref in {r.pipeline_id: r for r in self._refs.values() if r.pipeline_id}.values():
                 _recipe(self._item(ref.dataset_id).processors_json)
 
-    def _visible_refs(self, query=None, tickers=None):
+    def _visible_refs(self, query=None, tickers=None, *, by_symbol=False):
         if query is not None and query.layer != self.layer:
             return
         if query and query.symbol and query.provider is None and self.provider == "yahoo":
             query = replace(query, provider=self.provider)
-        refs = self._symbols.get(query.symbol, ()) if query and query.symbol else self._refs.values()
+        if query and query.symbol:
+            refs = self._symbols.get(query.symbol, ())
+        elif by_symbol and tickers is not None and len(tickers) < len(self._symbols):
+            refs = chain.from_iterable(self._symbols.get(s, ()) for s in tickers)
+        else:
+            refs = self._refs.values()
         for ref in refs:
             if (not _matches(ref, query) or ref.first_timestamp > self.cutoff
                     or tickers is not None and ref.symbol not in tickers):
@@ -223,6 +232,60 @@ class SimulationPipeline:
         """Menus and batch preparation must not materialize every ticker's prices."""
         with self.read_session():
             return [SeriesChoice(ref) for ref in self._visible_refs(query, tickers)]
+
+    def _screen_proof(self, query, symbols):
+        """Verify visible pinned files and return only opaque revision identities.
+
+        Projected bounds change on every close, and a live replacement can retire
+        a pin. Neither changes the original bytes or simulation starting units.
+        """
+        sources = self._screen_sources(query, symbols)
+        tokens = {}
+        for symbol, (items, parents) in sources.items():
+            raw = {p.dataset_id: p for p in parents}
+            values = []
+            for item in items:
+                digest = sha256(self.start.isoformat().encode())
+                for source in (item, *(raw[k] for k in item.parent_ids if k in raw)):
+                    digest.update(compact_metadata(replace(source, active=True)).encode())
+                values.append(digest.hexdigest())
+            tokens[symbol] = tuple(values)
+        return tokens
+
+    def _screen_sources(self, query, symbols, *, verification=None):
+        """Private, lock-scoped selection. Never publish unprojected metadata."""
+        selected = {symbol: [] for symbol in symbols}
+        parents = {symbol: {} for symbol in symbols}
+        try:
+            with self.read_session():
+                refs = sorted(self._visible_refs(query, selected, by_symbol=True), key=lambda r: (r.first_timestamp, r.dataset_id))
+                if type(self._base.store) is LocalDataStore:
+                    self._base.store._prefetch_pins([ref.dataset_id for ref in refs], verification=verification)
+                files = {}
+                for ref in refs:
+                    item = self._item(ref.dataset_id)
+                    selected[ref.symbol].append(item)
+                    files[item.dataset_id] = item
+                    for parent in self._parents(item):
+                        files[parent.dataset_id] = parents[ref.symbol][parent.dataset_id] = parent
+                self._base.store._verify_files(files.values(), prefetch=True, verification=verification)
+        except (DataPipelineError, OSError, pl.exceptions.PolarsError):
+            raise SimulationError("Cannot verify the pinned screen data.") from None
+        return {s: (tuple(items), tuple(parents[s].values())) for s, items in selected.items()}
+
+    def _screen_window(self, items, start, end, *, timestamps_only=False, sessions=None):
+        """Use the same completion clock and units as a full pinned read."""
+        if end > self.cutoff:
+            raise SimulationError("Screen cutoff exceeds the simulation clock.")
+        frames = self._base.store._read_verified_window(
+            items, start, end, timestamps_only=timestamps_only, sessions=sessions)
+        for item in items:
+            frame = frames.get(item.dataset_id)
+            if frame is None:
+                continue
+            frame = frame.head(self._clock(item).prefix(frame["timestamp"], self.cutoff))
+            frames[item.dataset_id] = frame if timestamps_only else _starting_units(frame, item, self.start)
+        return frames
 
     def recipe_label(self, ref):
         return recipe_name(self._item(ref.dataset_id).processors_json)

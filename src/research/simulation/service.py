@@ -82,9 +82,13 @@ class SimulationResearch(Research):
 
     def __init__(self, base, run):
         super().__init__(base.pipeline.store.data_dir, base.runs_dir / "historic_simulation" / run.run_id,
-                         strategies=base.strategies, instruments=base.instruments)
+                         strategies=base.strategies, instruments=base.instruments,
+                         screen_cache_bytes=base.screen_cache_bytes)
         self.pipeline = SimulationPipeline(base.pipeline, run)
         self.simulation = run
+        # A new scoped view is created on every advance. The screen engine
+        # keeps a separate, run-keyed checkpoint in the originating workspace.
+        self._screen_cache = base._screen_cache
 
     def _snapshot(self, tickers, inputs, **kwargs):
         if isinstance(tickers, (str, bytes)):
