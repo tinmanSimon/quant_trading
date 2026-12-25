@@ -11,13 +11,16 @@ from dashboard.backtest_tables import local_datasets, paged_table
 from dashboard.charts import CHART_CONFIG, line_chart
 from dashboard.components.decision_audit import order_evidence, rebalance_evidence
 from dashboard.components.research_mode import research_mode_control, show_research_mode
+from dashboard.components.run_archive import run_downloads
+from dashboard.components.simulation_results import simulation_snapshot_caption
 from dashboard.components.source_controls import _date_fields, _provider_choice, _tickers
 from dashboard.components.strategy_controls import strategy_controls
 from dashboard.pages.processing import backtest_memory, pipeline_label
-from research import PreflightError, Research, ResearchError
+from research import PreflightError, Research, ResearchError, ResearchRun
 from research.backtesting import ExecutionSettings
 from research.backtesting.compare import strategy_name
 from research.strategies import PortfolioStrategy, strategy_spec
+from research.simulation.clock import completed_end
 from dashboard.backtest_progress import BacktestProgressDisplay
 from dashboard.return_columns import account_returns, completed_trade_returns, summary_returns
 from dashboard.trade_summary import most_traded_tickers
@@ -160,6 +163,9 @@ def _show_strategy_ranking(run, ui):
 def _show_result(run, *, ui=st):
     st = ui
     st.subheader(f"Run {run.run_id}")
+    simulation_snapshot_caption(run.manifest, ui=st)
+    if isinstance(run, ResearchRun):
+        run_downloads(run, st)
     show_research_mode(run.manifest, ui=st)
     manifest = run.manifest
     batch = "rank" in run.comparison.columns and "result_index" in run.comparison.columns
@@ -528,12 +534,14 @@ def _render_backtest_page(research: Research, memory):
     st.caption("Local-data and warm-up checks run before any strategy. You can exclude tickers that fail these checks. "
                "Entries use the next bar's open. Stops and targets can exit within a bar. "
                "This screen never fetches missing data.")
-    layer = memory.widget(st.radio, "Data source", options=["raw", "processed"],
+    simulation = getattr(research, "simulation", None)
+    layer = memory.widget(st.radio, "Data source", options=[simulation.layer] if simulation else ["raw", "processed"],
                           horizontal=True, key="backtest-layer", format_func=str.title)
-    local = local_datasets(research, layer, st.session_state)
+    local = research.pipeline.choices() if simulation else local_datasets(research, layer, st.session_state)
     if not local:
         st.session_state.pop("backtest-run", None)
-        st.info("No active processed datasets. Open Process data to create one." if layer == "processed"
+        st.info("No bars have closed yet. Advance time in the sidebar." if simulation else
+                "No active processed datasets. Open Process data to create one." if layer == "processed"
                 else "No local raw datasets. Open Fetch to download data.")
         return
     provider = _provider_choice((item.request.provider for item in local),
@@ -557,7 +565,7 @@ def _render_backtest_page(research: Research, memory):
                                         key="backtest-pipeline", format_func=pipeline_labels.get)
             local = [item for item in local if item.pipeline_id == pipeline_id]
             st.caption(f"Pipeline ID · {pipeline_id}. Preflight verifies its processors and raw-source lineage.")
-        research_mode = research_mode_control(memory, key="backtest-research-mode")
+        research_mode = research_mode_control(memory, key="backtest-research-mode", simulation=bool(simulation))
     available = {item.request.timeframe for item in local} & set(BACKTEST_TIMEFRAMES)
     if not available:
         st.session_state.pop("backtest-run", None)
@@ -616,17 +624,19 @@ def _render_backtest_page(research: Research, memory):
         pipeline_ids = _timeframe_pipelines(research, memory, provider, local, required)
         available = set(pipeline_ids)
         local = [item for item in local if item.pipeline_id == pipeline_ids.get(item.request.timeframe)]
-        if research_mode == "adjusted_price" and len(pipeline_ids) > 1:
+        if not simulation and research_mode == "adjusted_price" and len(pipeline_ids) > 1:
             snapshot_conflict = _snapshot_conflict(local)
             if snapshot_conflict:
                 st.error(snapshot_conflict)
     st.subheader("Trading universe")
     tickers = common_tickers(memory, local, required)
-    extra = memory.widget(st.text_input, "Additional required tickers", key="backtest-extra",
-                          help="Missing tickers abort preflight unless skipping problematic tickers or allowing missing history at start is enabled.")
+    extra = "" if simulation else memory.widget(
+        st.text_input, "Additional required tickers", key="backtest-extra",
+        help="Missing tickers abort preflight unless skipping problematic tickers or allowing missing history at start is enabled.")
     clocks = {timeframe} if timeframe else {item.execution_timeframe for item in strategies}
     intraday = bool(clocks.intersection(INTRADAY_DURATIONS))
-    start, end = _date_fields("backtest", intraday="1d" not in clocks, memory=memory)
+    cutoff = completed_end(simulation.now, clocks, trading_period=trading_period) if simulation else None
+    start, end = _date_fields("backtest", intraday="1d" not in clocks, memory=memory, cutoff=cutoff)
     if len(clocks) > 1:
         st.caption("Each strategy trades on its own interval within the same date range. "
                    "All accounts use the tickers that pass the combined data checks.")

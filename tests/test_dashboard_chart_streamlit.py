@@ -162,10 +162,18 @@ STREAMLIT_INTERACTIONS = r"""
             const control = selectControl(title);
             check(control, "missing selectbox: " + title);
             await nativeClick(control.querySelector('button[aria-haspopup="listbox"]'));
-            await until(() => [...document.querySelectorAll('[role="option"]')]
-                .some(item => item.textContent.trim() === label), "options did not open: " + title);
-            const option = [...document.querySelectorAll('[role="option"]')]
+            // React Aria only mounts visible rows. The last analysis can sit
+            // just below the first viewport even with the menu already open.
+            await until(() => control.querySelector('[aria-expanded="true"]')
+                && document.querySelector('[role="listbox"] [role="option"]'), "empty options: " + title);
+            const list = document.querySelector('[role="listbox"]');
+            const findOption = () => [...list.querySelectorAll('[role="option"]')]
                 .find(item => item.textContent.trim() === label);
+            if (!findOption()) {
+                list.scrollTop = list.scrollHeight;
+            }
+            await until(findOption, "options did not open: " + title);
+            const option = findOption();
             const position = Number(option.getAttribute("aria-posinset"));
             check(Number.isInteger(position) && position > 0, "option position missing: " + label);
             // Native keyboard navigation follows the virtualized list without
@@ -219,10 +227,10 @@ STREAMLIT_INTERACTIONS = r"""
             "saved redundancy percentage and boundary rule did not load beside the chart");
         const displayTitle = [...document.querySelectorAll("h3")]
             .find(item => item.textContent.includes("Chart display and filters"));
-        check(displayTitle && Boolean(button("Apply").compareDocumentPosition(displayTitle)
+        check(displayTitle && Boolean(chart.compareDocumentPosition(button("Apply"))
             & Node.DOCUMENT_POSITION_FOLLOWING)
-            && Boolean(displayTitle.compareDocumentPosition(chart) & Node.DOCUMENT_POSITION_FOLLOWING),
-            "display controls are not between calculation Apply and the chart");
+            && Boolean(button("Apply").compareDocumentPosition(displayTitle) & Node.DOCUMENT_POSITION_FOLLOWING),
+            "calculation and display controls must follow the chart");
         const visibleTraces = () => chart.data.slice(2).filter(trace => trace.x.length);
         await until(() => visibleTraces().length > 1 && visibleTraces().every(trace =>
             trace.x[0] >= trendRange[0] && trace.x.at(-1) <= trendRange[1]),
@@ -279,8 +287,10 @@ STREAMLIT_INTERACTIONS = r"""
         suggested.click();
         await until(() => lambdaControl().querySelectorAll('[data-baseweb="tag"]').length === 1,
                     "choosing a suggested lambda did not select exactly that value");
-        await nativeClick([...document.querySelectorAll("h3")]
-            .find(item => item.textContent.includes("Chart display and filters")));
+        // Dismiss the multi-select before scrolling to another filter. Its
+        // floating options can otherwise cover the next native click.
+        await nativeKey("Escape", 27);
+        await until(() => !document.querySelector('[role="option"]'), "lambda suggestions did not close");
         await until(() => ids(visibleTraces()) === ids(matchingLambda),
                     "selecting a suggested lambda did not filter the chart immediately");
         check(!document.body.textContent.includes("Unapplied changes"),

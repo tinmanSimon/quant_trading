@@ -30,6 +30,24 @@ def fee(notional: Decimal, settings: ExecutionSettings) -> Decimal:
     return (settings.commission_fixed + notional * settings.commission_bps / BPS).quantize(FEE_QUANTUM, rounding=ROUND_UP)
 
 
+def affordable_units(high: int, unit: int | Decimal, budget: Decimal,
+                     cost_price: Decimal, fill_price: Decimal, settings: ExecutionSettings) -> int:
+    """Try the full order first, then search smaller sizes with the same rounded fee.
+
+    With fractional shares a single order can span billions of increments.
+    A short reserves its raw open but incurs fees at the actual fill price.
+    """
+    low, mid = 0, high
+    while low < high:
+        quantity = mid * unit
+        if quantity * cost_price + fee(quantity * fill_price, settings) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+        mid = (low + high + 1) // 2
+    return low
+
+
 def rebalance(cash: Decimal, holdings: int | Decimal, open_price: Decimal, target: float, settings: ExecutionSettings) -> Fill | None:
     """Size at the execution bar's open; shrink buys to their affordable size.
 
@@ -51,16 +69,7 @@ def rebalance(cash: Decimal, holdings: int | Decimal, open_price: Decimal, targe
     requested = abs(delta)
     price = open_price * (ONE + settings.slippage_bps / BPS if delta > 0 else ONE - settings.slippage_bps / BPS)
     if delta > 0:
-        # Binary search includes actual rounded commission in every candidate.
-        low, high = 0, requested
-        while low < high:
-            mid = (low + high + 1) // 2
-            cost = mid * price + fee(mid * price, settings)
-            if cost <= cash:
-                low = mid
-            else:
-                high = mid - 1
-        quantity = low
+        quantity = affordable_units(requested, 1, cash, price, price, settings)
         if not quantity:
             return Fill(side, requested, 0, price, ZERO, cash, holdings, "rejected", "insufficient_cash")
         fees = fee(quantity * price, settings)
@@ -97,15 +106,8 @@ def _rebalance_fractional(cash: Decimal, holdings: int | Decimal, open_price: De
         budget = min(cash, target_value - holdings * open_price)
         if budget < settings.minimum_trade_budget:
             return Fill(side, requested, ZERO, price, ZERO, cash, holdings, "rejected", "below_minimum_trade_budget")
-        low, high = 0, int(requested / SHARE_QUANTUM)
-        while low < high:
-            mid = (low + high + 1) // 2
-            candidate = mid * SHARE_QUANTUM
-            if candidate * price + fee(candidate * price, settings) <= budget:
-                low = mid
-            else:
-                high = mid - 1
-        quantity = low * SHARE_QUANTUM
+        units = affordable_units(int(requested / SHARE_QUANTUM), SHARE_QUANTUM, budget, price, price, settings)
+        quantity = units * SHARE_QUANTUM
         if quantity == ZERO:
             return Fill(side, requested, ZERO, price, ZERO, cash, holdings, "rejected", "insufficient_cash")
         fees = fee(quantity * price, settings)

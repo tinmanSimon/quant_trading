@@ -98,11 +98,30 @@ def _add_trend(app):
     return "chart-logic-" + instance_id + "-"
 
 
+def test_legacy_ticker_search_does_not_limit_the_ticker_selector(market):
+    research, _, script = market
+    memory = MarketMemory(str(research.pipeline.store.data_dir.resolve()))
+    memory.values["widgets"].update({"browse-search": "TES", "browse-symbol": "TEST"})
+    memory.save()
+
+    app = AppTest.from_string(script, default_timeout=30).run()
+    assert not app.exception and not app.error
+    assert not any(w.key == "browse-search" or w.label == "Find a ticker" for w in app.text_input)
+    ticker = app.selectbox(key="browse-symbol")
+    assert ticker.options == ["AAA", "TEST"] and ticker.value == "TEST"
+    ticker.set_value("AAA").run()
+    assert not app.exception and not app.error
+    restored = AppTest.from_string(script, default_timeout=30).run()
+    assert not restored.exception and not restored.error
+    assert restored.selectbox(key="browse-symbol").value == "AAA"
+    assert restored.selectbox(key="browse-symbol").options == ["AAA", "TEST"]
+
+
 def test_market_navigation_and_new_session_restore_exact_workspace(market, monkeypatch):
     research, calls, script = market
     app = AppTest.from_string(script, default_timeout=30).run()
     app.text_input(key="data-directory").set_value(str(research.pipeline.store.data_dir)).run()
-    app.text_input(key="browse-search").set_value("TEST").run()
+    app.selectbox(key="browse-symbol").set_value("TEST").run()
     app.selectbox(key="browse-series").set_value(("yahoo", "1h", "")).run()
     app.checkbox(key="browse-history").check().run()
     app.radio(key="browse-read").set_value("One exact revision").run()
@@ -135,7 +154,6 @@ def test_market_navigation_and_new_session_restore_exact_workspace(market, monke
     def verify(restored):
         assert not restored.exception and not restored.error
         assert restored.text_input(key="data-directory").value == str(research.pipeline.store.data_dir)
-        assert restored.text_input(key="browse-search").value == "TEST"
         assert restored.selectbox(key="browse-symbol").value == "TEST"
         assert restored.selectbox(key="browse-series").value == ("yahoo", "1h", "")
         assert restored.checkbox(key="browse-history").value
@@ -171,7 +189,7 @@ def test_market_navigation_and_new_session_restore_exact_workspace(market, monke
     fresh.date_input[0].set_value(date(2024, 1, 3)).run()
     assert not fresh.exception and not fresh.error
     assert not any("trend_id" in table.value.columns for table in fresh.dataframe)
-    assert any("Click Apply" in item.value for item in fresh.info)
+    assert any("No results" in item.value and "Click Apply" in item.proto.help for item in fresh.caption)
     assert len(calls) == 1
 
 

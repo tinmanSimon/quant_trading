@@ -2,13 +2,40 @@
 
 from base64 import b64encode
 from bisect import bisect_left
-from operator import attrgetter
+from operator import attrgetter, is_
 
 import numpy as np
 
 
 # Regular XNYS sessions begin and end on the same UTC date.
 _DAY = 86400
+
+
+def is_bar_suffix(grid, bars, offset):
+    """Preflight slices reuse the same immutable bar objects, even for late starts."""
+    return (type(grid) is tuple and type(bars) is tuple and offset >= 0
+            and len(bars) == len(grid) - offset and all(map(is_, bars, grid[offset:])))
+
+
+class CloseTimes:
+    """Convert the longest calendar once. Keep independent clocks for other grids."""
+
+    def __init__(self, calendars):
+        self.grid = max(calendars, key=len, default=())
+        self.cache = {}
+
+    def __call__(self, bars):
+        key = id(bars)
+        if key not in self.cache:
+            offset = len(self.grid) - len(bars)
+            if bars is not self.grid and is_bar_suffix(self.grid, bars, offset):
+                full, _ = self(self.grid)
+                self.cache[key] = full[offset:], offset
+            else:
+                values = np.fromiter((b.close.timestamp() for b in bars), dtype=np.int64, count=len(bars))
+                values.setflags(write=False)
+                self.cache[key] = values, 0 if bars is self.grid else None
+        return self.cache[key]
 
 
 def _indices(closes, decisions, daily, at_close):
@@ -50,12 +77,8 @@ def execution_readiness(feeds, lookbacks, execution_tf, *, portfolio=False):
         return {}
     if getattr(primary, "entry_readiness", None):
         return primary.entry_readiness
-    clocks, projections, result = {}, {}, {}
-
-    def closes(bars):
-        if id(bars) not in clocks:
-            clocks[id(bars)] = np.fromiter((b.close.timestamp() for b in bars), dtype=np.int64, count=len(bars))
-        return clocks[id(bars)]
+    projections, result = {}, {}
+    clocks = {tf: CloseTimes(feed.bars.values()) for tf, feed in feeds.items()}
 
     for symbol, bars in primary.bars.items():
         if not all(symbol in feed.bars for feed in feeds.values()):
@@ -67,7 +90,9 @@ def execution_readiness(feeds, lookbacks, execution_tf, *, portfolio=False):
             native = feed.bars[symbol]
             key = (tf, id(bars), id(native))
             if key not in projections:
-                projections[key] = _indices(closes(native), closes(bars), tf == "1d", portfolio)
+                source, _ = clocks[tf](native)
+                target, _ = clocks[execution_tf](bars)
+                projections[key] = _indices(source, target, tf == "1d", portfolio)
             idx = projections[key]
             ready &= (idx >= 0) & ready_mask(feed, symbol, lookbacks[tf])[idx]
         result[symbol] = ready

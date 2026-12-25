@@ -8,6 +8,7 @@ from pathlib import Path
 from sys import getsizeof
 
 import polars as pl
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..errors import ResearchError
@@ -92,13 +93,20 @@ class LedgerTable:
         return pl.DataFrame(self.buffer, schema=self.schema)
 
     def _flush(self):
-        frame = self._frame()
+        if isinstance(self.buffer[0], pl.DataFrame):
+            # A single factor panel may span multiple row groups.
+            for group in self._frame().iter_slices(_GROUP_ROWS):
+                _update_digest(self.digest, group)
+                self.writer.write_table(group.to_arrow(), row_group_size=_GROUP_ROWS)
+        else:
+            # Build streamed rows directly in the writer's schema. This avoids
+            # converting every timestamp and long evidence string twice.
+            table = pa.Table.from_pylist(self.buffer, schema=self.writer.schema)
+            _update_digest(self.digest, pl.from_arrow(table))
+            self.writer.write_table(table, row_group_size=_GROUP_ROWS)
         self.buffer.clear()
         self.pending = 0
         self.evidence_bytes = 0
-        for group in frame.iter_slices(_GROUP_ROWS):
-            _update_digest(self.digest, group)
-            self.writer.write_table(group.to_arrow(), row_group_size=_GROUP_ROWS)
 
     def finish(self):
         if self.destination is None:

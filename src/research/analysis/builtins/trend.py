@@ -303,6 +303,7 @@ class TrendLogic(BaseChartLogic):
         )
         visible_ids = {trend.trend_id for trend in visible}
         output = deepcopy(result)
+        output.help_labels = dict(zip(result.messages[:2], ("Reading intervals", "Line colors")))
         output.overlays = [overlay for overlay in output.overlays if overlay["id"] in visible_ids]
         uncertain_count = 0
         for table in output.tables:

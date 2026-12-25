@@ -87,6 +87,8 @@ def run(ctx):
     assert calls() == ["Original:2"]
     assert any("Original findings" in item.value for item in app.markdown)
     assert any("A text-only report" in item.value for item in app.markdown)
+    assert any("Select a finding" in item.proto.help for item in app.markdown)
+    assert not any("Select a finding" in item.value for item in app.caption)
     assert not any(item.key == f"chart-display-{text_only}-visible" for item in app.checkbox)
     assert len(rendered[-1]["overlays"]) == 1
     assert any(item.label == "Analysis event" for item in app.selectbox)

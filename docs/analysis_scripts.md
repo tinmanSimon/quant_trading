@@ -168,7 +168,7 @@ Price is the default when no panel is supplied. Panes follow the main chart.
 The dashboard derives layer controls from the result; hiding layers or the
 entire analysis never recalculates it. Text-only results have no chart controls.
 
-Navigation above the chart offers a group filter, searchable findings, Previous,
+Navigation below the chart offers a group filter, searchable findings, Previous,
 and Next. Navigation preserves the current zoom and centers points or interval
 midpoints. Selecting a signal
 table row also navigates. Hidden layers retain their findings. Coordinates stay

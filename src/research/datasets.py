@@ -23,7 +23,7 @@ from .availability import resampled_record
 from .errors import PreflightError, ResearchError
 from .instruments import ExpectedBar, Instrument, expected_bars
 from .modes import ADJUSTED_PRICE_NOTE, ADJUSTED_RETURN_BASIS, validate_research_mode
-from .processed import AdjustmentValidation, validate_processed_source
+from .processed import AdjustmentValidation, timestamp_set, validate_processed_source
 
 
 @dataclass(frozen=True)
@@ -205,6 +205,7 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
         registry = discover_processors()
     frames, bar_map, sources, instrument_specs = {}, {}, {}, {}
     schedule_cache = {}
+    schedule_issues = {}
     session_windows = {}
     schedule_fingerprints = {}
     cache = pipeline.store.validation_cache
@@ -248,6 +249,15 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                         [bar.timestamp.isoformat(), bar.open.isoformat(), bar.close.isoformat()]
                         for bar in schedule_cache[instrument.calendar]
                     ]).encode()).hexdigest()
+                    # Check the immutable full schedule once, before applying
+                    # any ticker-specific history or gap allowances.
+                    grid = schedule_cache[instrument.calendar]
+                    cutoff = min(as_of, end)
+                    schedule_issues[instrument.calendar] = (
+                        tuple(bar.timestamp for bar in grid if bar.close > cutoff),
+                        tuple(bar.timestamp for bar in grid
+                              if start <= bar.timestamp < end and not start <= bar.open < end),
+                    )
                     if trade_valid_stretches:
                         # Reuse the same label for tickers missing the same slot.
                         timestamp_labels.update((b.timestamp, b.timestamp.isoformat())
@@ -265,11 +275,9 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                             bar for bar in daily if bar.close.astimezone(ZoneInfo("America/New_York")).time() < time(16)
                         )
                     early_closes = early_close_cache[instrument.calendar]
-                unfinished = tuple(bar.timestamp for bar in bars if bar.close > min(as_of, end))
+                unfinished, invalid_opens = schedule_issues[instrument.calendar]
                 if unfinished:
                     issues.append(DataIssue(symbol, "unfinished_bars", "Requested bars are not complete by the interval end/as_of.", unfinished))
-                invalid_opens = tuple(bar.timestamp for bar in bars
-                                      if start <= bar.timestamp < end and not start <= bar.open < end)
                 if invalid_opens:
                     issues.append(DataIssue(symbol, "out_of_range_opens", "Requested session opens fall outside the execution interval.", invalid_opens))
                 selection = DataQuery(layer=layer, provider=provider, symbol=symbol, timeframe=timeframe,
@@ -296,7 +304,7 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                     absent = frozenset()
                     if fill_gaps or trade_valid_stretches:
                         frame = _read_window(pipeline, items, bars[0].timestamp, end)
-                        actual = set(frame["timestamp"].to_list())
+                        actual = timestamp_set(frame["timestamp"])
                         if fill_gaps:
                             candidates = _isolated_gaps(bars, actual, items)
                         if trade_valid_stretches:
@@ -383,7 +391,7 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                     reused += 1
                     bars = bars[prefix_count:]
                 else:
-                    actual = set(frame["timestamp"].to_list())
+                    actual = timestamp_set(frame["timestamp"])
                     if fill_gaps and layer == "raw":
                         fillable = _isolated_gaps(bars, actual, items)
                     if trade_valid_stretches:

@@ -17,7 +17,9 @@ from .trend_overlays import trend_descriptors
 
 @lru_cache(maxsize=1)
 def _plotly_bundle():
-    return get_plotlyjs()
+    # Streamlit's native charts can install a different Plotly on window.
+    # Our plots must use the same local runtime for creation and subsequent fits.
+    return get_plotlyjs() + "\nwindow.__quantPlotly = window.Plotly;\n"
 
 
 def _javascript():
@@ -125,14 +127,17 @@ def window_payload(series, *, chart_id, timeframe, timezone, title="", request=N
 
 
 def render_series_chart(series, *, chart_id, timeframe, timezone, title="", trends=(), overlays=(),
-                        overlay_revision=0, navigation_command=None):
+                        overlay_revision=0, navigation_command=None, follow_id=None):
     key = "market-price-chart-" + chart_id
     state = st.session_state.get(key, {})
     request = state.get("viewport") if isinstance(state, dict) else getattr(state, "viewport", None)
     payload = window_payload(series, chart_id=chart_id, timeframe=timeframe, timezone=timezone,
                              title=title, request=request, trends=trends, overlays=overlays,
                              overlay_revision=overlay_revision, navigation_command=navigation_command)
+    if follow_id is not None:
+        payload["follow_id"] = follow_id
+    payload["fit_viewport"] = True
     component = _renderer()
-    component(data=payload, key=key, height=payload["figure"]["layout"]["height"] + 170,
+    component(data=payload, key=key, height="content",
               width="stretch", default={"viewport": None},
               on_viewport_change=lambda: None)

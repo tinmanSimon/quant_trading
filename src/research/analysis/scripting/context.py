@@ -90,8 +90,7 @@ class AnalysisContext:
     @classmethod
     def from_logic(cls, context, shared_cache=None):
         _validate_frame(context.frame)
-        selected = completed_prefix(context.frame, timeframe=context.timeframe,
-                                    cutoff=context.cutoff, session_timezone=context.session_timezone)
+        selected = context.completed_frame
         if "source_index" in selected.columns:
             selected = selected.drop("source_index")
         selected = selected.with_columns(pl.int_range(0, pl.len(), dtype=pl.Int64).alias("source_index"))
@@ -141,6 +140,8 @@ class AnalysisContext:
         self.cutoff = (bar_available_at(as_of, timeframe=original.timeframe,
                                        session_timezone=original.session_timezone)
                        if as_of is not None else original.cutoff)
+        if original.completed_at_source:
+            self.cutoff = min(self.cutoff, original.cutoff)
         self.session_timezone = original.session_timezone
         return self
 

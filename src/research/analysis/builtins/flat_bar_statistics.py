@@ -116,6 +116,12 @@ class FlatBarStatisticsLogic(BaseChartLogic):
             raise ValueError("high_percentage must be a finite number greater than zero; 102 means 102% of open.")
         return {**FlatConfig.from_dict(values).to_dict(), "high_percentage": float(percentage)}
 
+    def present(self, result, config):
+        output = super().present(result, config)
+        labels = ("Red bar ratio", "High threshold", "Missing bars", "Return volatility", "Last month")
+        output.help_labels = dict(zip(result.messages[1:], labels))
+        return output
+
     def calculate(self, context, config, progress=None):
         values = self.validate(config)
         flat_config = FlatConfig.from_dict({key: value for key, value in values.items()

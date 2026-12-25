@@ -144,6 +144,11 @@ class Pipeline:
             except Exception as exc:
                 raise ProcessingError(f"{identity.label(index)} failed: {exc}") from exc
 
+    def verified_processors(self) -> tuple[Processor, ...]:
+        """Return the live steps after checking their identities. Treat them as read-only."""
+        self.verify_identities()
+        return self._processors
+
     def run(self, frame: pl.DataFrame, contract: DataContract) -> ProcessingResult:
         """Chain processor results; contracts are explicit even for an empty pipeline.
 

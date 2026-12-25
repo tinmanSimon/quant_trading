@@ -5,6 +5,7 @@ from collections.abc import Mapping
 import numpy as np
 import polars as pl
 
+from research.availability import is_bar_suffix
 from research.instruments import Instrument, expected_bars
 
 from .engine import _bound, _execution_frame
@@ -13,11 +14,19 @@ from .engine import _bound, _execution_frame
 class _Rows:
     """Materialize only candidate or held bars, not a dict per input row."""
 
+    __slots__ = ("frame", "_index", "_row")
+
     def __init__(self, frame):
         self.frame = frame
+        self._index = self._row = None
 
     def __getitem__(self, index):
-        return self.frame.row(index, named=True)
+        # A held bar is visited for exits, entries and valuation. Keep only
+        # that ticker's latest materialized row, private to this simulation.
+        if self._index != index:
+            self._row = self.frame.row(index, named=True)
+            self._index = index
+        return self._row
 
 
 def _clock(calendar, stamps, daily):
@@ -65,10 +74,10 @@ class SignalSchedule:
         # XNYS preflight allows missing prefixes only. Use views into a
         # single clock so a late IPO doesn't require its own timestamp map.
         longest = max(frames, key=lambda s: frames[s].height)
-        calendar = bar_times[longest]
+        grid = bar_times[longest]
         daily = strategy.execution_timeframe == "1d"
-        pairs = _clock(calendar, frames[longest]["timestamp"], daily)
-        checked = {(id(calendar), len(pairs))}
+        pairs = _clock(grid, frames[longest]["timestamp"], daily)
+        checked = {(id(grid), len(pairs))}
         clock = np.asarray(pairs, dtype=object)
         labels = pl.Series([a.replace(hour=0, minute=0, second=0, microsecond=0) if daily else a for a, _ in pairs], dtype=pl.Datetime("us", "UTC"))
         begin = last = labels.search_sorted(end, side="left")
@@ -76,15 +85,18 @@ class SignalSchedule:
             raise ValueError("No complete execution grid in the requested interval.")
         for symbol in self.symbols:
             frame = _execution_frame(frames, symbol)
-            if frame["symbol"].n_unique() != 1 or frame["symbol"][0] != symbol:
+            if frame.is_empty() or not (frame["symbol"] == symbol).all(ignore_nulls=False):
                 raise ValueError("Portfolio frame must contain exactly its keyed ticker.")
             self.rows[symbol] = _Rows(frame)
             calendar = bar_times[symbol]
             stamps = frame["timestamp"].cast(labels.dtype)
             offset = len(pairs) - frame.height
             key = id(calendar), frame.height
+            # Suffixes containing the exact bars already checked above need
+            # only their frame labels verified. Validate other calendars in full.
             if (offset < 0 or not stamps.equals(labels.slice(offset))
-                    or key not in checked and _clock(calendar, stamps, daily) != pairs[offset:]):
+                    or (key not in checked and not is_bar_suffix(grid, calendar, offset)
+                        and _clock(calendar, stamps, daily) != pairs[offset:])):
                 raise ValueError(f"{symbol} execution timestamps differ from the calendar grid.")
             checked.add(key)
             self.times[symbol] = clock[offset:]

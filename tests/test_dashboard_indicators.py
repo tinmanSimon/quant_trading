@@ -72,6 +72,8 @@ def test_indicators_customize_add_remove_and_restore(tmp_path, monkeypatch):
     assert calls == [] and rendered[-1] == []
     apply()
     assert calls == [14, 7]
+    assert any("20 earlier completed bars" in item.proto.help for item in app.caption)
+    assert not any("Initialized with" in item.value for item in app.caption)
     panels = {item["panel"]["id"] for item in rendered[-1]}
     assert panels == {f"{identifier}:indicator" for identifier in (first, second, third)}
     assert any(item["type"] == "bar" for item in rendered[-1])

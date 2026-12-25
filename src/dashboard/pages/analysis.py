@@ -11,27 +11,32 @@ from dashboard.batch_analysis.state import BatchJob, analysis_memory, job_key
 from dashboard.components.analysis_selection import select_analyses
 from dashboard.components.source_controls import _date_fields, _provider_choice, _tickers
 from dashboard.pages.processing import pipeline_label
+from dashboard.state.simulation import refresh_if_changed
 from research.analysis.batch import BatchRequest, BatchRunner, BatchStore
 from research.analysis.batch.models import default_strict_validation
 from research.analysis.scripting.discovery import load_registry
+from research.simulation.clock import completed_end
 
 
 def _source_selection(research, memory):
-    layer = memory.widget(st.radio, "Layer", options=["raw", "processed"],
+    simulation = getattr(research, "simulation", None)
+    layer = memory.widget(st.radio, "Layer", options=[simulation.layer] if simulation else ["raw", "processed"],
                           horizontal=True, key="batch-layer")
     # Metadata changes invalidate the session cache; settings edits need no
     # catalog connection or store lock. Run preparation still pins fresh data.
     catalog = research.pipeline.store.catalog_path
     revision = tuple((path.stat().st_mtime_ns, path.stat().st_size) if path.exists() else None
                      for path in (catalog, catalog.with_suffix(".duckdb.wal")))
-    cache_key = (str(catalog), layer, revision)
+    cache_key = (str(catalog), layer, revision, (simulation.run_id, simulation.now) if simulation else None)
     cached = st.session_state.get("_batch_source_catalog")
     if cached is None or cached[0] != cache_key:
-        cached = (cache_key, research.pipeline.list_datasets(DataQuery(layer=layer)))
+        cached = (cache_key, research.pipeline.choices() if simulation else
+                  research.pipeline.list_datasets(DataQuery(layer=layer)))
         st.session_state["_batch_source_catalog"] = cached
     items = cached[1]
     if not items:
-        st.info("No matching active local datasets. Fetch or process data before starting a new run.")
+        st.info("No bars have closed yet. Advance time in the sidebar." if simulation else
+                "No matching active local datasets. Fetch or process data before starting a new run.")
         return None
     provider = _provider_choice((item.request.provider for item in items), key="batch-provider", memory=memory)
     items = [item for item in items if item.request.provider == provider]
@@ -48,13 +53,15 @@ def _source_selection(research, memory):
     all_symbols = memory.widget(st.checkbox, "Select all available tickers", key="batch-all-tickers")
     selected = memory.widget(st.multiselect, "Tickers", options=symbols, key="batch-tickers",
                              disabled=all_symbols)
-    pasted = memory.widget(st.text_area, "Additional tickers", key="batch-extra-tickers",
-                           placeholder="AAPL, MSFT, NVDA", help="Separate symbols with commas, spaces, or newlines.")
+    pasted = "" if simulation else memory.widget(
+        st.text_area, "Additional tickers", key="batch-extra-tickers",
+        placeholder="AAPL, MSFT, NVDA", help="Separate symbols with commas, spaces, or newlines.")
     tickers = list(dict.fromkeys((symbols if all_symbols else selected) + _tickers(pasted, provider)))
     st.caption(f"{len(tickers):,} tickers selected. Missing local data is reported per ticker.")
     first = min(item.first_timestamp for item in items).date()
-    last = (max(item.last_timestamp for item in items) + timedelta(days=1)).date()
-    start, end = _date_fields("batch", first=first, last=last, memory=memory)
+    last = None if simulation else (max(item.last_timestamp for item in items) + timedelta(days=1)).date()
+    start, end = _date_fields("batch", first=first, last=last, memory=memory,
+                              cutoff=simulation.now if simulation else None)
     workers = memory.widget(st.number_input, "Concurrent tickers", min_value=1, max_value=8,
                             value=1, step=1, key="batch-workers",
                             help="Each worker loads one ticker. Start with one; more workers use more memory.")
@@ -74,17 +81,21 @@ def _source_selection(research, memory):
     session_timezone = memory.widget(right.text_input, "Session timezone", value="America/New_York",
                                      key=f"batch-session-timezone-{provider}",
                                      help="Timezone used for session boundaries and analysis bar completion.")
+    if simulation and strict_validation:
+        end = completed_end(end, [timeframe])
     if start >= end:
         st.error("The end must be later than the start.")
         return None
     return dict(tickers=tickers, layer=layer, provider=provider, timeframe=timeframe,
                 pipeline_id=pipeline_id, start=start, end=end, workers=workers,
-                strict_validation=strict_validation, calendar=calendar, session_timezone=session_timezone)
+                strict_validation=strict_validation, calendar=calendar, session_timezone=session_timezone,
+                as_of=simulation.now if simulation else None)
 
 
 def _saved_results(store, memory, job):
     from dashboard.batch_analysis.results import render_run_results
 
+    refresh_if_changed()
     if job and not job.running and not job.notified:
         job.notified = True
         # End polling and re-enable Run after a background worker completes.
@@ -160,6 +171,7 @@ def _saved_results(store, memory, job):
 
 @st.fragment
 def _new_analysis_run(research, memory):
+    refresh_if_changed()
     job = st.session_state.get(job_key(memory))
     try:
         with st.expander("New analysis run", expanded=True):

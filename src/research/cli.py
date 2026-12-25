@@ -129,6 +129,11 @@ def main(argv=None):
             sub.add_argument("--skip-initial-missing-bars", action="store_true",
                              help="Start late tickers after available warm-up history; interior or trailing gaps still fail.")
     commands.add_parser("list-runs")
+    export = commands.add_parser("export-run", help="Save a complete backtest and strategy summary as a ZIP.")
+    export.add_argument("run_id")
+    export.add_argument("destination", type=Path)
+    restore = commands.add_parser("import-run", help="Verify and restore a backtest ZIP into Saved runs.")
+    restore.add_argument("archive", type=Path)
     args = parser.parse_args(argv)
     if args.command == "backtest":
         if args.workers is not None and args.workers < 1:
@@ -138,6 +143,12 @@ def main(argv=None):
         app = Research(args.data_dir, args.runs_dir)
         if args.command == "list-runs":
             print(json.dumps(app.list_runs(), indent=2))
+            return 0
+        if args.command == "export-run":
+            print(app.export_run(args.run_id, args.destination))
+            return 0
+        if args.command == "import-run":
+            print(app.import_run(args.archive).run_id)
             return 0
         query = dict(tickers=args.tickers, start=args.start, end=args.end, timeframe=args.timeframe)
         if args.command == "fetch":

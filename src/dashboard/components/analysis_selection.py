@@ -20,7 +20,7 @@ def _needs_json_controls(schema):
                    for value in schema.get(key, [])))
 
 
-def _configuration(definition, memory, prefix, values):
+def _configuration(definition, memory, prefix, values, *, show_empty=True):
     schema = definition.schema
     properties = schema.get("properties", {})
     groups = schema.get("x-ui-groups", [])
@@ -41,7 +41,8 @@ def _configuration(definition, memory, prefix, values):
                 raise ValueError(f"Chart setting {name!r} appears in more than one group.")
             assigned.add(name)
     if not properties and schema.get("additionalProperties") is False:
-        st.caption("This logic has no configurable settings.")
+        if show_empty:
+            st.caption("This logic has no configurable settings.")
         return {}
     if schema.get("additionalProperties") is not False or _needs_json_controls(schema):
         return _json_editor("Configuration", schema, values, memory, prefix + "-json")

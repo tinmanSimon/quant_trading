@@ -58,6 +58,19 @@ def test_distinct_calendar_prefixes_cost_more_than_repeated_views():
     assert wm.MemoryGuard(different, 8).private > wm.MemoryGuard(shared, 8).private
 
 
+def test_auto_rechecks_actual_headroom_after_mapping_without_raising_manual_limit(monkeypatch):
+    snapshot = _feed("15m", 23_000)
+    monkeypatch.setattr(wm.loky, "cpu_count", lambda *, only_physical_cores: 8)
+    monkeypatch.setattr(wm, "_available_memory", lambda: 24 * _GIB)
+    assert wm.MemoryGuard(snapshot, 3).mapped_limit(144, auto=True) == 8
+    assert wm.MemoryGuard(snapshot, 3).mapped_limit(5, auto=True) == 5
+    assert wm.MemoryGuard(snapshot, 3).mapped_limit(144, auto=False) == 3
+    monkeypatch.setattr(wm, "_available_memory", lambda: None)
+    assert wm.MemoryGuard(snapshot, 3).mapped_limit(144, auto=True) == 3
+    monkeypatch.setattr(wm, "_available_memory", lambda: 3 * _GIB)
+    assert wm.MemoryGuard(snapshot, 3).mapped_limit(144, auto=True) == 1
+
+
 def test_throttle_recovers_and_critical_pressure_interrupts(monkeypatch):
     guard = wm.MemoryGuard(_feed("15m", 20_000), 8)
     monkeypatch.setattr(wm, "_available_memory", lambda: 20 * _GIB)

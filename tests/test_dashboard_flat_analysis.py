@@ -75,6 +75,8 @@ def test_market_data_flat_analysis_draws_final_periods_and_toggles_without_recal
     app.button(key="chart-logic-apply").click().run()
     assert not app.exception and not app.error
     assert len(calculations) == 1
+    assert any("Every candle's high and low" in item.proto.help for item in app.caption)
+    assert not any("Every candle's high and low" in item.value for item in app.caption)
     assert calculations[0]["band_width_mode"] == ("automatic" if automatic else "fixed")
     assert calculations[0]["long_bar_filter"] is automatic
     periods = _periods(app)

@@ -28,9 +28,9 @@ def render_logic_display_controls(run, memory, registry=None):
         instances.append((index, spec))
     if not instances:
         return run
-    st.subheader("Chart display and filters")
-    st.caption("These controls update the chart immediately using calculated results. "
-               "Change calculation settings above and click Apply only when new results are needed.")
+    st.subheader("Chart display and filters",
+                 help="Display changes update the chart immediately using calculated results. "
+                      "To recalculate, change the settings under Chart logic and click Apply.")
     definitions = {(item.name, item.version): item for item in registry.definitions()}
     configs, visibility = {}, {}
     for index, spec in instances:

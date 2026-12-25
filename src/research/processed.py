@@ -1,17 +1,22 @@
 """Verify processed provenance and the availability of derived price bars."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
+import json
+
+import polars as pl
 
 from data_pipeline import DataPipeline
 from data_pipeline.processing import (
-    DataContract, Processor, ProcessorRegistry, ResampleRegularHours1h, ResampleRegularHours4h,
+    DataContract, Pipeline, Processor, ProcessorRegistry, ResampleRegularHours1h, ResampleRegularHours4h,
 )
 from data_pipeline.processing.processors.price_adjustment import AdjustCorporateActions
 from data_pipeline.storage.models import StoredDataset
 
 from .errors import ResearchError
 from .instruments import ExpectedBar
+from .lineage import parent_timestamps, validation_source
 from .modes import ADJUSTED_PRICE_BASIS, TRANSFORMED_ADJUSTED_PRICE_BASIS, validate_research_mode
 from .timeframes import bar_duration
 
@@ -29,6 +34,8 @@ class AdjustmentValidation:
     registry: ProcessorRegistry | None = None
     specs: list | None = None
     processors: tuple[Processor, ...] = ()
+    grid: tuple[ExpectedBar, ...] = ()
+    quarters: tuple[tuple[datetime, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -48,16 +55,22 @@ def _load_processors(item, registry, cache):
     specs = configured.identities
     if not specs or configured.fingerprint != item.pipeline_id:
         raise ResearchError("Processed pipeline fingerprint does not match its effective processor configuration.")
-    processors = tuple(registry.create(s["name"], s["version"], s["config"]) for s in specs)
     # Automatic adjustment can follow resampling. Cache both orders without
     # reordering steps or sharing custom processors that may have mutable state.
-    if cache is not None and tuple(map(type, processors)) in (
+    # Registry.load already constructed these exact frozen built-ins and
+    # checked their config. Avoid parsing the entire action snapshot twice.
+    processors = (configured.verified_processors()
+                  if type(configured) is Pipeline and configured.canonical_json == item.processors_json else ())
+    if tuple(map(type, processors)) not in (
         (AdjustCorporateActions,), (ResampleRegularHours1h,), (ResampleRegularHours4h,),
         (AdjustCorporateActions, ResampleRegularHours1h),
         (AdjustCorporateActions, ResampleRegularHours4h),
         (ResampleRegularHours1h, AdjustCorporateActions),
         (ResampleRegularHours4h, AdjustCorporateActions),
     ):
+        processors = tuple(registry.create(s["name"], s["version"], s["config"]) for s in specs)
+        return specs, processors
+    if cache is not None:
         cache.registry = registry
         cache.pipeline_id = item.pipeline_id
         cache.text = item.processors_json
@@ -98,20 +111,20 @@ def validate_processed_source(
     validate_research_mode(research_mode, layer="processed")
     if item.layer != "processed" or not item.active or item.pipeline_id != pipeline_id:
         raise ResearchError("Processed revision does not match the selected active pipeline.")
-    specs, processors = _load_processors(item, registry, adjustment_cache)
+    checked = validation_source(pipeline, item)
+    specs, processors = _load_processors(checked, registry, adjustment_cache)
     if not item.parent_ids or len(set(item.parent_ids)) != len(item.parent_ids):
         raise ResearchError("Processed revision requires distinct, exact raw parent revisions.")
 
     parents = []
     for parent_id in item.parent_ids:
         if parent_id not in parent_cache:
-            parent = pipeline.get_metadata(parent_id)
+            parent, stamps = parent_timestamps(pipeline, item.dataset_id, parent_id)
             if parent.layer != "raw":
                 raise ResearchError("Processed lineage must point to raw source revisions.")
             # Verify the immutable source checksum, even when the parent is
             # historical. Never replace a selected parent with an active query.
-            frame = pipeline.read_dataset(parent_id)
-            parent_cache[parent_id] = (parent, frame["timestamp"])
+            parent_cache[parent_id] = (parent, stamps)
         parents.append(parent_cache[parent_id][0])
     identities = {(parent.request.dataset, parent.request.provider,
                    parent.request.symbol, parent.contract) for parent in parents}
@@ -163,7 +176,7 @@ def validate_processed_source(
             raise ResearchError(f"Processor {spec['name']!r} must declare its backtest calendar validation.")
         calendar_validator(selected_bars, input_contract=contract, output_contract=next_contract)
         contract = next_contract
-    if contract != item.contract:
+    if contract != checked.contract:
         raise ResearchError("Processed output timeframe/contract does not match its processor pipeline.")
     # Only these built-ins preserve the correspondence between raw 15m
     # labels and output buckets. An intermediate filter or custom processor
@@ -175,7 +188,7 @@ def validate_processed_source(
     if resampled:
         coverage = _resampled_coverage(
             parents, parent_cache, item, bars, unavailable_timestamps,
-            drop=steps[0].incomplete == "drop", signal_feed=signal_feed,
+            drop=steps[0].incomplete == "drop", signal_feed=signal_feed, cache=adjustment_cache,
         )
     else:
         coverage = SourceCoverage(fillable=_validate_parent_coverage(
@@ -197,18 +210,55 @@ def validate_processed_source(
             )
         price_basis = (TRANSFORMED_ADJUSTED_PRICE_BASIS if other_price_transformation
                        else ADJUSTED_PRICE_BASIS)
-    return specs, parents, price_basis, coverage
+    # A simulation verifies the exact recipe privately. Its saved manifest
+    # must not publish that recipe's full schedule or future corporate actions.
+    public_specs = specs if checked is item else json.loads(item.processors_json)
+    return public_specs, parents, price_basis, coverage
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_LABEL_CACHE_SIZE = 131_072
+
+
+@lru_cache(maxsize=_LABEL_CACHE_SIZE)
+def _utc_datetime(milliseconds):
+    return _EPOCH + timedelta(milliseconds=milliseconds)
+
+
+def timestamp_set(series):
+    """Share repeated UTC labels, never a ticker's membership in the grid."""
+    if series.dtype == pl.Datetime("ms", "UTC") and len(series) <= _LABEL_CACHE_SIZE and not series.null_count():
+        return set(map(_utc_datetime, series.to_physical().to_list()))
+    return set(series.to_list())
 
 
 def _source_timestamps(parents, parent_cache, first, last):
     actual = set()
     for parent in parents:
         timestamps = parent_cache[parent.dataset_id][1]
-        actual.update(timestamps.filter((timestamps >= first) & (timestamps < last)).to_list())
+        actual.update(timestamp_set(timestamps.filter((timestamps >= first) & (timestamps < last))))
     return actual
 
 
-def _resampled_coverage(parents, parent_cache, item, bars, absent, *, drop, signal_feed):
+def _quarter_slots(bars, step, cache):
+    # The required input times are fixed by the session, including early
+    # closes. Only the presence of those times varies between revisions.
+    if cache is not None and cache.grid is bars:
+        return cache.quarters
+    slots = []
+    for bar in bars:
+        stamp = bar.open
+        group = []
+        while stamp < bar.close:
+            group.append(stamp)
+            stamp += step
+        slots.append(tuple(group))
+    if cache is not None:
+        cache.grid, cache.quarters = bars, tuple(slots)
+    return slots
+
+
+def _resampled_coverage(parents, parent_cache, item, bars, absent, *, drop, signal_feed, cache=None):
     """Check each regular-session interval against its actual 15m slots.
 
     Check absent labels even beyond the output's endpoints: a shortened
@@ -219,20 +269,18 @@ def _resampled_coverage(parents, parent_cache, item, bars, absent, *, drop, sign
     omitted = {b.timestamp for p in parents for b in p.quality.omitted_bars} - actual
     partial, stale = set(), set()
     step = timedelta(minutes=15)
-    for bar in bars:
+    for bar, slots in zip(bars, _quarter_slots(bars, step, cache), strict=True):
         label = bar.timestamp
         if label not in absent and not item.first_timestamp <= label <= item.last_timestamp:
             continue  # Present in another output revision.
-        stamp = bar.open
         any_input, complete = False, True
-        while stamp < bar.close:
+        for stamp in slots:
             if stamp in actual:
                 any_input = True
             elif stamp in omitted:
                 raise ResearchError(f"Explicitly omitted 15m source bar at {stamp.isoformat()}.")
             else:
                 complete = False
-            stamp += step
         if any_input and not complete and not signal_feed:
             # A missing first quarter can backdate a fill. Conversely,
             # dropping a bar for a later gap could erase a real open.

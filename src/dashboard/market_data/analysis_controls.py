@@ -5,6 +5,7 @@ outputs belong to discovered modules; adding a module never needs a UI branch.
 """
 
 from copy import deepcopy
+from dataclasses import replace
 from hashlib import sha256
 import json
 from time import monotonic
@@ -167,7 +168,7 @@ def _signature(registry):
     return sha256(json.dumps(values, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _state(memory, registry, context, selection):
+def _state(memory, registry, context, selection, legacy_identity=None):
     key = _STATE_PREFIX + sha256(memory.scope.encode()).hexdigest()
     signature = _signature(registry)
     state = st.session_state.get(key)
@@ -183,11 +184,28 @@ def _state(memory, registry, context, selection):
             from dashboard.state.migrations import restore_legacy_analysis
             run = restore_legacy_analysis(memory, selection, runner, context)
         state = {"registry_signature": signature, "runner": runner, "run": run}
+        if (run is None and compatible and legacy_identity is not None and selection["applied"]
+                and "simulation_refresh" not in selection):
+            # Only migrate a pre-upgrade simulation snapshot if it matches the
+            # exact old query, data and implementations at this instant.
+            previous = replace(context, identity=legacy_identity)
+            state["migrate_identity"] = runner.restore(snapshot, previous) is not None
         st.session_state[key] = state
     return state
 
 
-def render_logic_controls(context, memory, registry=None):
+def _refresh_due(selection, state, series_key, simulation_clock):
+    """Only follow the clock for logic previously applied to this series and code."""
+    previous = selection.get("simulation_refresh")
+    if not simulation_clock or not series_key or not selection["applied"] or not isinstance(previous, dict):
+        return False
+    clock = previous.get("clock")
+    return (previous.get("series") == series_key and previous.get("registry") == state["registry_signature"]
+            and isinstance(clock, str) and clock < simulation_clock.isoformat())
+
+
+def render_logic_controls(context, memory, registry=None, *, simulation_clock=None, series_key=None,
+                          legacy_identity=None):
     """Return applied results for this source; editing drafts never executes logic."""
     if registry is None:
         if st.button("Reload analyses", key="chart-logic-reload",
@@ -197,16 +215,20 @@ def render_logic_controls(context, memory, registry=None):
         else:
             registry = discover_logics()
     selection = _saved_selection(memory, registry)
-    st.subheader("Chart logic")
-    st.caption("Add analyses and configure their settings, then click Apply to calculate them together. "
-               "Edits and removals stay pending until Apply. Zooming and panning only change the view.")
+    definitions = registry.definitions()
+    instructions = ("Add analyses, configure their settings and click Apply to calculate them together. "
+                    "Edits and removals stay pending until Apply. Zooming and panning only change the view.")
+    if simulation_clock:
+        instructions += " Applied analyses refresh automatically when you advance simulation time."
+    if not definitions:
+        instructions += " Add a script under `secrete_analysis/analyses` to make it selectable."
+    st.subheader("Chart logic", help=instructions)
     for issue in registry.issues:
         st.warning(f"Chart logic discovery: {issue}")
     if selection is None:
         return None
-    state = _state(memory, registry, context, selection)
+    state = _state(memory, registry, context, selection, legacy_identity if simulation_clock else None)
     runner = state["runner"]
-    definitions = registry.definitions()
     choices = {(item.name, item.version): item for item in definitions}
     draft = deepcopy(selection["draft"])
     if choices:
@@ -230,7 +252,7 @@ def render_logic_controls(context, memory, registry=None):
             if isinstance(display_config, dict):
                 selection["display"][identifier] = {"config": deepcopy(display_config), "visible": True}
     else:
-        st.info("No chart logic modules are available. Add a script under secrete_analysis/analyses to make it selectable.")
+        st.info("No chart logic modules are available.")
 
     updated = []
     valid = True
@@ -251,8 +273,12 @@ def render_logic_controls(context, memory, registry=None):
         label = definition.label if definition else f"{spec.name} (version {spec.version})"
         with memory.widget(st.expander, f"{index + 1}. {label}", expanded=True,
                            key=f"chart-logic-card-{spec.instance_id}"):
-            if st.button("Remove", key=f"chart-logic-remove-{spec.instance_id}", help=f"Remove {label} when Apply is clicked"):
-                continue
+            with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+                if definition:
+                    st.markdown("**Settings**", help=definition.description or None, width="content")
+                if st.button("Remove", key=f"chart-logic-remove-{spec.instance_id}",
+                             help=f"Remove {label} when Apply is clicked"):
+                    continue
             if definition is None:
                 st.warning("This saved chart logic module or version is unavailable. Restore the module or remove "
                            "this selection before applying. Its configuration is preserved.")
@@ -260,9 +286,9 @@ def render_logic_controls(context, memory, registry=None):
                 updated.append(saved)
                 valid = False
                 continue
-            st.caption(definition.description)
             try:
-                config = _configuration(definition, memory, f"chart-logic-{spec.instance_id}", spec.config)
+                config = _configuration(definition, memory, f"chart-logic-{spec.instance_id}", spec.config,
+                                        show_empty=False)
                 if spec.name == "flat":
                     # Preserve unknown restored fields so validation can report them.
                     config = {**spec.config, **config}
@@ -279,15 +305,15 @@ def render_logic_controls(context, memory, registry=None):
     status_notice = st.empty()
     if pending:
         pending_notice.caption("Unapplied changes")
-    if updated and current is None:
-        status_notice.info("Click Apply to calculate the selected chart logic for the current market data.")
-    elif not updated and current is None:
-        status_notice.caption("No chart logic selected. The original price and volume chart remains available.")
-    if st.button("Apply", key="chart-logic-apply", type="primary", disabled=not valid):
-        specs = [LogicSpec.from_dict(item) for item in selection["draft"]]
+    if selection["applied"] and current is None:
+        status_notice.caption("No results for the current market data.",
+                              help="Click Apply to calculate the selected chart logic for these bars.")
+    clicked = st.button("Apply", key="chart-logic-apply", type="primary", disabled=not valid)
+    refresh = state.pop("migrate_identity", False) or (
+        (current is None or current.errors) and _refresh_due(selection, state, series_key, simulation_clock))
+    if clicked or refresh:
         indicator = st.empty()
         last_update = 0.0
-        labels = {spec.instance_id: choices[(spec.name, spec.version)].label for spec in specs}
 
         def progress(instance_id, done, total):
             nonlocal last_update
@@ -298,16 +324,20 @@ def render_logic_controls(context, memory, registry=None):
                 last_update = now
 
         try:
+            # Advancing time must neither commit a draft nor lose a pending removal.
+            specs = [LogicSpec.from_dict(item) for item in selection["draft" if clicked else "applied"]]
+            labels = {spec.instance_id: choices[(spec.name, spec.version)].label for spec in specs}
             with st.spinner("Calculating chart logic…"):
                 applied = runner.apply(specs, context, progress=progress)
-        except (ValueError, TypeError) as error:
+        except (KeyError, ValueError, TypeError) as error:
             st.error(f"Invalid chart logic settings: {error}. The last applied results are unchanged.")
         else:
-            pending_notice.empty()
+            if clicked:
+                pending_notice.empty()
+                selection["applied"] = [spec.to_dict() for spec in applied.specs]
+                selection["draft"] = deepcopy(selection["applied"])
             status_notice.empty()
             state["run"] = current = applied
-            selection["applied"] = [spec.to_dict() for spec in applied.specs]
-            selection["draft"] = deepcopy(selection["applied"])
             try:
                 memory.save_chart_analysis(runner.snapshot(applied))
             except (OSError, ValueError, TypeError) as error:
@@ -315,12 +345,14 @@ def render_logic_controls(context, memory, registry=None):
             if applied.errors:
                 st.warning(f"Applied {len(applied.results)} chart logic instance(s); {len(applied.errors)} failed. "
                            "Successful results are shown; failed results have been cleared.")
-            elif specs:
-                st.success(f"Applied {len(specs)} chart logic instance(s).")
-            else:
-                st.success("Chart logic cleared.")
+            elif clicked:
+                st.success(f"Applied {len(specs)} chart logic instance(s)." if specs else "Chart logic cleared.")
         finally:
             indicator.empty()
+    if simulation_clock and series_key and current is not None:
+        selection["simulation_refresh"] = {
+            "series": series_key, "clock": simulation_clock.isoformat(), "registry": state["registry_signature"],
+        }
     return current
 
 

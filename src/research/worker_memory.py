@@ -62,13 +62,14 @@ def _working_set(snapshot, plans=(), layout=None):
     feeds = (snapshot, *snapshot.additional_feeds.values())
     counts = [sum(map(len, feed.bars.values())) for feed in feeds]
     rows = sum(counts)
-    # Histories with equal lengths reuse one calendar. Each distinct prefix can
-    # retain a grid and a view (two pointers per bar), plus int64 close times.
-    clock_slots = sum(sum(set(map(len, feed.bars.values()))) for feed in feeds)
+    # Each distinct start can retain a grid and a view (two pointers per
+    # bar). Preflight grids now share the longest int64 close array per feed.
+    lengths = [set(map(len, feed.bars.values())) for feed in feeds]
+    clock_bytes = sum(16 * sum(sizes) + 8 * max(sizes, default=0) for sizes in lengths)
     # Interpreter, native pools and bounded writers, then per-feed wrappers,
     # position state, calendar references, projections and rule masks.
     base = (256 * _MIB + 4096 * (sum(len(feed.bars) for feed in feeds) + len(snapshot.bars))
-            + 24 * clock_slots + 8 * rows)
+            + clock_bytes + 8 * rows)
     extra = 0
     if plans:
         sizes = {feed.manifest["timeframe"]: n for feed, n in zip(feeds, counts, strict=True)}
@@ -123,6 +124,18 @@ class MemoryGuard:
         _, self.private = _working_set(snapshot, plans, layout)
         self.critical = max(128 * _MIB, min(1024 * _MIB, self.private // 2))
         self.reserve = 2 * self.critical
+
+    def mapped_limit(self, pending, *, auto):
+        """Size the pool against actual free RAM after releasing preflight data."""
+        if auto:
+            # The initial estimate credits only half the frame bytes. Revisit
+            # it once we can measure the savings, keeping the original limit
+            # if memory telemetry is unavailable.
+            available = _available_memory()
+            if available is not None:
+                self.ceiling = min(pending, loky.cpu_count(only_physical_cores=True),
+                                   _capacity(available, self.private))
+        return self.limit(0)
 
     def limit(self, running):
         available = _available_memory()

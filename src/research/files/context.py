@@ -70,7 +70,12 @@ class TradeContext:
     def alpha(self, id, offset=0):
         if type(offset) is not int or offset < 0:
             raise ValueError("Offset must be a nonnegative integer.")
-        return self.history(id, offset + 1)[0]
+        # The scalar accessor is called repeatedly within a trade rule.
+        # Index the native observations directly instead of slicing a tuple.
+        series = self._histories.get(id)
+        if series is None or offset >= len(series):
+            return self.history(id, offset + 1)[0]  # Same declaration errors as history().
+        return series[-1 - offset]
 
     def _value(self, reference, offset):
         return self.alpha(reference, offset) if isinstance(reference, str) else reference

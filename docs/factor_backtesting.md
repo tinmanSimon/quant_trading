@@ -321,6 +321,10 @@ feeds and cache. Small comparisons use up to two local threads to avoid
 process startup costs. Each process maps the same validated market data
 from temporary files and limits its internal numeric thread pools. An
 explicit worker count is an upper limit. A single strategy runs locally.
+After the shared files are ready, **Auto** checks actual memory headroom
+again before starting workers. Tickers with different listing dates can
+share the common part of their calendar while retaining their own start
+times and gap checks.
 
 The scheduler checks available RAM while accounts run. It holds back new
 work when RAM is low. Under critical pressure it can stop the process pool
@@ -337,6 +341,12 @@ aliases can share the same series. Gap resets and warm-up rules still apply.
 Each account retains its own filters, decisions and positions. The cache
 expires when the comparison finishes. Allow temporary disk space for the
 shared data and indicator arrays.
+
+For Python rules, several decisions can read the same completed observation.
+For example, a 15m rule can use the same hourly history until the next hour
+closes. The engine can reuse that immutable history within an account. It
+still checks eligibility and calls the rule with the current account state
+at every eligible decision. Orders retain their original evidence.
 
 Use deterministic alphas that depend only on their declared inputs. Disable
 sharing for calculations with side effects or mutable state. For a sequential
@@ -392,6 +402,9 @@ equity less initial capital, including open positions and execution costs.
 Equal unrounded values share a rank. The leading account opens first.
 Use **Inspect result** to check another account's equity curve, trades,
 orders and stale valuations. **Saved runs** reopens the entire comparison.
+To keep a copy outside the runs directory, [export a full ZIP or a summary
+CSV](../README.md#saved-results-and-reproducibility). Only the ZIP can
+restore the interactive result.
 
 ## Different pipelines by timeframe
 

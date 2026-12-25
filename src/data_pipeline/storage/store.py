@@ -26,7 +26,7 @@ from . import catalog
 from .deletion import DeletionPlan, DeletionReport
 from .layout import contained_path, relative_path
 from .locking import store_lock
-from .models import StoredDataset
+from .models import DatasetRef, StoredDataset
 from .recipes import compact_metadata, validate_recipe
 from .validation_cache import ValidationCache, source_fingerprint
 
@@ -476,6 +476,20 @@ class LocalDataStore:
                 self._verified_path(parent)
             self._read_verified(matching[0])
             return parents, matching[0]
+
+    def active_series(self, layer: str) -> list[DatasetRef]:
+        """List lightweight identities for pinning large selections; reads still verify by ID."""
+        query = DataQuery(layer=layer)
+        with self._session(create=False) as connection:
+            if connection is None:
+                return []
+            rows = connection.execute(
+                "SELECT dataset_id, provider, symbol, timeframe, pipeline_id, first_timestamp "
+                "FROM datasets WHERE active AND layer=? AND dataset=? "
+                "ORDER BY provider, symbol, timeframe, first_timestamp, dataset_id",
+                [query.layer, query.dataset],
+            ).fetchall()
+            return [DatasetRef(*row) for row in rows]
 
     def list_datasets(self, query: DataQuery | None = None) -> list[StoredDataset]:
         """Without a query, list active datasets in both layers."""

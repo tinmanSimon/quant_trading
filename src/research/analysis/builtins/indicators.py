@@ -195,6 +195,8 @@ class _IndicatorLogic(BaseChartLogic):
         result.overlays = []
         if not rows:
             return result
+        if result.messages:
+            result.help_labels[result.messages[0]] = "Initialization"
         panel = result.data["panel"]
         xs = [row["source_index"] for row in rows]
         for key, label, _color_value in self.series:

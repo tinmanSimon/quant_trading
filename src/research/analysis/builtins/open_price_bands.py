@@ -153,6 +153,9 @@ class OpenPriceBandsLogic(BaseChartLogic):
         values = {**{name: field["default"] for name, field in self.display_schema["properties"].items()},
                   **config}
         output = deepcopy(result)
+        for message in result.messages:
+            if message.startswith(("Reference:", "Each bar uses", "Daily session levels use")):
+                output.help_labels[message] = "Opening price"
         output.overlays = [
             overlay for overlay in output.overlays
             if values[f"show_{overlay['id'].rsplit(':', 1)[-1]}"]

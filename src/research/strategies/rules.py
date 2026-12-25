@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import polars as pl
 
-from ..availability import _DAY, _indices, execution_readiness, ready_mask
+from ..availability import CloseTimes, _DAY, _indices, execution_readiness, ready_mask
 from ..factors.panel import weighted_score_expr
 from ..progress import report_progress
 
@@ -48,6 +48,7 @@ class _Clock:
     at_close: bool
     projections: dict = field(default_factory=dict)
     shared: bool = False
+    offset: int | None = None  # Verified suffix of this feed's longest clock.
 
     def index(self, stamp):
         return _indices(self.closes, stamp, self.timeframe == "1d", self.at_close)
@@ -291,14 +292,16 @@ class FactorStore:
         self.clocks, shared = {}, {}
         for tf in strategy.lookbacks:
             feed = snapshots[tf]
+            close_times = CloseTimes(feed.bars.get(s) or () for s in self.symbols)
             for symbol in self.symbols:
                 bars = feed.bars.get(symbol)
                 if not bars or symbol not in feed.frames or feed.frames[symbol].height != len(bars):
                     raise ValueError(f"{symbol}: missing or misaligned {tf} history.")
                 key = tf, id(bars)
                 if key not in shared:
-                    closes = np.fromiter((b.close.timestamp() for b in bars), dtype=np.int64, count=len(bars))
-                    shared[key] = _Clock(tf, closes, strategy.mode == "portfolio" or strategy.execution_timeframe == "1d")
+                    closes, offset = close_times(bars)
+                    at_close = strategy.mode == "portfolio" or strategy.execution_timeframe == "1d"
+                    shared[key] = _Clock(tf, closes, at_close, offset=offset)
                 else:
                     shared[key].shared = True
                 self.clocks[symbol, tf] = shared[key]

@@ -20,11 +20,12 @@ from dashboard.market_data.display_controls import render_logic_display_controls
 from dashboard.market_data.results import render_logic_results
 from dashboard.market_data.navigation import analysis_events
 from dashboard.market_data.chart_view import render_chart_view
+from dashboard.state.market_time import timezone_selector
+from dashboard.state.simulation import scoped_download
 from dashboard.state.workspace import market_memory
 from research.analysis import LogicContext
 from research.analysis.core.omissions import omission_metadata
 from research import Research
-from research.timeframes import INTRADAY_DURATIONS
 
 def _metadata_rows(items):
     return [{
@@ -61,8 +62,7 @@ def _quality(items, start, end, *, present_timestamps=(), show_details=True, ui=
         absent = {bar.timestamp for bar, _ in omitted if bar.timestamp not in present}
         restored = {bar.timestamp for bar, _ in omitted if bar.timestamp in present}
         if absent:
-            st.warning(f"{len(absent)} recorded omitted bars are still absent in this window. "
-                       "Known omissions in the loaded chart window are marked; hover their labels for timestamps.")
+            st.warning(f"{len(absent)} recorded omitted bars are still absent in this window.")
         if restored:
             st.info(f"{len(restored)} previously omitted bars are present in the selected data. Their omission records are historical.")
         if show_details:
@@ -79,8 +79,7 @@ def _quality(items, start, end, *, present_timestamps=(), show_details=True, ui=
                       {bar.timestamp.isoformat() for bar, _ in processed})
         if unresolved:
             st.warning(f"Processed data has {len(unresolved)} unresolved omitted raw-input bars. "
-                       "Their effect on output bars has not been verified. Flat analysis is unavailable "
-                       "until those source omissions are resolved; output timestamps do not establish repairs.")
+                       "Flat analysis is unavailable until those source omissions are resolved.")
         else:
             st.info("Previously omitted source bars are present in the verified raw parents. "
                     "Their omission records are historical.")
@@ -91,10 +90,11 @@ def _quality(items, start, end, *, present_timestamps=(), show_details=True, ui=
                                   else "present in verified raw inputs"),
             } for bar, dataset_id in processed]), hide_index=True)
     if unknown:
-        st.caption(f"Omission history is unavailable for {len(unknown)} selected revision(s). "
-                   "Valid stored values and first/last bounds do not establish complete coverage.")
+        st.caption(f"Omission history is unavailable for {len(unknown)} selected revision(s).",
+                   help="Valid stored values and first/last bounds do not establish complete coverage.")
     elif not omitted and not processed:
-        st.caption("No ingestion omissions were recorded in this window. Backtest preflight checks expected bar coverage separately.")
+        st.caption("No ingestion omissions were recorded in this window.",
+                   help="Backtest preflight checks expected bar coverage separately.")
     return sorted({bar.timestamp for bar, _ in omitted if bar.timestamp not in present})
 
 
@@ -110,7 +110,10 @@ def _chart_csv(pipeline, query, dataset_id=None):
 
 
 def _data_page(research: Research, **render_options):
-    memory = market_memory(str(Path(research.pipeline.store.data_dir).resolve()))
+    scope = str(Path(research.pipeline.store.data_dir).resolve())
+    if simulation := getattr(research, "simulation", None):
+        scope += f":simulation:{simulation.run_id}"
+    memory = market_memory(scope)
     try:
         _render_data_page(research, memory, **render_options)
     finally:
@@ -119,62 +122,104 @@ def _data_page(research: Research, **render_options):
             st.warning(memory.warning)
 
 
-def _render_data_page(research: Research, memory, *, render_chart=render_series_chart,
-                      csv_export=_chart_csv, table_factory=bar_table):
-    st.title("Market data")
-    st.caption("Explore stored bars and their revisions. All chart values come from the verified local data.")
-    layer = memory.widget(st.radio, "Layer", options=["raw", "processed"], horizontal=True, key="browse-layer")
-    include_history = memory.widget(st.checkbox, "Include historical revisions", key="browse-history")
-    items = research.pipeline.list_datasets(DataQuery(layer=layer, include_history=include_history))
+def _market_controls(research, memory, simulation):
+    help_text = (
+        "Drag or scroll to zoom, use the navigator to pan, and double-click to reset. "
+        "Charts open on the latest 50 bars. Prices and volume scale to the visible bars. "
+        "Missing periods are compressed. Zoom out for summaries grouped by New York trading dates. "
+        "Zoom in for more detail on sampled overlays."
+    )
+    if simulation:
+        help_text += " Charts, indicators and exports use only bars closed by the simulation clock."
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+        st.subheader("Market data", help=help_text, anchor=False, width="content")
+        sources = st.popover("Source & revisions", icon=":material/database:", key="browse-sources")
+    layer_field, ticker_field, series_field = st.columns(3)
+    layer = memory.widget(layer_field.radio, "Layer", options=[simulation.layer] if simulation else ["raw", "processed"],
+                          horizontal=True, key="browse-layer",
+                          help="Raw bars come from the provider. Processed bars use a saved pipeline.")
+    if simulation:
+        items = research.pipeline.choices()
+    else:
+        include_history = memory.widget(sources.checkbox, "Include historical revisions", key="browse-history")
+        items = research.pipeline.list_datasets(DataQuery(layer=layer, include_history=include_history))
     if not items:
-        st.info("No matching local datasets. Open Fetch to download your first batch.")
+        st.info("No bars have closed yet. Advance time in the sidebar." if simulation else
+                "No matching local datasets. Open Fetch to download your first batch.")
         return
-    provider = _provider_choice((item.request.provider for item in items), key="browse-provider", memory=memory)
+    with sources:
+        provider = _provider_choice((item.request.provider for item in items), key="browse-provider", memory=memory)
     items = [item for item in items if item.request.provider == provider]
-    search = memory.widget(st.text_input, "Find a ticker", placeholder="AAPL", key="browse-search")
-    symbols = sorted({item.request.symbol for item in items if search.upper() in item.request.symbol.upper()})
-    if not symbols:
-        st.info("No tickers match this search.")
-        return
-    symbol = memory.widget(st.selectbox, "Ticker", options=symbols, key="browse-symbol")
-    symbol_items = [item for item in items if item.request.symbol == symbol]
+    symbols = sorted({item.request.symbol for item in items})
+    symbol = memory.widget(ticker_field.selectbox, "Ticker", options=symbols, key="browse-symbol",
+                           help="Type in the dropdown to search all tickers from the selected provider.")
+    symbol_items = (research.pipeline.list_datasets(DataQuery(layer=layer, provider=provider, symbol=symbol))
+                    if simulation else [item for item in items if item.request.symbol == symbol])
     identities = sorted({(item.request.provider, item.request.timeframe, item.pipeline_id) for item in symbol_items})
-    identity = memory.widget(st.selectbox, "Data series", options=identities, key="browse-series",
-                            format_func=lambda value: f"{value[0]} · {value[1]}" + (f" · {pipeline_label(research, value[2], symbol_items)}" if value[2] else ""))
+
+    def series_label(value):
+        source, timeframe, recipe = value
+        suffix = f" · {pipeline_label(research, recipe, symbol_items)}" if recipe else ""
+        return f"{source} · {timeframe}{suffix}"
+
+    identity = memory.widget(series_field.selectbox, "Data series", options=identities, key="browse-series",
+                             format_func=series_label,
+                             help="Choose a timeframe and processing pipeline. Intraday candles show their "
+                                  "opening time. The last bar of a session can be shorter than the interval.")
     matching = [item for item in symbol_items
                 if (item.request.provider, item.request.timeframe, item.pipeline_id) == identity]
-    mode = memory.widget(st.radio, "Read", options=["Active batches together", "One exact revision"],
-                        horizontal=True, key="browse-read")
+    mode = memory.widget(sources.radio, "Read", options=["Active batches together", "One exact revision"],
+                         key="browse-read")
+    dataset_id = None
     if mode == "One exact revision":
-        selected_id = memory.widget(st.selectbox, "Revision", options=[item.dataset_id for item in matching], key="browse-revision",
-                                  format_func=lambda value: next(
-                                      f"{item.dataset_id[:12]} · {item.first_timestamp.date()} to {item.last_timestamp.date()} · "
-                                      f"{'active' if item.active else 'historical'}"
-                                      for item in matching if item.dataset_id == value))
-        selected = [item for item in matching if item.dataset_id == selected_id]
+        labels = {item.dataset_id: f"{item.dataset_id[:12]} · {item.first_timestamp.date()} to "
+                  f"{item.last_timestamp.date()} · {'active' if item.active else 'historical'}" for item in matching}
+        dataset_id = memory.widget(sources.selectbox, "Revision", options=list(labels), key="browse-revision",
+                                   format_func=labels.get)
+        selected = [item for item in matching if item.dataset_id == dataset_id]
     else:
         selected = [item for item in matching if item.active]
         if not selected:
-            st.info("This series has no active revisions; select an exact historical revision to view it.")
+            st.info("No active revisions. Open Source & revisions and choose One exact revision.")
             return
     lower = min(item.first_timestamp for item in selected)
     upper = max(item.last_timestamp for item in selected)
-    window_key = f"browse-{symbol}-{identity}-{mode}-{selected[0].dataset_id if mode == 'One exact revision' else 'active'}"
-    start, end = _date_fields(window_key, first=lower.date(), last=(upper + timedelta(days=1)).date(), memory=memory)
-    timezone = memory.widget(st.selectbox, "Display timezone (intraday bars)",
-                             options=["America/New_York", "UTC", "Asia/Shanghai"], key="browse-timezone")
+    window_key = f"browse-{symbol}-{identity}-{mode}-{dataset_id or 'active'}"
+    left, middle, right = st.columns(3)
+    start, end = _date_fields(window_key, first=lower.date(), last=(upper + timedelta(days=1)).date(), memory=memory,
+                              cutoff=simulation.now if simulation else None, columns=(left, middle))
+    with right:
+        timezone = timezone_selector("Display timezone", key="browse-timezone",
+                                     memory=None if simulation else memory)
     if start >= end:
         st.error("The end must be later than the start.")
         return
-    st.caption("Drag to zoom, scroll to zoom, or use the overview navigator. Double-click to reset. "
-               "Candles are equally spaced: periods without stored bars are compressed. "
-               "Price and volume scales fit the visible bars automatically. "
-               "Daily and longer bars retain their session-date labels in every timezone.")
-    if identity[1] in INTRADAY_DURATIONS:
-        st.caption("Each candle is labeled by its start. The final bar of a trading session may be shorter than the selected interval.")
     query = DataQuery(layer=layer, provider=identity[0], symbol=symbol, timeframe=identity[1],
                       pipeline_id=identity[2] or None, start=start, end=end)
-    dataset_id = selected[0].dataset_id if mode == "One exact revision" else None
+    return query, selected, dataset_id, window_key, timezone
+
+
+def _render_data_page(research: Research, memory, *, render_chart=render_series_chart,
+                      csv_export=_chart_csv, table_factory=bar_table):
+    simulation = getattr(research, "simulation", None)
+    # Reserve most of the first screen for candles, volume and indicator panels.
+    st.html("""
+        <style>
+        [data-testid="stMainBlockContainer"]:has(.st-key-market-toolbar) {
+            padding-top: 4rem;
+            padding-inline: clamp(1rem, 3vw, 3.5rem);
+        }
+        </style>
+    """)
+    with st.container(key="market-toolbar", gap="xsmall"):
+        controls = _market_controls(research, memory, simulation)
+    if not controls:
+        return
+    query, selected, dataset_id, window_key, timezone = controls
+    symbol, timeframe, start, end = query.symbol, query.timeframe, query.start, query.end
+    upper = max(item.last_timestamp for item in selected)
+    # Controls below the plot still supply the overlays for this same render.
+    plot = st.container(key="market-plot", gap=None)
     quality_metadata = omission_metadata([json.loads(item.to_json()) for item in selected],
                                          pipeline=research.pipeline)
     omitted = [bar.timestamp for item in selected if item.quality is not None and item.layer == "raw"
@@ -184,38 +229,56 @@ def _render_data_page(research: Research, memory, *, render_chart=render_series_
         cache = BoundedChartCache()
         st.session_state["market-chart-cache"] = cache
     session_timezone = "America/New_York"
-    series = cache.load(research.pipeline, query, dataset_id=dataset_id, timeframe=identity[1],
+    series = cache.load(research.pipeline, query, dataset_id=dataset_id, timeframe=timeframe,
                         session_timezone=session_timezone, omitted_timestamps=omitted, include_support=True)
-    with memory.widget(st.expander, "Dataset metadata", key="browse-metadata-open"):
+    metadata = memory.widget(st.expander, "Dataset metadata", key="browse-metadata-open")
+    with metadata:
         st.dataframe(pl.DataFrame(_metadata_rows(selected)), hide_index=True)
-    has_omissions = bool(omitted) or any(item.layer == "processed" and item.quality.omitted_bars for item in selected)
-    show_details = has_omissions and memory.widget(st.checkbox, "Show omission details", key="browse-omission-details")
+    has_omissions = bool(omitted) or any(item.layer == "processed" and item.quality and item.quality.omitted_bars
+                                         for item in selected)
+    details = has_omissions and memory.widget(
+        st.checkbox, "Show omission details", key="browse-omission-details",
+        help="Hover over missing-bar markers for timestamps. Processed data inherits omissions from its "
+             "raw inputs. Output timestamps alone cannot verify that missing inputs were restored.")
+    # Keep known gaps visible even with the metadata collapsed.
     _quality(selected, start, end, present_timestamps=series.timestamps if series else (),
-             show_details=show_details, quality_metadata=quality_metadata)
+             show_details=details, quality_metadata=quality_metadata, ui=st if has_omissions else metadata)
     if series is None:
-        st.info("No saved bars fall inside this window.")
+        plot.info("No saved bars fall inside this window.")
         return
-    chart_id = sha256(repr((str(research.pipeline.store.data_dir), query, dataset_id,
-                           tuple(item.to_json() for item in sorted(selected, key=lambda item: item.dataset_id)),
-                           timezone, session_timezone)).encode()).hexdigest()
-    st.caption(f"{series.total_count:,} original bars available · new views start on the latest {min(series.total_count, 50)} · "
-               "zoom out for a grouped overview or zoom in for original bars. Stored values are unchanged; gaps are not filled.")
-    st.caption("Display grouping uses America/New_York trading dates for U.S. stocks, including stored extended-hours bars. "
-               "Daily and calendar-week summaries are labelled on the chart.")
+    source = (str(research.pipeline.store.data_dir), query, dataset_id,
+              tuple(item.to_json() for item in sorted(selected, key=lambda item: item.dataset_id)))
+    logic_identity = chart_source = source
+    logic_options = {}
+    following_clock = simulation is not None and (end == simulation.now or end.date() > upper.date())
+    follow_id = None
+    if simulation:
+        # The run pins immutable revisions. The projected query end and creation
+        # times may change every second even when no new candle has closed.
+        # LogicRunner checks actual data, omissions and clock-dependent inputs.
+        logic_identity = (simulation.run_id, window_key)
+        logic_options = dict(simulation_clock=simulation.now, series_key=window_key, legacy_identity=source)
+        chart_source = (logic_identity, series.timestamps[0], series.timestamps[-1], series.total_count, omitted)
+        if following_clock:
+            # One view across successive completed bars, isolated from other
+            # tickers, manually shortened date windows and simulation runs.
+            follow_id = sha256(repr((logic_identity, start, timezone)).encode()).hexdigest()
+    chart_id = sha256(repr((*chart_source, timezone, session_timezone)).encode()).hexdigest()
+    rebased = simulation and any(item.adjustment_json for item in selected)
+    bar_kind = "simulation" if rebased else "original"
     # Calendar start/end selectors filter session labels, not UTC completion
     # instants. Intraday bounds are instants and also limit the completion cutoff.
-    cutoff = datetime.now(UTC)
-    if not identity[1].endswith(("d", "wk", "mo")):
+    cutoff = simulation.now if simulation else datetime.now(UTC)
+    if not following_clock and not timeframe.endswith(("d", "wk", "mo")):
         cutoff = min(cutoff, end)
-    logic_identity = (str(research.pipeline.store.data_dir), query, dataset_id,
-                      tuple(item.to_json() for item in sorted(selected, key=lambda item: item.dataset_id)))
-    context = LogicContext(frame=series.frame, timeframe=identity[1], identity=logic_identity,
+    context = LogicContext(frame=series.frame, timeframe=timeframe, identity=logic_identity,
                            cutoff=cutoff, session_timezone=session_timezone, support_frame=series.support_frame,
-                           metadata=quality_metadata)
+                           metadata=quality_metadata,
+                           completed_at_source=bool(simulation and cutoff == simulation.now))
     # A stable container prevents conditional controls from moving the chart's
     # Streamlit element path, unmounting it, and losing browser-local navigation.
     with st.container():
-        applied = render_logic_controls(context, memory)
+        applied = render_logic_controls(context, memory, **logic_options)
     with st.container():
         displayed = render_logic_display_controls(applied, memory)
     overlays = displayed.overlays if displayed is not None else []
@@ -229,23 +292,26 @@ def _render_data_page(research: Research, memory, *, render_chart=render_series_
     if st.session_state.get("chart-logic-overlay-signature") != signature:
         st.session_state["chart-logic-overlay-signature"] = signature
         st.session_state["chart-logic-overlay-revision"] = st.session_state.get("chart-logic-overlay-revision", 0) + 1
-    render_chart_view(series, applied=applied, event_data=analysis_events(applied, series),
-                      chart_id=chart_id, timeframe=identity[1], timezone=timezone,
-                      title=f"{symbol} · {identity[1]}", overlays=overlays, memory=memory,
-                      overlay_revision=st.session_state.get("chart-logic-overlay-revision", 0),
-                      render_chart=render_chart)
+    with plot:
+        render_chart_view(series, applied=applied, event_data=analysis_events(applied, series),
+                          chart_id=chart_id, timeframe=timeframe, timezone=timezone,
+                          title=f"{symbol} · {timeframe}", overlays=overlays, memory=memory,
+                          overlay_revision=st.session_state.get("chart-logic-overlay-revision", 0),
+                          render_chart=render_chart, follow_id=follow_id)
     render_logic_results(displayed, memory=memory)
-    if memory.widget(st.checkbox, "Show original bars", key="browse-show-original-bars"):
+    bar_help = ("Prices and volume in this table and CSV use fixed units from the simulation start."
+                if rebased else "View individual stored bars without display grouping.")
+    if memory.widget(st.checkbox, f"Show {bar_kind} bars", key="browse-show-original-bars", help=bar_help):
         pages = (series.total_count + 499) // 500
-        page = memory.widget(st.number_input,"Original bar page", min_value=1, max_value=pages, value=pages,
+        page = memory.widget(st.number_input, f"{bar_kind.title()} bar page", min_value=1, max_value=pages, value=pages,
                                step=1, key=f"browse-original-page-{chart_id}")
         first_row = (page - 1) * 500
         frame = series.frame.slice(first_row, 500)
-        st.caption(f"Original rows {first_row + 1:,}–{first_row + frame.height:,} of {series.total_count:,}.")
-        st.dataframe(table_factory(frame, timeframe=identity[1], timezone=timezone), hide_index=True,
+        st.caption(f"{bar_kind.title()} rows {first_row + 1:,}–{first_row + frame.height:,} of {series.total_count:,}.")
+        st.dataframe(table_factory(frame, timeframe=timeframe, timezone=timezone), hide_index=True,
                      column_config={column: st.column_config.NumberColumn(format="plain")
                                     for column in ("open", "high", "low", "close", "volume")})
-    st.download_button("Download original bars in selected date range as CSV",
-                       data=partial(csv_export, research.pipeline, query, dataset_id),
-                       file_name=f"{symbol}-{identity[1]}.csv", mime="text/csv",
+    st.download_button(f"Download {bar_kind} bars in selected date range as CSV",
+                       data=scoped_download(partial(csv_export, research.pipeline, query, dataset_id)),
+                       file_name=f"{symbol}-{timeframe}.csv", mime="text/csv",
                        key=f"browse-csv-{chart_id}", on_click="ignore")

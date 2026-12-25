@@ -103,6 +103,7 @@ class FlatLogic(BaseChartLogic):
     def present(self, result, config):
         values = {"show_fit": True, "show_boundaries": True, **config}
         output = deepcopy(result)
+        output.help_labels = dict(zip(result.messages[1:3], ("Band width", "Period selection")))
         output.overlays = [item for item in output.overlays if
                            values["show_fit" if item["type"] == "log_line" else "show_boundaries"]]
         if result.overlays and not output.overlays:

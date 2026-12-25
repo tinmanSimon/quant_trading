@@ -12,8 +12,12 @@ from dashboard.pages.runs import _runs_page
 from dashboard.pages.processing import processing_page
 from dashboard.pages.deletion import deletion_page
 from dashboard.pages.analysis import _analysis_page
+from dashboard.pages.historic_simulation import simulation_page, simulation_sidebar
+from dashboard.state.market_time import bind_market_time
+from dashboard.state.simulation import bind_simulation
 from dashboard.state.workspace import market_memory
 from research import Research
+from research.simulation import Simulator
 
 # Keep existing entry points and caller-supplied render/export hooks compatible.
 _chart_csv = market_data._chart_csv
@@ -44,32 +48,66 @@ def main():
         # select the same store. Restore defaults before rendering/persisting.
         for key, default in (("data-directory", "data"), ("runs-directory", "runs")):
             value = directories.values["widgets"].get(key)
-            if isinstance(value, str) and not value.strip():
+            if not isinstance(value, str) or not value.strip():
                 directories.values["widgets"][key] = default
-        data_dir = directories.widget(st.text_input, "Data directory", value="data", key="data-directory")
-        runs_dir = directories.widget(st.text_input, "Research runs directory", value="runs", key="runs-directory")
+        # MarketMemory captures edits before the rerun. Check the saved pair
+        # first so an active simulation also locks both inputs on a fresh tab.
+        saved = directories.values["widgets"]
+        data_dir = saved.get("data-directory", "data")
+        runs_dir = saved.get("runs-directory", "runs")
+        data_path, runs_path = (Path(value).expanduser().resolve() for value in (data_dir, runs_dir))
+        overlap = data_path == runs_path or data_path in runs_path.parents or runs_path in data_path.parents
+        simulator = active = None
+        failure = None
+        if not overlap:
+            try:
+                research = Research(data_dir=data_dir, runs_dir=runs_dir)
+                bind_market_time(research.pipeline.store.data_dir)
+                simulator = Simulator(research)
+                active = simulator.active()
+            except Exception as error:
+                failure = error
+        # Keep the clock and its controls in reach while the folders are locked.
+        folders = st.expander("Workspace folders") if active else st
+        directories.widget(folders.text_input, "Data directory", value="data", key="data-directory", disabled=bool(active))
+        directories.widget(folders.text_input, "Research runs directory", value="runs", key="runs-directory", disabled=bool(active))
         directories.save()
         if directories.warning:
             st.warning(directories.warning)
-        st.caption(f"Data: {Path(data_dir).expanduser().resolve()}")
-        st.caption(f"Results: {Path(runs_dir).expanduser().resolve()}")
-        page = st.radio("Navigate", ["Market data", "Analysis", "Fetch", "Process data", "Backtest", "Saved runs", "Delete data"], key="dashboard-page")
+        folders.caption(f"Data: {data_path}")
+        folders.caption(f"Results: {runs_path}")
+        pages = ["Market data", "Analysis", "Fetch", "Process data", "Backtest", "Historic simulation",
+                 "Saved runs", "Delete data"]
+        if active:
+            pages = ["Historic simulation", "Market data", "Analysis", "Backtest", "Saved runs"]
+            if st.session_state.get("dashboard-page") not in pages:
+                st.session_state["dashboard-page"] = "Historic simulation"
+        page = st.radio("Navigate", pages, key="dashboard-page")
+        simulation_sidebar(simulator, active)
         st.caption("Local data · reproducible research")
-    # A store switch must not leave results from another directory on screen.
-    identity = (str(Path(data_dir).expanduser().resolve()), str(Path(runs_dir).expanduser().resolve()))
+    # A store or simulation switch must never reuse outside results.
+    identity = (str(data_path), str(runs_path), active.run_id if active else None)
     if st.session_state.get("store-identity") != identity:
         for key in ("fetch-report", "backtest-run", "backtest-catalog-cache", "backtest-source-identity",
-                    "backtest-file-catalog", "backtest-source-fingerprints"):
+                    "backtest-file-catalog", "backtest-source-fingerprints", "backtest-batch-catalogs",
+                    "market-chart-cache", "_batch_source_catalog", "open-saved-run"):
             st.session_state.pop(key, None)
         st.session_state["store-identity"] = identity
-    data_path, runs_path = map(Path, identity)
-    if data_path == runs_path or data_path in runs_path.parents or runs_path in data_path.parents:
+    if overlap:
         st.error("Choose separate Data directory and Research runs directory folders in the sidebar. "
                  "Neither folder can be inside the other.")
         st.code(f"Data: {data_path}\nResults: {runs_path}")
         return
+    if failure:
+        st.error(f"Could not open this workspace. {type(failure).__name__}: {failure}")
+        return
+    bind_simulation(simulator, active)
     try:
-        research = Research(data_dir=data_dir, runs_dir=runs_dir)
+        if page == "Historic simulation":
+            simulation_page(simulator, active)
+            return
+        if active:
+            research = simulator.research(active)
         {"Market data": _data_page, "Analysis": _analysis_page, "Fetch": _fetch_page, "Process data": processing_page,
          "Backtest": _backtest_page,
          "Saved runs": _runs_page, "Delete data": deletion_page}[page](research)

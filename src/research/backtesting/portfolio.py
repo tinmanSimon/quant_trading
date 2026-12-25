@@ -13,7 +13,7 @@ from research.strategies.base import strategy_spec
 from research.strategies.bracket import BracketStrategy
 
 from .engine import TIMESTAMP, _bound, _display_number, _execution_frame, quantity_fields, result_schemas
-from .execution import MAX_SHARES, SHARE_QUANTUM, Fill, fee, rebalance
+from .execution import MAX_SHARES, SHARE_QUANTUM, ZERO, Fill, affordable_units, fee, rebalance
 from .metrics import TradeTotals, calculate_metrics
 from .streaming import LedgerTable, claim_tables
 from research.progress import report_progress
@@ -127,17 +127,11 @@ def _short_entry(budget, opened, settings):
         raise ValueError("Requested share count exceeds supported Int64 range.")
     price = opened * (1 - settings.slippage_bps / 10000)
     reason = "insufficient_cash"
-    low, high = 0, int(requested / unit)
+    high = int(requested / unit)
     if settings.fractional_shares and budget < settings.minimum_trade_budget:
         high, reason = 0, "below_minimum_trade_budget"
-    while low < high:
-        mid = (low + high + 1) // 2
-        quantity = mid * unit
-        if quantity * opened + fee(quantity * price, settings) <= budget:
-            low = mid
-        else:
-            high = mid - 1
-    quantity = low * unit if settings.fractional_shares else low
+    units = affordable_units(high, unit, budget, opened, price, settings)
+    quantity = units * unit if settings.fractional_shares else units
     requested = requested if settings.fractional_shares else int(requested)
     fees = fee(quantity * price, settings) if quantity else Decimal(0)
     status = "rejected" if not quantity else "filled" if quantity == requested else "reduced"
@@ -341,21 +335,38 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
         return (Decimal(position["quantity_exact"]) if settings.fractional_shares
                 else position["quantity"])
 
+    # A full account can reject thousands of entries without a cash change.
+    # Decimal equality would conflate different scales in the exact ledger.
+    last_cash = last_cash_fields = None
+
+    def cash_fields(value):
+        nonlocal last_cash, last_cash_fields
+        if value is not last_cash:
+            last_cash = value
+            last_cash_fields = {"cash": _display_number(value), "cash_exact": str(value)}
+        return last_cash_fields
+
     def record_equity(stamp, phase):
-        margin = sum((Decimal(p["reserved_margin_exact"]) for p in positions.values()), Decimal(0))
-        proceeds = sum((Decimal(p["short_proceeds_exact"]) for p in positions.values()), Decimal(0))
-        equity = cash + margin + proceeds + sum((held(position) * prices[symbol]
-                             * (-1 if position["direction"] == "short" else 1)
-                             for symbol, position in positions.items()), Decimal(0))
+        margin = proceeds = market_value = ZERO
+        gross_holdings = holdings = ZERO if settings.fractional_shares else 0
+        for symbol, position in positions.items():
+            quantity = held(position)
+            gross_holdings += quantity
+            if position["direction"] == "short":
+                margin += Decimal(position["reserved_margin_exact"])
+                proceeds += Decimal(position["short_proceeds_exact"])
+                holdings -= quantity
+                market_value -= quantity * prices[symbol]
+            else:
+                holdings += quantity
+                market_value += quantity * prices[symbol]
+        equity = cash + margin + proceeds + market_value
         if not has_shorts and (cash < 0 or equity < 0):
             raise ArithmeticError("Negative cash or equity in shared portfolio.")
-        gross_holdings = sum((held(p) for p in positions.values()), Decimal(0) if settings.fractional_shares else 0)
-        holdings = sum((held(p) * (-1 if p["direction"] == "short" else 1) for p in positions.values()),
-                       Decimal(0) if settings.fractional_shares else 0)
         if gross_holdings > MAX_SHARES:
             raise ValueError("Aggregate portfolio share count exceeds supported Int64 range.")
         records.append({"timestamp": stamp, "valuation_time": stamp, "phase": phase,
-                        "cash": _display_number(cash), "cash_exact": str(cash),
+                        **cash_fields(cash),
                         "equity": _display_number(equity), "equity_exact": str(equity),
                         **_money({"reserved_margin": margin, "short_proceeds": proceeds}),
                         **quantity_fields(settings, holdings=holdings),
@@ -373,17 +384,39 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                                    records[-1]["equity"])
         return decisions.keys()
 
+    def label(symbol, index):
+        # SignalSchedule already verified every label against the calendar.
+        # Avoid materializing another OHLCV row per order just for the label.
+        if schedule is None:
+            return rows[symbol][index]["timestamp"]
+        opened = times[symbol][index][0]
+        if strategy.execution_timeframe == "1d":
+            return opened.replace(hour=0, minute=0, second=0, microsecond=0)
+        return opened
+
+    # Capacity rejections have no requested size, budget or execution cost.
+    # Build these identical columns once, keeping the decision evidence per order.
+    no_slots = {**quantity_fields(settings, quantity=0, holdings=0),
+                **_money({"fees": ZERO, "entry_budget": ZERO})}
+    no_request = quantity_fields(settings, requested_quantity=0)
+
     def record_fill(fill, symbol, index, stamp, decision_index, record_id, budget, outcome=None,
                     direction="long", position_action="entry", exit_reason=None, entry_stop=None):
         trade = {"timestamp": stamp, "decision_timestamp": times[symbol][decision_index][1],
-                 "bar_timestamp": rows[symbol][index]["timestamp"],
-                 "decision_bar_timestamp": rows[symbol][decision_index]["timestamp"],
-                 "symbol": symbol, "side": fill.side,
-                 **quantity_fields(settings, quantity=fill.quantity, holdings=fill.holdings), "target_weight": None,
+                 "bar_timestamp": label(symbol, index),
+                 "decision_bar_timestamp": label(symbol, decision_index),
+                 "symbol": symbol, "side": fill.side, "target_weight": None,
                  "record_id": record_id, "outcome": outcome,
                  "direction": direction, "position_action": position_action,
-                 **_money({"price": fill.price, "fees": fill.fees, "cash": fill.cash,
-                           "entry_budget": budget})}
+                 "price": _display_number(fill.price), "price_exact": str(fill.price),
+                 **cash_fields(fill.cash)}
+        if fill.reason == "no_available_holdings":
+            trade.update(no_slots)
+            requested = no_request
+        else:
+            trade.update(quantity_fields(settings, quantity=fill.quantity, holdings=fill.holdings))
+            trade.update(_money({"fees": fill.fees, "entry_budget": budget}))
+            requested = quantity_fields(settings, requested_quantity=fill.requested_quantity)
         if trail is not None:
             if position_action == "exit":
                 trade.update({key: positions[symbol][key] for key in ("stop_price", "stop_price_exact", "stop_updated_at")})
@@ -415,8 +448,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                              signal_evidence=prepared_signal.explain_screen_exit(index))
             else:
                 trade["signal_evidence"] = prepared_signal.explain(decision_index)
-        orders.append({**trade, **quantity_fields(settings, requested_quantity=fill.requested_quantity),
-                       "status": fill.status, "reason": fill.reason})
+        orders.append({**trade, **requested, "status": fill.status, "reason": fill.reason})
         if fill.quantity:
             fills.add(trade)
             trades.append(trade)
@@ -427,6 +459,10 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
 
     with localcontext() as context:
         context.prec = 800
+        if allocation_mode == "fixed_tenth":
+            with localcontext() as allocation_context:
+                allocation_context.rounding = ROUND_FLOOR
+                budget = settings.initial_cash * entry_percentage / 100
         record_equity(start, "initial")
         stream = (schedule.events(positions, on_decision if live else None)
                   if schedule is not None else sorted(events.items()))
@@ -535,15 +571,15 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                     record_equity(stamp, "close")
 
             if phase == "open" and items:
-                available = (_free_names(items[0], counts, entry_readiness, warmup, positions, closed_now)
-                             if counts is not None else
-                             bisect_right(eligibility, stamp) - len(positions) - len(closed_now))
                 # per_entry uses a single pre-entry snapshot. holding_slots
                 # instead recomputes its budget at each signal below.
-                with localcontext() as allocation_context:
-                    allocation_context.rounding = ROUND_FLOOR
-                    budget = (settings.initial_cash * entry_percentage / 100 if allocation_mode == "fixed_tenth" else
-                              max(cash, Decimal(0)) / available if available else Decimal(0))
+                if allocation_mode == "per_entry":
+                    available = (_free_names(items[0], counts, entry_readiness, warmup, positions, closed_now)
+                                 if counts is not None else
+                                 bisect_right(eligibility, stamp) - len(positions) - len(closed_now))
+                    with localcontext() as allocation_context:
+                        allocation_context.rounding = ROUND_FLOOR
+                        budget = max(cash, ZERO) / available if available else ZERO
                 for symbol, index in items:
                     row = rows[symbol][index]
                     prices[symbol] = Decimal(str(row["open"]))
@@ -571,8 +607,8 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                         available_holdings = initial_available_holdings - len(positions)
                         if available_holdings == 0:
                             fill = Fill("sell" if short_signal else "buy", 0, 0, entry_open,
-                                        Decimal(0), cash, 0, "rejected", "no_available_holdings")
-                            record_fill(fill, symbol, index, stamp, index - 1, None, Decimal(0), direction=direction)
+                                        ZERO, cash, 0, "rejected", "no_available_holdings")
+                            record_fill(fill, symbol, index, stamp, index - 1, None, ZERO, direction=direction)
                             continue
                         with localcontext() as allocation_context:
                             allocation_context.rounding = ROUND_FLOOR
@@ -609,13 +645,13 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                                        holdings=0, status="rejected", reason="no_reported_volume")
                     fill = replace(fill, cash=cash - (budget - fill.cash))
                     cash = fill.cash
-                    record_fill(fill, symbol, index, stamp, index - 1, next_id if fill.quantity else None,
-                                budget, direction=direction, entry_stop=stop_price)
+                    entry = record_fill(fill, symbol, index, stamp, index - 1, next_id if fill.quantity else None,
+                                        budget, direction=direction, entry_stop=stop_price)
                     if not fill.quantity:
                         continue
                     positions[symbol] = {
                         "record_id": next_id, "symbol": symbol, "direction": direction, "signal_index": index - 1,
-                        "signal_timestamp": rows[symbol][index - 1]["timestamp"],
+                        "signal_timestamp": entry["decision_bar_timestamp"],
                         "entry_index": index, "entry_timestamp": stamp,
                         "entry_bar_timestamp": row["timestamp"], **quantity_fields(settings, quantity=fill.quantity),
                         **_money({"entry_open": entry_open, "entry_price": fill.price,

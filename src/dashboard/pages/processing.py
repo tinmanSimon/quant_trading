@@ -31,6 +31,9 @@ def backtest_memory(research):
 
 
 def pipeline_name(research, pipeline_id, items=None):
+    if getattr(research, "simulation", None) and items:
+        example = next(item for item in items if item.pipeline_id == pipeline_id)
+        return research.pipeline.recipe_label(example)
     recipe = processing_memory(research).values.get("recipes", {}).get(pipeline_id, {})
     label = recipe.get("name")
     if label:
@@ -207,7 +210,7 @@ def _open_output(research, dataset_id, page):
         identity = (item.request.provider, item.request.timeframe, item.pipeline_id)
         window = f"browse-{item.request.symbol}-{identity}-One exact revision-{dataset_id}"
         memory.values["widgets"].update({
-            "browse-layer": "processed", "browse-history": False, "browse-search": "",
+            "browse-layer": "processed", "browse-history": False,
             "browse-provider": item.request.provider, "browse-symbol": item.request.symbol,
             "browse-series": identity, "browse-read": "One exact revision", "browse-revision": dataset_id,
             window + "-start": item.first_timestamp.date(),

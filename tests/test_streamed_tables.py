@@ -47,6 +47,33 @@ _SIGNAL = {"orders", "trades", "completed_trades"}
 _FACTOR = {"orders", "trades", "factor_values", "rebalances", "targets", "positions"}
 
 
+def test_full_slot_rejections_keep_each_decision_and_exact_cash_scale(tmp_path):
+    stamps = [MONDAY + i * STEP for i in range(4)]
+
+    def run():
+        return simulate_signals(
+            {s: signals(4, buy=[0, 1, 2]) for s in "ABCDE"}, stamps=stamps,
+            values=dict(prices=[17.45] * 4, volume=[100, 0, 100, 100]),
+            settings=ExecutionSettings(initial_cash=10000.0, fractional_shares=True),
+            allocation_mode="holding_slots", initial_available_holdings=3,
+        )
+
+    result = _check(tmp_path, 0, run, _SIGNAL)
+    # A rejected allocation of one third leaves cash unchanged numerically,
+    # while the Decimal subtraction preserves its new scale.
+    initial, after_rejection, after_fills, final = result.equity["cash_exact"]
+    assert initial == "10000.0"
+    assert after_rejection == "10000." + "0" * 795
+    assert after_fills == final == result.trades["cash_exact"][-1]
+    rejected = result.orders.filter(pl.col("reason") == "no_available_holdings")
+    assert rejected.select("symbol", "bar_timestamp", "decision_bar_timestamp", "signal_evidence").rows() == [
+        (s, stamps[i + 1], stamps[i], f'{{"bar": {i}}}') for i in (1, 2) for s in "DE"
+    ]
+    assert rejected["cash_exact"].to_list() == [final] * 4
+    for column in ("entry_budget", "fees", "quantity", "requested_quantity", "holdings"):
+        assert rejected[column + "_exact"].to_list() == ["0"] * 4
+
+
 @pytest.mark.parametrize("short", [True, False])
 def test_streamed_rejections_pending_exits_fees_and_exact_cash(tmp_path, monkeypatch, short):
     # Every append writes immediately, including the zero-volume exit whose

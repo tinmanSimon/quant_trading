@@ -104,6 +104,20 @@ def _apply(app):
     assert not app.exception
 
 
+def test_chart_logic_instructions_use_help_and_leave_status_and_results_visible(logic_panel):
+    app, _, _, _ = logic_panel
+    _add(app)
+    assert any("Unapplied changes" in item.value for item in app.caption)
+    assert any("module-defined configurable" in item.proto.help for item in app.markdown)
+    _apply(app)
+    headings = {item.value: item.proto.help for item in app.subheader}
+    assert "click Apply" in headings["Chart logic"]
+    assert "immediately" in headings["Chart display and filters"]
+    assert any("Original bars" in item.value for item in app.caption)
+    assert not any("module-defined" in item.value or "click Apply" in item.value
+                   for item in [*app.caption, *app.markdown, *app.info])
+
+
 def test_module_settings_generated_and_duplicate_instances_apply_independently(logic_panel):
     app, calls, _, _ = logic_panel
     assert not app.exception and not app.error

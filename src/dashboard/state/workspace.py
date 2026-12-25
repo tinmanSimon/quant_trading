@@ -106,15 +106,16 @@ class MarketMemory:
         except (OSError, TypeError, ValueError) as exc:
             self.warning = f"Could not save Market data workspace: {exc}. Changes remain available in this session."
 
-    def _capture(self, key):
-        self.values["widgets"][key] = st.session_state[key]
+    def _capture(self, key, saved_key):
+        self.values["widgets"][saved_key] = st.session_state[key]
         self.save()
 
-    def widget(self, render, label, *, key, **kwargs):
-        """Keep widget values outside Streamlit's page/conditional-widget cleanup."""
+    def widget(self, render, label, *, key, saved_key=None, **kwargs):
+        """Persist a preference, optionally shared by multiple distinct widget keys."""
+        saved_key = saved_key or key
         saved = self.values["widgets"]
-        present = key in saved
-        value = saved.get(key)
+        present = saved_key in saved
+        value = saved.get(saved_key)
         kind = render.__name__
         options = kwargs.get("options")
         if present and options is not None:
@@ -148,8 +149,8 @@ class MarketMemory:
             kwargs.pop("index", None)
         else:
             st.session_state.pop(key, None)
-        value = render(label, key=key, on_change=self._capture, args=(key,), **kwargs)
-        saved[key] = value.open if kind == "expander" else value
+        value = render(label, key=key, on_change=self._capture, args=(key, saved_key), **kwargs)
+        saved[saved_key] = value.open if kind == "expander" else value
         return value
 
     def save_analysis(self, key, result):

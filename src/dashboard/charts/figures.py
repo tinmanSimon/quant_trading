@@ -128,7 +128,7 @@ def price_chart(
                         minallowed=-0.5, maxallowed=len(stamps) - 0.5,
                         tickmode="array", tickvals=ticks, ticktext=[labels[index] for index in ticks])
     figure.update_xaxes(
-        title_text=("Session date" if date_labels else f"Bar start ({timezone})") + " · gaps compressed",
+        title_text="Session date" if date_labels else f"Bar start ({timezone})",
         rangeslider={"visible": True, "thickness": 0.09, "range": [-0.5, len(stamps) - 0.5]}, row=2, col=1,
     )
     # Leave room for complete numbers and separate titles; let long labels grow
@@ -164,12 +164,14 @@ def _configure_indicator_panels(figure, panels):
     structure = {"height": 650 + 190 * len(panels), "axes": {}, "panels": [], "annotations": []}
     if panels:
         heights = [360, 110] + [172] * len(panels)
-        total = sum(heights) + 18 * (rows - 1)
+        # Leave space for panel titles even in a short laptop viewport.
+        gap = 42
+        total = sum(heights) + gap * (rows - 1)
         top = 1.0
         domains = []
         for height in heights:
             domains.append([max(0, top - height / total), top])
-            top -= (height + 18) / total
+            top -= (height + gap) / total
     else:
         domains = [list(figure.layout.yaxis.domain), list(figure.layout.yaxis2.domain)]
     for index, domain in enumerate(domains):

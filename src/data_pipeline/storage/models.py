@@ -3,11 +3,23 @@
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 import json
+from typing import NamedTuple
 
 from ..models import DataRequest
 from ..exceptions import DataIntegrityError, ProcessingError
 from ..processing.contracts import DataContract
 from ..quality import FetchQuality
+
+
+class DatasetRef(NamedTuple):
+    """Active catalog identity for selection without loading entire processor recipes."""
+
+    dataset_id: str
+    provider: str
+    symbol: str
+    timeframe: str
+    pipeline_id: str
+    first_timestamp: datetime
 
 
 @dataclass(frozen=True)

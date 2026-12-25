@@ -150,6 +150,109 @@ for any active job to finish, stop the old server with Ctrl+C and run the
 command again. A browser refresh can leave older Python modules in memory.
 The saved workspace and completed Massive action checkpoints survive a restart.
 
+### Historic simulation
+
+Open **Historic simulation** to practice manual trading with local bars. Pick
+**raw** or **processed**, one provider and individual tickers or **All tickers**.
+If several processed recipes produce the same interval, choose one for that
+interval. **Simulation and chart timezone** defaults to **America/New_York**
+and shares the intraday chart's timezone setting. Enter the start date and
+24-hour local time including seconds, such as `09:29:59`. Starting cash
+defaults to $10,000. **Start new simulation** freezes
+the selection and its active revision IDs, including the current membership of
+an all-ticker selection. Starting another run saves the previous account
+automatically. Invalid settings leave the current run in place.
+
+Change the timezone in **Historic simulation** or **Market data** to update
+both views. The sidebar clock, portfolio chart, orders, trades, simulation CSVs
+and run history use that zone. Stored instants stay in UTC, so changing the
+display leaves the account and available bars unchanged. New York switches
+between EST and EDT automatically. For a repeated start time, choose which
+occurrence you mean. A skipped local time requires another choice.
+
+**Market data**, its indicators and CSV
+exports, **Analysis**, and **Backtest** use only completed bars from the frozen
+selection. An intraday bar's label is its opening time. A daily UTC-midnight
+label becomes readable at that session's close, including XNYS daylight-saving
+changes and early closes. Longer calendar bars open with the first US session
+in the period and become readable once the full labelled New York period ends.
+Saved resampling schedules supply their own session times. For example, at
+11:00 New York time the regular-session 09:30 hourly candle is visible.
+The 10:30 candle appears at 11:30. Market data exports and date filters
+labelled UTC retain their UTC convention.
+
+Use **Advance time** below the sidebar navigation to move the clock without
+leaving your current page. The shortcut and the controls on **Historic
+simulation** share the same amount and unit, including across visits. A day
+advances exactly 24 hours, including weekends and holidays. The sidebar
+shows the new local time, fill count, equity and cash.
+
+In **Market data**, the default date window follows completed bars. When a
+new bar closes, the chart follows the latest candle at your current zoom
+and updates the indicators you last applied. Draft edits wait for **Apply**.
+A manually shortened date range stays fixed. **Analysis** and **Backtest**
+refresh their available inputs. Start a new calculation to use those inputs
+in a report. Existing jobs and saved results keep their original cutoff.
+
+Enter shares (up to eight decimal places) and a limit price to buy or sell.
+For a stop-limit order, enter the trigger price too. **Fractional shares and
+partial fills require an original order value above $5** (shares × limit
+price). For example, 0.25 shares at a $20 limit is exactly $5 and is rejected.
+At $20.01 the order qualifies, even if a better price brings the actual cost
+below $5. Whole-share orders worth $5 or less must fill in one trade.
+
+Pending buys reserve cash at the limit price for the unfilled shares.
+Pending sells reserve the unfilled shares. Cancelling releases the reservation
+and keeps all prior fills. A remainder can fill for $5 or less, but a new
+fractional order must meet the minimum again. There is no short selling,
+borrowing or commission.
+
+- A queued order becomes active at the first stored bar **opening strictly after**
+  submission on that ticker's shortest selected interval. The ticket does not
+  preview the next timestamp or indicate whether another bar exists. On a
+  partially aggregated bar, an order can become active before the first
+  underlying observation. The opening quote becomes available only once
+  that observation arrives.
+- Fills are confirmed **at bar close**, when total volume becomes available.
+  A marketable order gets the opening price. Otherwise a touch of the limit
+  gets the limit price. A bar already in progress when you submit cannot
+  fill that order.
+- Buys and sells share the ticker's reported bar volume. Opening matches
+  have priority over later touches, with submission order breaking ties in
+  each group. Zero-volume bars cannot fill orders. If volume runs out, the
+  remainder waits for the next eligible bar. **Trades** shows each fill.
+  **Orders** shows the filled and unfilled shares and weighted average price.
+- A sell stop triggers at or below its stop price and requires a limit at or
+  below the stop. A buy stop uses the reverse conditions. If the opening price
+  jumps past both levels, the triggered order waits for its limit. A stop
+  crossed within a bar assumes continuous movement through the stop and fills
+  there at bar completion. OHLCV cannot establish the exact intrabar path.
+- Equity is cash plus the last observed value of open positions. Realized P&L
+  uses average cost. The curve records the starting balance, fills, day boundaries
+  and advances. During gaps a position can retain a stale mark.
+
+**End simulation** cancels remaining orders and saves the open positions at
+their last marks without forcing a sale. **Past simulations** shows the account
+curves, holdings, orders, fills and P&L, with CSV downloads. The active account
+and finished simulations persist in `historic_simulation/simulations.sqlite`
+under the selected research runs directory. Reopening the same data and results
+directories resumes the account. Outside results, imports, directory changes,
+fetching, processing and deletion are unavailable during a run. Backtests and
+saved analyses have separate storage per simulation. After a run ends, open
+them under **Saved research from this simulation** in its results.
+
+**Price basis and scope.** Stored raw prices retain their vendor basis. For a
+processed series with the built-in split and dividend adjustment, the simulator
+removes the effect of actions after the start from the initial price and volume
+units. It keeps those units fixed throughout the run. Later actions affect
+returns as time advances, with no separate dividend credit or share-count
+change. To backtest this type of pipeline, choose **Adjusted-price research**
+in **Backtest**. Other processed steps must declare causality. The simulation cannot
+undo vendor revisions, reconstruct historical index membership or remove
+adjustments already embedded by the source. It limits the dashboard and the
+data passed to research code. The local filesystem, CLI and independently
+executed Python scripts remain outside that boundary.
+
 ### Processing data in the dashboard
 
 Open **Process data** and choose a provider and **Source bar size**.
@@ -307,7 +410,16 @@ a distinct price-basis label in saved results.
 
 ### Saved Market data workspace
 
-Market data automatically remembers its provider, ticker search and selection,
+Choose **Layer**, **Ticker**, and **Data series** in the first row. Open
+**Ticker** and type to search. Set **Start date**, **End date**, and
+**Display timezone** in the second row. Hover over **?** for details.
+Use **Source & revisions** to change providers or open a specific revision.
+
+Candlesticks, volume and any applied indicator panels appear together directly
+under the date controls. Scroll below the chart for **Dataset metadata**,
+**Reload analyses**, and **Chart logic**.
+
+Market data automatically remembers its provider, ticker selection,
 series/timeframe, revision, date window, timezone, selected chart logic instances,
 logic settings, original-bar page, and expanded sections. Returning from another page
 or reopening the dashboard restores those controls. Calculation parameter edits are
@@ -319,15 +431,17 @@ the existing chart immediately, including while calculation edits are pending.
 Each data directory has a separate workspace in `.local/market_workspaces/`.
 The latest applied result bundle is saved as compressed JSON and restored without
 recomputation only when the source contents, selection, applied parameters, and
-logic versions still match. Changed data requires **Apply**. Missing logic modules
+logic versions still match. Outside historic simulation, changed data requires
+**Apply**. Missing logic modules
 retain their saved configurations with a warning; remove or restore them before
 applying. Unavailable dataset selections fall back to available options. Sidebar data and
 runs directories are remembered too. These project-local files are ignored by Git.
 
 Chart zoom, pan, and drag mode are remembered in the same browser for the most
 recent 32 chart identities. Reopening the same data at the same dashboard address
-restores that view; a changed dataset starts a fresh view. Browser storage must
-be available for chart-view persistence.
+restores that view. Changing datasets starts a fresh view. Within a simulation,
+advancing the clock preserves the zoom span on the selected series. Browser
+storage must be available for chart-view persistence.
 
 ### Dynamic chart logic
 
@@ -346,7 +460,7 @@ only bounded display samples. Results include each instance's applied settings.
 Finding navigation and viewport loading refresh only the chart section, reusing
 the verified snapshot and prepared layers instead of rebuilding the entire page.
 
-After Apply, **Chart display and filters** appears directly above the chart.
+After Apply, **Chart display and filters** appears below **Chart logic**.
 Every logic has a **Show on chart** toggle; plugins can provide their own display
 settings in the same panel. Display changes never call `calculate`, alter the
 complete saved result, or enter its cache key. Hiding, filtering, or showing a
@@ -619,6 +733,12 @@ styled view. The framework supplies a defensive copy of the calculated result;
 `present` must not call `calculate`, read new source data, or rerun analysis.
 No central registry or dashboard branch is needed for these controls.
 
+To put an explanatory message behind a **?** in Market data, set
+`result.help_labels[message] = "Calculation method"` in `present`. Use the
+exact string from `result.messages` as the key. Unlabelled messages stay
+visible, so findings and warnings can appear alongside the tables. The
+dashboard rebuilds the hover labels from the saved messages on each display.
+
 For example, add a display-only color selector and presentation method inside
 your logic class:
 
@@ -846,7 +966,7 @@ at a time, and reserve later untouched periods for frozen-configuration review.
 No labeled training dataset is required.
 
 Open the local URL printed by Streamlit. The sidebar selects **Market data**,
-**Analysis**, **Fetch**, **Process data**, **Backtest**, **Saved runs**, or
+**Analysis**, **Fetch**, **Process data**, **Backtest**, **Historic simulation**, **Saved runs**, or
 **Delete data**, and the data/results roots. Dataset
 charts have candlesticks, volume, drag/scroll zoom, an overview navigator and reset
 controls. Charts open on the latest 50 bars (or all bars for smaller datasets);
@@ -864,8 +984,9 @@ source period and bar count. Intraday groups respect America/New_York trading
 dates and missing intervals; wider daily/calendar-week summaries retain stored
 extended-hours data. No bars are filled, and stored data, exports and backtests
 are unchanged. Intraday display timezones are selectable; daily timestamps remain
-session-date labels. Recorded omissions and unknown historical provenance remain
-visible, with full records available through **Show omission details**.
+session-date labels. Recorded omissions appear below the chart. Use **Show
+omission details** for individual records and **Dataset metadata** to check
+whether omission history is available.
 
 The browser receives at most 2,000 candles including nearby buffers, plus a small
 full-history overview. Moving to earlier data replaces the old window and evicts
@@ -1178,6 +1299,37 @@ for timing, warm-up, concurrency and Python examples.
 
 ### Saved results and reproducibility
 
+Open **Saved runs** to revisit an earlier result or change **Inspect result**
+to see another strategy in the same comparison. On either results page,
+**Download strategy summary CSV** exports all strategies in ranking order,
+including account metrics, return and drawdown percentages, and strategy
+configurations.
+
+To keep a portable copy, choose **Download full run ZIP**. For runs of
+128 MiB or more, **Save full run ZIP** writes directly to a local path on
+the dashboard computer (by default in `~/Downloads`). This keeps multi-GB
+files out of browser memory. The ZIP contains the summary CSV, original
+manifest and every account's result tables, including order evidence.
+It omits market data and strategy source code.
+
+In **Saved runs → Import backtest ZIP**, upload a trusted ZIP or enter its
+local path for a large file, then choose **Import and open**. The dashboard
+checks the files and restores the run to the selected research runs directory.
+The same run ID and contents reopen the existing copy. A conflicting ID is
+rejected. You can inspect the ranking, charts and trades without fetching
+data, loading Python strategies or rerunning the backtest.
+
+```bash
+quant-research export-run RUN_ID ~/Downloads/backtest.zip
+quant-research --runs-dir review-runs import-run ~/Downloads/backtest.zip
+```
+
+In Python, use `research.export_run(run_id, destination)` and
+`research.import_run(archive)` on a `Research` instance. Exports never
+overwrite existing files. Leave room on disk for a copy of the run. The
+archive uses ZIP64 and stores the compressed Parquet tables directly.
+The JSON manifest has a 1 GiB limit because it is decoded in memory.
+
 Each successful request creates an immutable directory under `runs/` with a
 manifest and Parquet equity, trade and order tables. The manifest records
 strategy configurations, costs, source revision IDs/checksums, quality,
@@ -1209,6 +1361,7 @@ src/
 │   │   ├── trend/      # Historical trend analysis and selection
 │   │   └── builtins/   # Discoverable indicator/trend/open-price analyses
 │   ├── runs.py           # Atomic saved runs and compatible comparisons
+│   ├── run_archive.py    # Portable ZIP snapshots and strategy summaries
 │   └── cli.py            # quant-research command
 └── dashboard/
     ├── app.py            # Streamlit entry and routing

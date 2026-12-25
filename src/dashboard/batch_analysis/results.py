@@ -7,6 +7,7 @@ import json
 import polars as pl
 import streamlit as st
 
+from dashboard.components.simulation_results import simulation_snapshot_caption
 from research.analysis.batch.aggregation import (
     AGGREGATIONS, REDUCERS, MetricSpec, aggregate_metrics, extract_metrics, merge_summaries, rank_metrics,
 )
@@ -285,6 +286,7 @@ def screening_rows(manifest, instance_id):
 
 
 def render_run_results(store, manifest, memory, *, active=False):
+    simulation_snapshot_caption(manifest)
     counts = manifest["counts"]
     completed = sum(counts.get(key, 0) for key in ("completed", "partial", "failed", "no_data", "cancelled"))
     label = manifest['status'].capitalize()

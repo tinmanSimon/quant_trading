@@ -387,6 +387,18 @@ class Research:
     def load_run(self, run_id):
         return load_run(self.runs_dir, run_id)
 
+    def export_run(self, run_id: str, destination) -> Path:
+        """Save every strategy and its ledgers together as a portable ZIP."""
+        from .run_archive import export_run
+        return export_run(self.runs_dir, run_id, Path(destination).expanduser())
+
+    def import_run(self, archive) -> ResearchRun:
+        """Restore a ZIP from disk or a seekable upload, without running strategies."""
+        from .run_archive import import_run
+        if isinstance(archive, (str, Path)):
+            archive = Path(archive).expanduser()
+        return import_run(self.runs_dir, archive)
+
     def compare_runs(self, run_ids) -> pl.DataFrame:
         if isinstance(run_ids, (str, bytes)):
             raise ResearchError("Supply a list of run IDs.")

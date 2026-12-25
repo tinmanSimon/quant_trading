@@ -9,7 +9,7 @@ from types import MappingProxyType
 
 import numpy as np
 
-from ..strategies.rules import FactorStore, _DAY, _stamp
+from ..strategies.rules import FactorStore, _Clock, _stamp
 from .context import Position, TradeContext, screen_context
 
 
@@ -35,6 +35,44 @@ def _invoke(fn, ctx, rule):
         raise ValueError(f"{rule['name']} · {ticker} at {ctx.timestamp.isoformat()}: {exc}") from exc
 
 
+def _observation(timeframe, closed_at, values):
+    observation = dict(timeframe=timeframe, closed_at=closed_at, value=values[-1])
+    if len(values) > 1:
+        observation["history"] = list(values)
+    return observation
+
+
+def _points(array, end, count):
+    if end < count:
+        return None
+    values = (array[end - 1],) if count == 1 else tuple(array[end - count:end])
+    return values if all(map(math.isfinite, values)) else None
+
+
+@dataclass(slots=True)
+class _History:
+    """One ticker's immutable inputs on a common native clock."""
+
+    clock: _Clock
+    inputs: tuple[tuple[str, int, memoryview], ...]
+    index: int
+    values: MappingProxyType
+
+    def at(self, index):
+        # A 15m callback may read the same completed hourly bar four times.
+        # Reuse only its observations, never a callback's decision or account.
+        if index != self.index:
+            result = {}
+            for alias, count, array in self.inputs:
+                values = _points(array, index + 1, count)
+                if values is None:
+                    return None
+                result[alias] = values
+            self.values = MappingProxyType(result)
+            self.index = index
+        return self.values
+
+
 class Evaluator(FactorStore):
     """Reuse the engine's per-ticker lazy series. Keep screens only for the latest decisions."""
 
@@ -42,6 +80,14 @@ class Evaluator(FactorStore):
         super().__init__(strategy, feeds, alpha_cache=alpha_cache)
         self.rules = {r["name"]: r for r in strategy.ordered_rules}
         self.screens = {}
+        self.histories = {}
+        # Bound retained Python floats per ticker. Mixed-clock and long
+        # histories keep using independent native lookups.
+        self.cacheable = set()
+        for name, rule in self.rules.items():
+            lengths = rule["condition"]["history"]
+            if sum(lengths.values()) <= 64 and len({self.keys[a][0] for a in lengths}) == 1:
+                self.cacheable.add(name)
         self.indices = {}
         self.axes = {}
         for tf in strategy.lookbacks:
@@ -65,49 +111,73 @@ class Evaluator(FactorStore):
     def _index(self, clock, stamp, *, include_daily):
         # A daily filter reads its own completed close. Intraday consumers
         # freeze the daily screen throughout the session, even on its last bar.
+        offset = clock.offset
+        if offset:
+            clock = self.axes[clock.timeframe]
         key = id(clock), include_daily
         cached = self.indices.get(key)
         if cached is not None and cached[0] == stamp:
-            return cached[1]
-        if include_daily and clock.timeframe == "1d":
-            i = clock.closes.searchsorted(stamp, side="right") - 1
+            i = cached[1]
         else:
-            i = clock.index(stamp)
-        self.indices[key] = (stamp, i)
-        return i
+            if include_daily and clock.timeframe == "1d":
+                i = clock.closes.searchsorted(stamp, side="right") - 1
+            else:
+                i = clock.index(stamp)
+            i = int(i)
+            self.indices[key] = (stamp, i)
+        return max(-1, i - offset) if offset else i
 
     def _read(self, symbol, rule, stamp, *, audit=False):
+        tf = rule["timeframe"]
+        rule_clock = self.clocks[symbol, tf]
+        current = None
         if self.readiness:
             ready = self.rule_readiness(symbol, rule)
             if ready is not None:
-                tf = rule["timeframe"]
-                i = self._index(self.clocks[symbol, tf], stamp, include_daily=tf == "1d")
-                if i < 0 or not ready[i]:
+                current = self._index(rule_clock, stamp, include_daily=tf == "1d")
+                if current < 0 or not ready[current]:
                     return None
+        name = rule["name"]
+        history = self.histories.get((symbol, name))
+        if history is not None:
+            clock = history.clock
+            i = (current if clock is rule_clock and current is not None else
+                 self._index(clock, stamp, include_daily=tf == "1d"))
+            values = history.at(i)
+            if not audit or values is None:
+                return values
+            closed = _stamp(clock.closes[i])
+            return {alias: _observation(clock.timeframe, closed, points) for alias, points in values.items()}
+
+        # Bind only after a successful read. A gap or a missing prerequisite
+        # must still short-circuit before the next custom factor is requested.
         result = {}
+        inputs = [] if name in self.cacheable and not audit else None
         for alias, count in rule["condition"]["history"].items():
             try:
                 series = self.factor(symbol, alias)
             except Exception as exc:
                 raise ValueError(f"{symbol} · {alias}: {exc}") from exc
             clock = series.clock
-            i = self._index(clock, stamp, include_daily=rule["timeframe"] == "1d")
-            if i + 1 < count:
-                return None
-            if count == 1:
-                values = (float(series.values[i]),)
-            else:
-                values = tuple(series.values[i + 1 - count:i + 1].tolist())
-            if not all(map(math.isfinite, values)):
+            i = self._index(clock, stamp, include_daily=tf == "1d")
+            # All factor series are Float64. A view returns native Python
+            # floats directly, without allocating a NumPy slice and a list.
+            array = memoryview(series.values)
+            values = _points(array, i + 1, count)
+            if values is None:
                 return None
             if audit:
-                result[alias] = dict(timeframe=clock.timeframe, closed_at=_stamp(clock.closes[i]),
-                                     value=values[-1])
-                if count > 1:
-                    result[alias]["history"] = list(values)
+                result[alias] = _observation(clock.timeframe, _stamp(clock.closes[i]), values)
             else:
                 result[alias] = values
-        return result if audit else MappingProxyType(result)
+                if inputs is not None:
+                    inputs.append((alias, count, array))
+        if audit:
+            return result
+        values = MappingProxyType(result)
+        if inputs:
+            self.histories[symbol, name] = _History(clock, tuple(inputs), i, values)
+        return values
 
     def _parents(self, rule, stamp):
         return tuple(self._screen(dep, stamp, rule["timeframe"]) for dep in rule["depends_on"])
@@ -264,6 +334,7 @@ class LiveSignals(Evaluator):
         self.begin(int(opened.timestamp()))
         stamp = int(closed.timestamp())
         account = self._positions(positions, prices, closed)
+        available_cash = float(cash)
         decisions = {s: Decision(self, s) for s in positions}
         for rule in self.actions:
             role = rule["role"]
@@ -283,7 +354,7 @@ class LiveSignals(Evaluator):
                 history = self._read(s, rule, stamp)
                 if history is None:
                     continue
-                ctx = TradeContext(s, closed, account, float(cash), equity, history)
+                ctx = TradeContext(s, closed, account, available_cash, equity, history)
                 passed = _invoke(self.strategy.functions[rule["name"]], ctx, rule)
                 if not isinstance(passed, (bool, np.bool_)):
                     raise ValueError(f"{rule['name']} · {s}: a trade rule must return True or False.")

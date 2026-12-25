@@ -5,10 +5,31 @@ export default function render({parentElement, data, setStateValue}) {
         parentElement.__quantChart.update(data, setStateValue);
         return parentElement.__quantChart.dispose;
     }
+    // Sidebar navigation reuses Streamlit's main scroll pane. Reset the old
+    // page's scroll only once, even when advancing time replaces the chart.
+    const plot = parentElement.closest(".st-key-market-plot");
+    if (plot && !plot.dataset.marketOpened) {
+        plot.dataset.marketOpened = "true";
+        plot.closest('[data-testid="stMain"]')?.scrollTo({top: 0, behavior: "instant"});
+    }
     const chart = document.createElement("div");
     chart.classList.add("quant-bar-chart");
     chart.style.width = "100%";
-    chart.style.height = (data.figure.layout.height || 650) + "px";
+    function sizeChart(layout) {
+        if (!data.fit_viewport) {
+            chart.style.height = (layout.height || 650) + "px";
+            return;
+        }
+        // Fit the chart below the two control rows. Keep a readable minimum
+        // per panel when many indicators are stacked on a small screen.
+        const panels = layout.meta?.panel_layout?.panels?.length || 0;
+        const minimum = Math.max(340, 300 + 75 * panels);
+        const maximum = Math.max(760, layout.height || 650);
+        chart.style.height = `clamp(${minimum}px, 100dvh - 18rem, ${maximum}px)`;
+        layout.autosize = true;
+        delete layout.height;
+        layout.margin = {...layout.margin, t: 44, b: 66};
+    }
     parentElement.appendChild(chart);
     // Use the normal arrow over idle plot space; keep drag/control cursors.
     const cursorStyle = document.createElement("style");
@@ -26,10 +47,17 @@ export default function render({parentElement, data, setStateValue}) {
             return Array.isArray(saved) ? saved : [];
         } catch (_) { return []; }
     }
-    const savedView = dynamic ? storedViews().find(item => item?.chart_id === chartId) : null;
-    const savedRange = Array.isArray(savedView?.range) && savedView.range.length === 2
+    // A simulation gets a fresh chart ID for new candles, so stale window
+    // responses cannot replace them. Carry only the zoom span to the new edge.
+    const sameView = item => item?.chart_id === chartId || (data.follow_id && item?.follow_id === data.follow_id);
+    const savedView = dynamic ? storedViews().find(sameView) : null;
+    let savedRange = Array.isArray(savedView?.range) && savedView.range.length === 2
         && savedView.range.every(Number.isFinite) && savedView.range[0] < savedView.range[1]
         ? savedView.range : null;
+    if (savedRange && savedView.chart_id !== chartId) {
+        const span = savedView.full ? count : savedRange[1] - savedRange[0];
+        savedRange = [fullRange[1] - span, fullRange[1]];
+    }
     let range = boundedRange(savedRange || data.view_range || data.figure.layout.xaxis.range);
     if (savedView && ["zoom", "pan"].includes(savedView.dragmode)) data.figure.layout.dragmode = savedView.dragmode;
     let wanted = range.slice();
@@ -50,7 +78,7 @@ export default function render({parentElement, data, setStateValue}) {
     let sentBudget = resolutionBudget, observedWidth = chart.clientWidth;
     let pending = false, disposed = false, initialized = false;
     let work = Promise.resolve(), fitQueued = false, needsResize = false;
-    let observer, timer, controls, status, canvas, startControl, endControl;
+    let plotly, observer, timer, controls, status, canvas, startControl, endControl;
 
     function xAxes() {
         return Object.keys(payload.figure.layout).filter(key => /^xaxis\d*$/.test(key));
@@ -207,7 +235,7 @@ export default function render({parentElement, data, setStateValue}) {
             xs.push(x);
             ys.push(x.map(position => trendPrice(descriptor, position)));
         });
-        if (indices.length) await window.Plotly.restyle(chart, {x: xs, y: ys}, indices);
+        if (indices.length) await plotly.restyle(chart, {x: xs, y: ys}, indices);
     }
 
     function drawOverview() {
@@ -217,7 +245,7 @@ export default function render({parentElement, data, setStateValue}) {
             + (payload.omission_marker_note ? " · " + payload.omission_marker_note : "");
         startControl.value = String(wanted[0] + 0.5);
         endControl.value = String(wanted[1] + 0.5);
-        if (overlays.some(item => item.sampled)) status.textContent += " · Overlay display samples; zoom for detail";
+        if (overlays.some(item => item.sampled)) status.textContent += " · Sampled overlays";
         const overview = payload.overview;
         const width = Math.max(1, chart.clientWidth), height = 55;
         const scale = window.devicePixelRatio || 1;
@@ -309,8 +337,9 @@ export default function render({parentElement, data, setStateValue}) {
     function rememberView() {
         if (!dynamic) return;
         try {
-            const views = storedViews().filter(item => item?.chart_id !== chartId);
+            const views = storedViews().filter(item => !sameView(item));
             views.unshift({chart_id: chartId, range: wanted.slice(),
+                ...(data.follow_id ? {follow_id: data.follow_id, full: wanted[1] - wanted[0] === count} : {}),
                 dragmode: chart.layout?.dragmode || payload.figure.layout.dragmode,
                 navigation_sequence: navigationSequence});
             localStorage.setItem(viewStorageKey, JSON.stringify(views.slice(0, 32)));
@@ -451,7 +480,7 @@ export default function render({parentElement, data, setStateValue}) {
             Object.assign(update, {"yaxis.range": [low - padding, high + padding], "yaxis.autorange": false,
                 "yaxis2.range": [0, volume > 0 ? volume * 1.08 : 1], "yaxis2.autorange": false});
         }
-        await window.Plotly.relayout(chart, update);
+        await plotly.relayout(chart, update);
         drawOverview();
     }
 
@@ -465,7 +494,7 @@ export default function render({parentElement, data, setStateValue}) {
             if (disposed || !initialized) return;
             if (needsResize) {
                 needsResize = false;
-                await window.Plotly.Plots.resize(chart);
+                await plotly.Plots.resize(chart);
             }
             await fit();
         }).catch(showError);
@@ -534,9 +563,9 @@ export default function render({parentElement, data, setStateValue}) {
             // a new overlay may contain an old navigation response. Merge these
             // independent revisions without rolling either dimension backward.
             payload = withOverlays(payload);
-            chart.style.height = (payload.figure.layout.height || 650) + "px";
+            sizeChart(payload.figure.layout);
             sampledOverlayView = "";
-            await window.Plotly.react(chart, payload.figure.data, payload.figure.layout,
+            await plotly.react(chart, payload.figure.data, payload.figure.layout,
                 {...payload.config, responsive: false, doubleClick: "reset"});
             navigateFinding(next);
             await fit();
@@ -557,14 +586,15 @@ export default function render({parentElement, data, setStateValue}) {
         controls?.remove();
         delete parentElement.__quantChart;
         // Finish a queued resize/react before purge removes Plotly's state.
-        void work.finally(() => window.Plotly?.purge(chart));
+        void work.finally(() => plotly?.purge(chart));
     }
 
     function start() {
-        if (disposed || initialized || !window.Plotly) return;
+        if (disposed || initialized || !window.__quantPlotly) return;
+        plotly = window.__quantPlotly;
         window.removeEventListener("quant-plotly-ready", start);
         initialized = true;
-        work = window.Plotly.newPlot(chart, payload.figure.data, payload.figure.layout,
+        work = plotly.newPlot(chart, payload.figure.data, payload.figure.layout,
             {...payload.config, responsive: false, doubleClick: "reset"}).then(() => {
             if (disposed) return;
             chart.on("plotly_relayout", onRelayout);
@@ -587,7 +617,8 @@ export default function render({parentElement, data, setStateValue}) {
         payload = withOverlays(payload);
         makeControls();
     }
-    if (window.Plotly) start();
+    sizeChart(payload.figure.layout);
+    if (window.__quantPlotly) start();
     else window.addEventListener("quant-plotly-ready", start);
     return dispose;
 }

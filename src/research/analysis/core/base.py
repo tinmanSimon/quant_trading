@@ -25,9 +25,13 @@ class LogicContext:
     support_frame: pl.DataFrame | None = None
     metadata: dict = field(default_factory=dict)
     calculation_cache: dict | None = field(default=None, compare=False, repr=False)
+    # A simulated source already enforces exact exchange/resampler closes.
+    completed_at_source: bool = False
 
     @property
     def completed_frame(self):
+        if self.completed_at_source:
+            return self.frame
         from .input import completed_prefix
         return completed_prefix(self.frame, timeframe=self.timeframe, cutoff=self.cutoff,
                                 session_timezone=self.session_timezone)
@@ -60,6 +64,9 @@ class LogicResult:
     tables: list[dict] = field(default_factory=list)
     messages: list[str] = field(default_factory=list)
     data: dict = field(default_factory=dict)
+    # A presentation can label explanatory messages for hover help. Keep the
+    # full messages in exports and saved calculations, including older results.
+    help_labels: dict[str, str] = field(default_factory=dict, init=False, compare=False, repr=False)
 
     def to_dict(self):
         return json_copy({"overlays": self.overlays, "tables": self.tables, "messages": self.messages, "data": self.data})

@@ -104,7 +104,12 @@ class BatchRunner:
     def create(self, request, specs):
         if not isinstance(request, BatchRequest):
             raise TypeError("request must be a BatchRequest.")
-        request = replace(request, as_of=request.as_of or datetime.now(UTC))
+        cutoff = getattr(self.pipeline, "cutoff", None)
+        if cutoff is not None:
+            self.pipeline.check_selection(request.layer, request.provider, request.tickers)
+            if (request.end and request.end > cutoff) or (request.as_of and request.as_of > cutoff):
+                raise ValueError("Analysis cannot extend beyond the simulation clock.")
+        request = replace(request, as_of=request.as_of or cutoff or datetime.now(UTC))
         specs = LogicRunner(self.registry, cache_limit=0).validate(specs)
         if not specs:
             raise ValueError("Select at least one analysis.")
@@ -113,9 +118,15 @@ class BatchRunner:
         query = DataQuery(layer=request.layer, provider=request.provider,
                           timeframe=request.timeframe, pipeline_id=request.pipeline_id, end=request.end)
         sources = {ticker: [] for ticker in request.tickers}
-        for item in self.pipeline.list_datasets(query):
-            if item.request.symbol in sources:
-                sources[item.request.symbol].append(json.loads(item.to_json()))
+        if cutoff is not None:
+            # A simulation already pins immutable revisions. Computing exact
+            # clipped bounds requires the file, so leave that to each worker.
+            for item in self.pipeline.choices(query, tickers=set(sources)):
+                sources[item.request.symbol].append({"dataset_id": item.dataset_id})
+        else:
+            for item in self.pipeline.list_datasets(query):
+                if item.request.symbol in sources:
+                    sources[item.request.symbol].append(json.loads(item.to_json()))
         for values in sources.values():
             values.sort(key=lambda item: item["dataset_id"])
         tickers = {ticker: {"status": "pending", "error": None,
@@ -125,6 +136,8 @@ class BatchRunner:
                     "implementations": self._implementations(specs), "engine_sha256": _engine_fingerprint(),
                     "data_directory": str(self.pipeline.store.data_dir), "sources": sources,
                     "tickers": tickers, "counts": status_counts(tickers)}
+        if cutoff is not None:
+            manifest["historic_simulation"] = self.pipeline.simulation_context
         return self.store.create(manifest)
 
     def _ticker(self, ticker, request, specs, sources):
@@ -135,13 +148,19 @@ class BatchRunner:
                 payload.update(status="no_data", error="No matching local data revisions.")
                 return payload
             frames = []
+            projected = []
             stamp = pl.col("timestamp").cast(pl.Datetime("us", "UTC"))
             for item in sources:
                 with self._read_lock:
                     frame = self.pipeline.read_dataset(item["dataset_id"])
+                    if getattr(self.pipeline, "cutoff", None) is not None:
+                        metadata = self.pipeline.get_metadata(item["dataset_id"])
+                        projected.append(json.loads(metadata.to_json()))
                 if request.end is not None:
                     frame = frame.filter(stamp < pl.lit(request.end, dtype=pl.Datetime("us", "UTC")))
                 frames.append(frame)
+            if projected:
+                sources = projected
             history = pl.concat(frames).sort("timestamp")
             if history["timestamp"].n_unique() != history.height:
                 raise ValueError("Selected data revisions contain overlapping bar timestamps.")
@@ -166,7 +185,8 @@ class BatchRunner:
                 metadata = omission_metadata(sources, pipeline=self.pipeline)
             context = LogicContext(selected, request.timeframe, identity, cutoff,
                                    session_timezone=request.session_timezone, support_frame=support,
-                                   metadata=metadata)
+                                   metadata=metadata,
+                                   completed_at_source=cutoff == getattr(self.pipeline, "cutoff", None))
             integrity = omission_report(context, start=request.start, end=request.end)
             if support is not None and not support.is_empty():
                 initialization = omission_report(replace(context, frame=support, support_frame=None,
@@ -215,6 +235,8 @@ class BatchRunner:
             raise ValueError("Analysis engine files changed since this batch was prepared; prepare a new run.")
         if str(self.pipeline.store.data_dir) != manifest["data_directory"]:
             raise ValueError("This batch was prepared against a different data directory.")
+        if manifest.get("historic_simulation") != getattr(self.pipeline, "simulation_context", None):
+            raise ValueError("This batch requires the same simulation and clock it was prepared with.")
         self.store.claim_run(run_id)
         manifest.update(status="running", started_at=_now())
 

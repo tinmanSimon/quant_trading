@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from research.analysis.flat import analyze_summary
 from research.analysis.flat.models import FlatAnalysisResult
 from research.analysis.flat.validation import prepare
+from research.lineage import parent_timestamps
 
 
 def _timestamp(value):
@@ -35,11 +36,10 @@ def omission_metadata(sources, *, pipeline=None):
             present = set()
             for identifier in source.get("parent_ids", []):
                 if identifier not in parents:
-                    item = pipeline.get_metadata(identifier)
+                    item, times = parent_timestamps(pipeline, source["dataset_id"], identifier)
                     if item.layer != "raw":
                         raise ValueError("Processed omission checks require immutable raw parents.")
-                    frame = pipeline.read_dataset(identifier)
-                    parents[identifier] = (item, set(frame["timestamp"].to_list()))
+                    parents[identifier] = (item, set(times.to_list()))
                 item, times = parents[identifier]
                 stamps.update(bar.timestamp for bar in item.quality.omitted_bars)
                 present.update(times)

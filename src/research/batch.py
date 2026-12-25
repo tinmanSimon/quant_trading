@@ -210,7 +210,7 @@ def run_accounts(labels, plans, snapshot, simulate, options, progress, *, worker
             for arrays in (feed.frames, feed.bars, feed.availability, feed.observed, feed.entry_readiness):
                 arrays.clear()
         layout.allocate(directory / "alphas")
-        count = stats["workers"] = min(count, guard.limit(0))
+        count = stats["workers"] = guard.mapped_limit(len(payloads), auto=workers is None)
         while True:
             try:
                 _pool(labels, work, payloads, directory, layout, progress, count, ready, guard, stats)

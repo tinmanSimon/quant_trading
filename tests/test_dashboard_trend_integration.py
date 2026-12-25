@@ -78,6 +78,9 @@ def test_market_page_applies_saved_settings_and_hides_stale_results(tmp_path, mo
     assert app.number_input(key=prefix + "-penalty_grid_levels").value == 3
     apply()
     assert len(analysis_calls) == 1
+    assert any("Line color identifies" in item.proto.help for item in app.caption)
+    assert not any("Line color identifies" in item.value for item in app.caption)
+    assert any("trend lines match" in item.value for item in app.caption)
     results = accepted()
     assert results["end_index"].nunique() > 1
     assert results["on_chart"].sum() < len(results)
@@ -222,5 +225,6 @@ def test_market_page_applies_saved_settings_and_hides_stale_results(tmp_path, mo
     assert not app.exception and not app.error
     assert not rendered_overlays[-1]
     assert not any("trend_id" in table.value.columns for table in app.dataframe)
-    assert any("Click Apply" in message.value for message in app.info)
+    assert any("No results" in message.value and "Click Apply" in message.proto.help
+               for message in app.caption)
     assert len(analysis_calls) == calls

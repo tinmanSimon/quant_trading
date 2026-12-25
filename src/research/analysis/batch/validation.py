@@ -18,6 +18,7 @@ from data_pipeline.processing import DataContract, discover_processors
 from data_pipeline.storage.models import StoredDataset
 from research.errors import ResearchError
 from research.instruments import Instrument, expected_bars
+from research.lineage import parent_timestamps, validation_source
 from research.processed import _validate_parent_coverage
 from research.timeframes import bar_duration
 
@@ -63,6 +64,7 @@ def _continuous_source_calendar(calendar, bars):
 
 def _validate_processed(pipeline, item, bars, registry, parent_cache, calendar):
     """Check static transformation semantics without imposing a trading policy."""
+    item = validation_source(pipeline, item)
     configured = registry.load(item.processors_json)
     if not configured.identities or configured.fingerprint != item.pipeline_id:
         raise ResearchError("Processed pipeline fingerprint does not match its registered configuration.")
@@ -71,12 +73,11 @@ def _validate_processed(pipeline, item, bars, registry, parent_cache, calendar):
     parents = []
     for parent_id in item.parent_ids:
         if parent_id not in parent_cache:
-            parent = pipeline.get_metadata(parent_id)
+            parent, stamps = parent_timestamps(pipeline, item.dataset_id, parent_id)
             if parent.layer != "raw":
                 raise ResearchError("Processed lineage must point to raw source revisions.")
             # Historical parents are read by immutable ID, even after refetch.
-            frame = pipeline.read_dataset(parent_id)
-            parent_cache[parent_id] = (parent, frame["timestamp"])
+            parent_cache[parent_id] = (parent, stamps)
         parents.append(parent_cache[parent_id][0])
     identities = {(parent.request.dataset, parent.request.provider,
                    parent.request.symbol, parent.contract) for parent in parents}

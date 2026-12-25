@@ -7,6 +7,7 @@ from pathlib import Path
 import streamlit as st
 
 from dashboard.components.source_controls import _date_fields, _tickers
+from dashboard.state.simulation import refresh_if_changed
 
 
 _POLICIES = {
@@ -152,6 +153,7 @@ def _saved_transfer_progress(plan):
 
 @st.fragment(run_every="3s")
 def _download_panel(pipeline, plan_id):
+    refresh_if_changed()
     plan = pipeline.databento_plan(plan_id)
     st.subheader("Download plan")
     st.write(f"**{plan['dataset']} · {plan['timeframe']} · {len(plan['tickers']):,} tickers**")

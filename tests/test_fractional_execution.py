@@ -9,7 +9,7 @@ import polars as pl
 import pytest
 
 from research.backtesting import ExecutionSettings
-from research.backtesting.execution import SHARE_QUANTUM, fee, rebalance
+from research.backtesting.execution import SHARE_QUANTUM, affordable_units, fee, rebalance
 from research.runs import load_run, save_run
 from signal_examples import always, simulate
 
@@ -34,6 +34,20 @@ def test_five_dollar_budget_can_buy_a_fraction_of_an_expensive_stock():
     assert fill.cash == 0
     assert fill.holdings == fill.quantity
     assert fill.quantity.as_tuple().exponent == -8
+
+
+@pytest.mark.parametrize("unit", [1, SHARE_QUANTUM])
+@pytest.mark.parametrize("short", [False, True])
+def test_full_order_and_reduced_sizes_match_exact_cost_boundaries(unit, short):
+    settings = ExecutionSettings(commission_fixed=0.03, commission_bps=7)
+    opened = Decimal("12.34")
+    price = opened * (Decimal(".998") if short else Decimal("1.002"))
+    cost_price = opened if short else price
+    for units in range(1, 10):
+        quantity = units * unit
+        budget = quantity * cost_price + fee(quantity * price, settings)
+        assert affordable_units(9, unit, budget, cost_price, price, settings) == units
+        assert affordable_units(9, unit, budget - Decimal("1e-12"), cost_price, price, settings) == units - 1
 
 
 def test_budget_below_five_is_rejected_without_charging_fees():

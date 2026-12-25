@@ -228,7 +228,7 @@ def test_chart_browser_interactions(tmp_path, single, latest):
 
 
 def _run_browser_document(tmp_path, document=None, *, url=None, browser_js=None, screenshot_path=None,
-                          timeout_seconds=45, native_clicks=False, metrics_expression=None):
+                          timeout_seconds=45, native_clicks=False, metrics_expression=None, viewport=None):
     browser = next((found for name in ("google-chrome", "chromium", "chromium-browser")
                     if (found := shutil.which(name))), None)
     assert browser, "Install Chrome/Chromium to run --run-browser tests."
@@ -275,8 +275,9 @@ def _run_browser_document(tmp_path, document=None, *, url=None, browser_js=None,
 
                 target = command("Target.createTarget", url="about:blank")["targetId"]
                 session = command("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
-                if screenshot_path is not None:
-                    command("Emulation.setDeviceMetricsOverride", width=1440, height=1050,
+                if screenshot_path is not None or viewport:
+                    width, height = viewport or (1440, 1050)
+                    command("Emulation.setDeviceMetricsOverride", width=width, height=height,
                             deviceScaleFactor=1, mobile=False)
                 command("Page.navigate", url=url)
                 if browser_js is not None:

@@ -35,12 +35,18 @@ def render_logic_results(run, registry=None, memory=None):
             continue
         with st.expander(f"{label} · results ({index + 1})", expanded=True):
             for message in result.messages:
-                st.caption(message)
+                if message not in result.help_labels:
+                    st.caption(message)
+            if result.help_labels:
+                with st.container(horizontal=True):
+                    for message, heading in result.help_labels.items():
+                        st.caption(heading, help=message, width="content")
             for text in result.data.get("analysis", {}).get("text", []):
                 st.markdown(text)
             events = {event["id"] for event in result.data.get("analysis", {}).get("events", [])}
             for table_index, table in enumerate(result.tables):
-                st.markdown(f"**{table['name']}**")
+                heading = st.empty()
+                title = f"**{table['name']}**"
                 if table["rows"]:
                     rows = table["rows"]
                     first = 0
@@ -58,7 +64,6 @@ def render_logic_results(run, registry=None, memory=None):
                         st.caption(f"Rows {first + 1:,}–{min(first + 500, len(rows)):,} of {len(rows):,}.")
                         rows = rows[first:first + 500]
                     try:
-                        frame = pl.DataFrame(rows, infer_schema_length=None, strict=False)
                         event_ids = [row.get("_event_id") if row.get("_event_id") in events else None
                                      for row in rows]
                         options = {}
@@ -69,12 +74,14 @@ def render_logic_results(run, registry=None, memory=None):
                                        "on_select": partial(_selected_finding, key, spec.instance_id, event_ids,
                                                             run.source_key, run.keys.get(spec.instance_id)),
                                        "column_config": {"_event_id": None}}
-                            st.caption("Select a finding to navigate to it on the chart.")
+                        heading.markdown(title, help="Select a finding to navigate to it on the chart." if options else None)
+                        frame = pl.DataFrame(rows, infer_schema_length=None, strict=False)
                         st.dataframe(frame, hide_index=True, width="stretch", **options)
                     except (pl.exceptions.PolarsError, TypeError, ValueError) as error:
                         st.error(f"Could not display the {table['name']!r} table: {error}")
                         st.json(rows)
                 else:
+                    heading.markdown(title)
                     st.caption("No rows.")
             with st.expander("Applied settings"):
                 st.caption(f"Logic: {spec.name} · version {spec.version}")
