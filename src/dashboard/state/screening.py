@@ -28,6 +28,7 @@ class ScreenSettings:
     revisions: tuple
     options: dict
     all_tickers: bool
+    record_history: bool = False
 
     def market_key(self, plan=None):
         # A forward cutoff or a newly discovered ticker preserves comparable decisions.
@@ -60,7 +61,7 @@ def _universe(research, plans, options):
                          and ref.timeframe in intervals and ref.pipeline_id == pipelines.get(ref.timeframe, "")}))
 
 
-def evaluate(research, settings, previous, cache, *, progress=None, automatic=False):
+def evaluate(research, settings, previous, cache, *, progress=None, automatic=False, pending=None):
     """Run one frozen batch and compare only against the last published success."""
     start = monotonic()
     if sources_changed(settings.fingerprints):
@@ -78,7 +79,16 @@ def evaluate(research, settings, previous, cache, *, progress=None, automatic=Fa
     # Bind this tab's checkpoint without mutating Research on the UI thread.
     scoped = copy(research)
     scoped._screen_cache = cache
-    results = scoped.screen_many(plans, **options, progress=progress)
+    if settings.record_history:
+        from research.screening.history import prepare_recording
+
+        results, recording = prepare_recording(scoped, plans, progress=progress, **options)
+        if pending is None:
+            recording.commit()
+        else:
+            pending.append(recording)
+    else:
+        results = scoped.screen_many(plans, **options, progress=progress)
     snapshots = {}
     for plan in plans:
         # Adding a processed screen on a different timeframe must not clear
@@ -98,6 +108,7 @@ class _Job:
         # A concurrent tab may deactivate or publish a newer decision before
         # this job is accepted. Freeze the dashboard generation at launch.
         self.store = ScreenStore(research)
+        self.pending = []
         self.result = self.error = None
         self.thread = Thread(target=self._run, args=(research, settings, previous, cache),
                              name="active-screening", daemon=True)
@@ -105,7 +116,7 @@ class _Job:
 
     def _run(self, *args):
         try:
-            self.result = evaluate(*args, automatic=True)
+            self.result = evaluate(*args, automatic=True, pending=self.pending)
         except (Exception, SystemExit) as exc:
             self.error = f"{type(exc).__name__} · {exc}"
 
@@ -158,6 +169,12 @@ class ScreenMonitor:
         if finished and finished.token == token:
             self.error = finished.error
             if finished.result is not None:
+                try:
+                    for recording in finished.pending:
+                        recording.commit()
+                except Exception as error:
+                    self.error = f"Could not record screening history. {error}"
+                    return
                 self.batch = finished.result
                 self._resume = None
                 return finished.store

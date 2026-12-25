@@ -93,7 +93,8 @@ def main():
                     "backtest-file-catalog", "backtest-source-fingerprints", "backtest-batch-catalogs",
                     "market-chart-cache", "_batch_source_catalog", "open-saved-run",
                     "screen-file-catalog", "screen-result", "screen-cache", "screen-monitor", "screen-stale",
-                    "screen-forget-warning"):
+                    "screen-forget-warning", "screen-backtest-request", "backtest-screen-catalog",
+                    "screen-view", "screen-history-selection", "screen-history-compare"):
             st.session_state.pop(key, None)
         st.session_state["store-identity"] = identity
     if overlap:

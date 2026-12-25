@@ -18,6 +18,7 @@ def _restore_editor(memory, settings, simulation):
         "screen-id": settings.ids[0], "screen-additional": list(settings.ids[1:]),
         "screen-provider": provider, "screen-layer": options["layer"], "screen-research-mode": options["research_mode"],
         "screen-all": settings.all_tickers, "screen-tickers": list(options["tickers"]),
+        "screen-record-history": settings.record_history,
     })
     for tf, pipeline in (options["pipeline_ids"] or {}).items():
         widgets[f"screen-pipeline-{provider}-{tf}"] = pipeline

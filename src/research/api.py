@@ -135,6 +135,7 @@ class Research:
         self.instruments = dict(instruments or {})
         self.strategies = strategies
         self._screen_cache = {}
+        self._screen_history_cache = {}
 
     def screen_cache_info(self):
         """Report disk use for this workspace or pinned simulation."""
@@ -149,10 +150,11 @@ class Research:
         simulation = getattr(self, "simulation", None) is not None
         self._screen_cache.pop(("batch", simulation), None)
         self._screen_cache.pop(simulation, None)
+        self._screen_history_cache.pop(("batch", simulation), None)
         return ScreenStore(self).clear()
 
     def screen(self, plan, *, tickers, provider=None, layer=None, pipeline_ids=None,
-               as_of=None, research_mode="strict", progress=None, incremental=True):
+               as_of=None, research_mode="strict", progress=None, incremental=True, record_history=False):
         """Evaluate a resolved screen once, using this workspace's market clock.
 
         Normal research defaults to raw Yahoo data and the latest local close.
@@ -161,23 +163,71 @@ class Research:
         """
         from .screening.engine import run_screen
 
+        if type(record_history) is not bool:
+            raise TypeError("record_history must be a boolean.")
+        if record_history:
+            return self.screen_many([plan], tickers=tickers, provider=provider, layer=layer,
+                                    pipeline_ids=pipeline_ids, as_of=as_of, research_mode=research_mode,
+                                    progress=progress, incremental=incremental, record_history=True)[plan.id]
         return run_screen(self, plan, tickers=tickers, provider=provider, layer=layer,
                           pipeline_ids=pipeline_ids, as_of=as_of, research_mode=research_mode,
                           progress=progress, incremental=incremental)
 
     def screen_many(self, plans, *, tickers, provider=None, layer=None, pipeline_ids=None,
-                    as_of=None, research_mode="strict", progress=None, incremental=True):
+                    as_of=None, research_mode="strict", progress=None, incremental=True, record_history=False):
         """Evaluate resolved screens on one universe and return results by screen ID.
 
         Supply unique IDs and, for processed data, a pipeline for each timeframe
         used across the batch. Each screen keeps its own completed decision clock
         and eligible universe. All results share one physical-work stats dict.
+        Set record_history=True to journal this decision and intervening closes.
         """
         from .screening.batch import run_batch
 
+        if type(record_history) is not bool:
+            raise TypeError("record_history must be a boolean.")
+        if record_history:
+            if incremental is not True:
+                raise ValueError("Recording requires incremental screening.")
+            from .screening.history import prepare_recording
+
+            results, recording = prepare_recording(self, plans, tickers=tickers, provider=provider, layer=layer,
+                                                   pipeline_ids=pipeline_ids, as_of=as_of,
+                                                   research_mode=research_mode, progress=progress)
+            recording.commit()
+            return results
         return run_batch(self, plans, tickers=tickers, provider=provider, layer=layer,
                          pipeline_ids=pipeline_ids, as_of=as_of, research_mode=research_mode,
                          progress=progress, incremental=incremental)
+
+    def screen_history(self, plans, *, start, end, tickers, provider=None, layer=None,
+                       pipeline_ids=None, research_mode="strict", progress=None, rebuild=False):
+        """Record all primary closes in [start, end]. Extend a study by increasing end."""
+        from .screening.history import replay
+
+        return replay(self, plans, start=start, end=end, tickers=tickers, provider=provider,
+                      layer=layer, pipeline_ids=pipeline_ids, research_mode=research_mode,
+                      progress=progress, rebuild=rebuild)
+
+    def list_screen_histories(self):
+        """List saved studies and recorded screens visible in this workspace and run."""
+        from .screening.archive import list_histories
+
+        return list_histories(self)
+
+    def load_screen_history(self, history_id):
+        """Read a saved history without loading its Python definitions."""
+        from .screening.archive import ScreenHistory
+
+        history = ScreenHistory(self, history_id)
+        history.info()
+        return history
+
+    def delete_screen_history(self, history_id):
+        """Delete a single saved history, independently of the calculation cache."""
+        from .screening.archive import delete_history
+
+        return delete_history(self, history_id)
 
     @property
     def strategy_registry(self):
@@ -197,7 +247,7 @@ class Research:
         # File callbacks may share module globals even across distinct IDs.
         # Declarative graph state is created inside each simulation. Bracket
         # workers and portfolio hooks are copied by their respective engines.
-        if isolate and isinstance(request, FileStrategy):
+        if isinstance(request, FileStrategy) and (isolate or request.has_screen):
             request = request.fresh()
         original = strategy_spec(request)
         worker = request
@@ -397,8 +447,9 @@ class Research:
         if inputs.mode != "signals":
             native_backend.python_only(execution_engine, manifest, "This strategy owns its portfolio execution.")
         if original["name"] == "file_strategy":
-            manifest["strategy_files"] = {key: original["config"][key] for key in
-                                          ("alpha_file", "strategy_file", "strategy_id", "fingerprints")}
+            keys = ("alpha_file", "strategy_file", "strategy_id", "fingerprints", "screen_id",
+                    "screen_file", "screen_version", "screen_timeframe", "screen_exit_on_failure")
+            manifest["strategy_files"] = {key: original["config"][key] for key in keys if key in original["config"]}
         common = dict(start=start, end=end, settings=settings, effective_starts=dict(snapshot.effective_starts))
         frames = _PreflightFrames(snapshot.frames)
         if isinstance(worker, UnifiedStrategy):

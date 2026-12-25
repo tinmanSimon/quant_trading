@@ -23,6 +23,7 @@ _EXPORTS = {
     "ScreenLibrary": (".screening.library", "ScreenLibrary"),
     "ScreenPlan": (".screening.library", "ScreenPlan"),
     "ScreenResult": (".screening.engine", "ScreenResult"),
+    "ScreenHistory": (".screening.archive", "ScreenHistory"),
     "load_screens": (".screening.library", "load_screens"),
     "discover_screens": (".screening.library", "discover_screens"),
     "StrategyLibrary": (".files", "StrategyLibrary"),

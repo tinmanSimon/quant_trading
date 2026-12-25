@@ -14,6 +14,8 @@ runs/
 !/docs/screening_v3_benchmark.csv
 !/docs/screening_v4_benchmark.csv
 !/docs/screening_v4_steady.csv
+!/docs/screening_v5_benchmark.csv
+!/docs/screening_v5_strategy.csv
 *.parquet
 *.db
 *.sqlite

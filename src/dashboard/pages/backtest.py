@@ -358,6 +358,9 @@ def _show_result(run, *, ui=st):
     if result.strategy_spec.get("name") == "file_strategy":
         source = result.strategy_spec["config"]
         st.caption(f"{source['strategy_id']} · {source['strategy_file']} · {source['alpha_file']}")
+        if "screen_id" in source:
+            st.caption(f"Universe screen · {source['screen_id']} · {source['screen_file']} · "
+                       f"{source['screen_timeframe']} · v{source['screen_version']}")
     if result.metadata.get("strategy_owned_execution"):
         st.caption(result.metadata.get("allocation_summary") or
                    "Position sizing and execution are controlled by this portfolio strategy.")
@@ -825,6 +828,7 @@ def _render_backtest_page(research: Research, memory):
         # Do not reuse Python module globals from one simulation in another.
         st.session_state.pop("backtest-file-catalog", None)
         st.session_state.pop("backtest-batch-catalogs", None)
+        st.session_state.pop("backtest-screen-catalog", None)
         progress_display = BacktestProgressDisplay(st)
         try:
             with st.spinner("Checking local data and running the backtest…"):

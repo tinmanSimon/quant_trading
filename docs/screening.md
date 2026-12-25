@@ -53,8 +53,9 @@ The worker processes one request at a time. If you advance several times
 while a refresh is running, only the newest requested cutoff can replace
 the displayed results. A failed refresh leaves the last successful batch
 visible with a warning. A time jump advances indicators through intervening
-bars. Changes compare the last two displayed decisions, so a temporary
-match between them can go unseen.
+bars. **Current** compares the last two displayed decisions. Enable
+**Record screening history** to see temporary matches during the jump in
+**History**.
 
 ### Reading changes
 
@@ -77,6 +78,99 @@ last change. A correction that changes the result or its recorded inputs
 at that close starts a new baseline. So do rewinds, changed definitions
 and market selection changes. Newly discovered tickers start with a
 baseline. Tickers removed from the universe do not count as exits.
+
+## Screen history and returns
+
+There are two ways to build a history from **Current**.
+
+- Enable **Record screening history** before running or activating screens.
+  The first completed decision establishes a baseline. Each successful
+  refresh saves the observed result and fills intermediate scheduled closes
+  since the last recorded decision for that screen. This includes advances
+  made while the dashboard was closed. Resume the same selection after a
+  restart. A failed or superseded job cannot publish a partial batch.
+- Open **Historical screening** and select an inclusive UTC date range.
+  Select **Run historical screening**, then **Open history**. Each screen
+  runs on its own primary clock. The end is capped at your cutoff or the
+  simulation clock. In a simulation, the study begins no earlier than the
+  run start. Earlier bars can warm up indicators. A study never reads
+  later bars into an earlier decision.
+
+Use **History** to filter by dates, ticker or change, export CSV files, or
+open a decision and inspect the inputs and explanation for a ticker.
+`observed` means a refresh produced the decision. `replay` means it was
+reconstructed, including intermediate closes in a jump. Reconstruction uses
+the verified data available at replay time. It cannot recover an unrecorded
+earlier revision of an ordinary market file. A simulation uses its pinned
+revisions. After ending a run, choose it under **Past simulations** and
+open **Screening history**.
+
+The first decision for each ticker is a baseline. Missing observations
+interrupt a qualification period. A later known result is newly evaluable.
+**History** tracks each period from the first passing observation to the
+first exit or interruption. An open period has no end date. Each close
+counts once in the current history. Earlier revisions remain available in
+the decision inspector.
+
+### Extend, verify or delete a study
+
+Keep the start, definitions, tickers and market settings unchanged and
+move the end forward. You can also use **Resume historical calculation**
+in **Definition and history settings**. V5 verifies the saved market
+sources and processes the additional decisions with compatible V4
+checkpoints. An unchanged, verified range needs no price rows or alpha
+outputs. Losing the calculation cache can require warming up the next
+extension. An earlier end opens a bounded study separate from a longer
+one. Live recording only moves forward.
+
+A market correction affecting a study prompts a replay. **Recheck the
+entire range** also requests one. Revisions preserve the original evidence.
+If verification fails or the data no longer covers the saved decisions,
+the previous history remains available. A new definition, ticker list,
+market selection, simulation or incompatible engine version has its own
+history. A threshold edit can reuse verified observations from a study
+covering the same range with the same screen IDs, indicators, clocks and
+declared input requirements.
+
+Saved decisions live under the research view's runs directory in
+`screening-history/history.sqlite`. A transaction saves the decisions and
+their source information together. Its checksummed records include compressed
+frames, explanations and the declared observations needed to reevaluate
+rules. Viewing those decisions needs no Python definitions. Replaying a
+study, using it in a strategy or resuming active screens executes local
+Python files. Review their contents before running them.
+
+**Clear cache** and **Forget saved screens** leave recorded histories intact.
+Storage grows with the number of decisions, tickers, inputs and revisions.
+Use **Delete saved history** to remove a history and all of its revisions.
+Deactivate a recording first if you want to stop creating new records.
+
+### Interpret the performance tables
+
+**Performance** measures returns for one history. **Compare** shows several
+histories side by side using the same measurement settings. Each retains
+its original dates, price units and universe. Use comparable ranges and
+ticker lists to isolate the effect of a rule change.
+
+- **New entries** samples a change from failed to passed. **Every match**
+  also includes baseline and continuing matches. Successive returns can overlap.
+- The default horizons are 1, 5 and 20 subsequent exchange sessions. Each
+  ends at the actual closing bell, including early closes. Choose **bars**
+  for a count of the screen's native bars. **Next bar open** changes the
+  entry price to the following native open and keeps the same target close.
+- Each return is exit price divided by entry price minus one. Favorable
+  and adverse excursions use the highest high and lowest low over the
+  following bars. The comparison is the equal-weight return of tickers
+  with a known decision and complete prices at that same close and horizon.
+  Excess return subtracts that comparison from the ticker return.
+- The research clock limits available outcomes. Future horizons are
+  pending. Missing prices and revised inputs are identified separately.
+  Only complete observations enter the averages and positive rate. Break
+  results down by ticker or decision month. The dashboard shows percentages.
+  The API and CSV files use fractions.
+
+These are price measurements without portfolio constraints, fills or costs.
+Choose **Use in Backtest** to [apply the same screen to a strategy](factor_backtesting.md#reuse-a-screen-from-screening).
 
 ## Define your own conditions
 
@@ -226,6 +320,46 @@ Two screens using the same SMA can share it even under different aliases.
 Different daily cutoffs stay separate if the latest local feeds disagree.
 Filters always run against their own eligible tickers.
 Only a completely evaluated batch replaces the shared checkpoint.
+
+### Record a refresh or run a historical study
+
+Using the plan and symbols above, opt in to recording or supply an explicit
+range. Pass the same market options as for `screen_many`. Both calls also
+work on a simulation's scoped research view.
+
+```python
+from datetime import UTC, datetime
+
+live = research.screen(plan, tickers=symbols, record_history=True)
+journal = research.load_screen_history(live.stats["history_id"])
+print(journal.events)
+
+start = datetime(2026, 12, 1, tzinfo=UTC)
+study = research.screen_history(
+    [plan], tickers=symbols, start=start, end=datetime(2026, 12, 17, 21, tzinfo=UTC)
+)
+print(study.history_id, study.stats, study.decisions, study.episodes)
+for row in study.decisions.tail(1).iter_rows(named=True):
+    saved = study.result(row["screen_id"], row["closed_at"])
+    print(saved.explain(symbols[0]))
+
+report = study.performance(
+    [1, 5, 20], horizon_unit="sessions", entry="next_open",
+    sample="entered", group_by=("screen_id", "period")
+)
+print(report.summary)
+report.rows.write_csv("outcomes.csv")
+```
+
+Increase `end` on a subsequent call to extend the study. Use
+`rebuild=True` to revisit the full range. The API accepts a single resolved
+screen or several with distinct IDs. Recording requires incremental mode.
+`research.list_screen_histories()` lists histories visible to the current
+view. `research.load_screen_history(history_id)` restores one for inspection.
+Pass `revision=` to `study.result` to open a prior revision listed in
+`study.revisions`. Use `research.delete_screen_history(history_id)` to
+delete that study. Reopen through the updated simulation view before
+requesting outcomes at a later clock.
 
 ## Reusing calculations after a restart
 
@@ -908,4 +1042,124 @@ POLARS_MAX_THREADS=2 PYTHONPATH=src python scripts/benchmark_screen_restart.py \
 POLARS_MAX_THREADS=2 PYTHONPATH=src python scripts/benchmark_screen_restart.py \
   --sample /path/to/sample.json --v3-src /path/to/v3/src --rounds 2 \
   --steady --csv /tmp/screen-steady.csv
+```
+
+## V5 benchmarks
+
+The same eight Massive tickers as V4 were used throughout. AAPL, AMD, NVDA,
+TSLA, MSFT, META, AMZN and GOOG had daily and 15-minute raw and
+corporate-action-adjusted data. All **1,752 V5 result frames matched V4**
+across **14,016 ticker rows**. This count includes repeats, restored decisions
+and all three trials. Each comparison checked column order, data types,
+ticker order, exact floats, nulls, decisions, reasons, rule explanations
+and native feed clocks. The worker checked its own requested cutoff and
+simulation identity separately.
+
+### Current and recorded screens
+
+These tables show median milliseconds for **V4 → V5 → V5 with recording**.
+The [full measurements](screening_v5_benchmark.csv) include the close,
+work counters and peak process memory. The three screens were the
+15-minute crossover, daily uptrend and 15-minute SMA spread.
+
+| Data and clock | One new bar | Restart at same close | Restart and advance |
+|---|---:|---:|---:|
+| Raw, normal | 46.4 → 51.0 → 52.6 | 131.2 → 130.5 → 141.3 | 152.8 → 156.0 → 165.2 |
+| Raw, simulation | 45.0 → 49.7 → 55.6 | 128.2 → 126.3 → 136.5 | 158.7 → 154.2 → 157.7 |
+| Adjusted, normal | 87.2 → 84.0 → 90.8 | 151.7 → 152.7 → 164.5 | 278.2 → 280.8 → 282.2 |
+| Adjusted, simulation | 80.1 → 85.2 → 90.1 | 402.1 → 404.4 → 419.0 | 519.9 → 529.0 → 538.6 |
+
+| Data and clock | Cold start | Same close in memory | Two-bar jump |
+|---|---:|---:|---:|
+| Raw, normal | 906.0 → 904.8 → 937.9 | 21.6 → 29.1 → 24.7 | 51.2 → 44.6 → 111.5 |
+| Raw, simulation | 858.0 → 862.0 → 877.2 | 22.0 → 20.6 → 32.4 | 44.3 → 45.5 → 105.1 |
+| Adjusted, normal | 4,901.1 → 4,961.4 → 4,956.4 | 52.2 → 46.0 → 56.6 | 74.3 → 86.2 → 168.9 |
+| Adjusted, simulation | 4,944.2 → 4,960.1 → 4,970.3 | 55.4 → 57.8 → 62.4 | 82.9 → 94.2 → 171.8 |
+
+On December 17, 2026 the first process screened at 19:45 UTC, repeated
+one second later and advanced to 20:00. A second process reopened at
+20:00. A third reopened at 20:15 and advanced to 20:45 and 21:00.
+Normal research used explicit cutoffs. The simulation held its original
+run ID and market revisions across all three processes.
+
+- Both V5 modes restored 16 feeds. The same close required zero new bars
+  or alpha outputs. Advancing one bar after restart loaded and prepared
+  eight rows and produced 32 new alpha outputs.
+- The jump loaded and prepared exactly 16 rows and produced 64 new outputs
+  in each version. Recording also reconstructed both 20:30 screen decisions
+  and saved them alongside both 20:45 decisions. This requires another
+  source check and rule evaluation. Leave recording off for the lowest
+  cost when only the latest result matters.
+- The first 21 checks per V5 mode and trial cover seven live refreshes
+  across three screens. Recording adds 13 archived decisions checked
+  against the corresponding V4 closes, including the skipped close.
+
+### Historical studies
+
+V4 has no persistent study API. Its baseline calls `screen_many` at each
+15-minute cutoff and collects the screens due there. V5 calls
+`screen_history` once per range and stores the decisions. Each cell shows
+median milliseconds for **V4 loop → V5 study**.
+
+| Data and clock | First 20 closes | Reopen after restart | Extend after restart |
+|---|---:|---:|---:|
+| Raw, normal | 1,831.4 → 960.7 | 1,310.2 → 59.6 | 346.5 → 202.3 |
+| Raw, simulation | 1,713.5 → 922.3 | 1,483.2 → 59.8 | 352.7 → 200.3 |
+| Adjusted, normal | 6,435.5 → 5,055.5 | 5,650.1 → 84.8 | 610.4 → 346.9 |
+| Adjusted, simulation | 6,505.8 → 5,004.7 | 6,243.4 → 341.4 | 833.6 → 611.7 |
+
+The first process covered 15:00 through 19:45 UTC. A new process requested
+the same range. V4 regenerated it. V5 verified the prior market files and
+reused all 40 decisions with zero price loads, new outputs or new decisions.
+A third process added five intraday closes through 21:00 and the daily
+close. Both loaded and prepared 48 rows. V5 wrote 11 decisions, retaining
+the original 40. The comparisons checked 40 initial, 40 reopened and 11
+additional frames per trial and data/clock combination.
+
+Replay shares native calculations across up to 256 closes per chunk,
+with smaller chunks for large universes and at market source boundaries.
+A full-series Python callback can inspect its entire input. Those screens
+use one close per chunk to restrict the callback to its historical prefix.
+The timings above apply to this small batch and its indicator definitions.
+
+### Backtest parity
+
+The [strategy measurements](screening_v5_strategy.csv) compare V4 filters
+written inside each strategy with the same V5 screen imported by ID. The
+screen ranks the top three by prior daily 20-session momentum. Structured
+and Python signals use a seven-bar SMA and a daily screen exit. The
+portfolio rebalances daily with equal weights. On December 10–17, 2026,
+**all 12 pairs** matched metrics and the ordered orders, trades, completed
+trades, open positions, positions, equity, rebalances, targets and factor
+values tables. The signal runs produced 96 fills each. The portfolios
+produced six rebalances and 20 fills each.
+
+Each strategy case used one fresh-process trial per version with one
+Polars thread and Python execution. Timing covered `Research.backtest`,
+including validation and saving. The largest elapsed-time difference
+was about 39 ms. One trial cannot establish a strategy speedup.
+
+### Measurement setup
+
+Screening used the V4 source frozen at `a81819c` and V5 on isolated store
+copies. Each data and clock combination ran three trials on two assigned
+CPU cores with two Polars threads, reversing the variant order on the
+second trial. The combinations ran in parallel. Timers include the engine,
+source verification and cache or history writes. They exclude Python startup,
+loading definitions, advancing the simulation, reading back decisions to
+check parity, dashboard rendering and forward-return analytics. Small timing
+differences can reflect machine load.
+
+Use the small sample JSON format from the V3 section with
+`start="2026-12-17T19:45:00+00:00"` and the adjusted pipeline ID only in
+the adjusted sample. Provide a trusted snapshot of the V4 source directory.
+
+```bash
+POLARS_MAX_THREADS=2 PYTHONPATH=src python scripts/benchmark_screen_history.py \
+  --sample /path/to/raw.json --v4-src /path/to/v4/src --rounds 3 --csv /tmp/raw.csv
+POLARS_MAX_THREADS=2 PYTHONPATH=src python scripts/benchmark_screen_history.py \
+  --sample /path/to/adjusted.json --v4-src /path/to/v4/src --rounds 3 --csv /tmp/adjusted.csv
+POLARS_MAX_THREADS=1 PYTHONPATH=src python scripts/benchmark_screen_strategy.py \
+  --sample /path/to/raw.json --sample /path/to/adjusted.json --v4-src /path/to/v4/src \
+  --rounds 1 --csv /tmp/strategies.csv
 ```

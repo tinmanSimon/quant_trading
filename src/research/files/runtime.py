@@ -9,7 +9,7 @@ from types import MappingProxyType
 
 import numpy as np
 
-from ..strategies.rules import FactorStore, _Clock, _stamp
+from ..strategies.rules import FactorStore, _Clock, _stamp, evaluate_expression
 from .context import Position, TradeContext, screen_context
 
 
@@ -107,8 +107,12 @@ class Evaluator(FactorStore):
         # Bound retained Python floats per ticker. Mixed-clock and long
         # histories keep using independent native lookups.
         self.cacheable = set()
+        self.lengths = {}
         for name, rule in self.rules.items():
-            lengths = rule["condition"]["history"]
+            lengths = rule["condition"].get("history")
+            if lengths is None:  # A structured rank or a conjunction of other filters.
+                lengths = dict.fromkeys(strategy.rule_inputs[name], 1)
+            self.lengths[name] = lengths
             if sum(lengths.values()) <= 64 and len({self.keys[a][0] for a in lengths}) == 1:
                 self.cacheable.add(name)
         self.indices = {}
@@ -176,7 +180,7 @@ class Evaluator(FactorStore):
         # must still short-circuit before the next custom factor is requested.
         result = {}
         inputs = [] if name in self.cacheable and not audit else None
-        for alias, count in rule["condition"]["history"].items():
+        for alias, count in self.lengths[name].items():
             try:
                 series = self.factor(symbol, alias)
             except Exception as exc:
@@ -251,7 +255,16 @@ class Evaluator(FactorStore):
                 unknown.add(symbol)
             else:
                 data[symbol] = values
-        selected = select_tickers(self.strategy.functions[name], rule, datetime.fromtimestamp(stamp, UTC), data)
+        if rule["condition"]["op"] == "always":
+            selected = frozenset(data)
+        elif rule["condition"]["op"] == "python":
+            selected = select_tickers(self.strategy.functions[name], rule, datetime.fromtimestamp(stamp, UTC), data)
+        else:
+            # A structured filter in a Python graph sees exactly the same
+            # eligible cohort, completed observations and tie order.
+            from ..screening.engine import _select
+            passed, _, _ = _select(self.strategy, rule, datetime.fromtimestamp(stamp, UTC), data)
+            selected = frozenset(passed)
         screen = Screen(rule, stamp, selected, frozenset(unknown), parents)
         self.screens[name] = screen
         return screen
@@ -281,7 +294,8 @@ class Evaluator(FactorStore):
 
     def evidence(self, symbol, rule, stamp, passed):
         values = self._read(symbol, rule, stamp, audit=True) if stamp is not None else None
-        return dict(role=rule["role"], calculation="python", timeframe=rule["timeframe"],
+        condition = rule["condition"]
+        return dict(role=rule["role"], calculation=condition.get("tree", condition)["op"], timeframe=rule["timeframe"],
                     closed_at=_stamp(stamp) if stamp is not None else None,
                     available=passed is not None, passed=bool(passed), factors=values or {})
 
@@ -361,8 +375,15 @@ class LiveSignals(Evaluator):
                 history = self._read(s, rule, stamp)
                 if history is None:
                     continue
-                ctx = TradeContext(s, closed, account, available_cash, equity, history)
-                passed = _invoke(self.strategy.functions[rule["name"]], ctx, rule)
+                if rule["condition"]["op"] == "expression":
+                    # Preserve NumPy boolean semantics for negation on scalar operands.
+                    def read(alias, offset):
+                        return np.float64(history[alias][-1 - offset]) if isinstance(alias, str) else alias
+
+                    passed = evaluate_expression(rule["condition"]["tree"], read)
+                else:
+                    ctx = TradeContext(s, closed, account, available_cash, equity, history)
+                    passed = _invoke(self.strategy.functions[rule["name"]], ctx, rule)
                 if not isinstance(passed, (bool, np.bool_)):
                     raise ValueError(f"{rule['name']} · {s}: a trade rule must return True or False.")
                 if not passed and s not in decisions:

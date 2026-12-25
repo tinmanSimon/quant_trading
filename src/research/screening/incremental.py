@@ -93,6 +93,7 @@ class Refresh:
         self.after = None
         self.basis = None
         self.fallbacks = set()
+        self.projection_span = 0
 
     def begin(self, data, selections, source):
         self.store = persistence.open_store(self.research, self.stats)
@@ -168,6 +169,15 @@ class Refresh:
         started = perf_counter()
         selected = selection(self.research.pipeline, query, batch, self.verification)
         self.stats["verification_seconds"] += perf_counter() - started
+        if "source_proof" in self.stats:
+            proof = selected[0]
+            if proof is None:
+                # Larger groups retry in isolation. Only a failed single
+                # revision makes the archive's proof incomplete.
+                if len(batch) == 1:
+                    self.stats["unverified"] = True
+            elif end == self.stats["proof_ends"][tf]:
+                self.stats["source_proof"][tf].update(proof)
         return selected
 
     def windows(self, data, tf, end, batch, stamps, counts, *, research_mode, verified=None, **source):
@@ -322,7 +332,7 @@ class Refresh:
             except Exception as exc:
                 raise ValueError(f"{symbol} · {tf}: {exc}") from exc
             self.fallbacks.update(stream.fallbacks)
-            depth = self.plan.depth
+            depth = self.plan.depth + self.projection_span
 
             def tail(prior, delta, length):
                 if len(delta) >= length or prior is None:
@@ -330,14 +340,24 @@ class Refresh:
                 return np.concatenate((prior[len(delta) - length:], delta))
 
             bindings = old.bindings(self.plan) if old else {}
-            values = {a: tail(old.values[bindings[a]] if old else None, points, self.plan.depths[a])
+            values = {a: tail(old.values[bindings[a]] if old else None, points,
+                              self.plan.depths[a] + self.projection_span)
                       for a, points in new.items()}
             closes = (old.closes if old else ()) + tuple(b.close for b in bars[max(offset, stop - depth):stop])
             reused = old.size if old else 0
             history = _History(proof.get(symbol), _extend_digest(old.digest if old else None, chunk, valid, real),
                                reused + chunk.height, chunk["close"][-1], stream, closes[-depth:],
                                tail(old.observed if old else None, real, depth), values, self.plan.identities)
-            self._keep(data, symbol, tf, history, stamps, counts, reused,
+            project = stamps
+            if self.projection_span:
+                # Project the entire replay window before trimming this
+                # symbol's outputs to the standard V4 checkpoint budget.
+                history.project(data, symbol, tf, stamps, counts, self.plan.names)
+                project = ()
+                depth = self.plan.depth
+                history = replace(history, closes=history.closes[-depth:], observed=history.observed[-depth:].copy(),
+                                  values={a: v[-self.plan.depths[a]:].copy() for a, v in values.items()})
+            self._keep(data, symbol, tf, history, project, counts, reused,
                        new_outputs=new_outputs + stream.output_count - previous,
                        replayed=replayed + stream.replayed_outputs, backfilled=backfilled,
                        repeated=sum(stream.replays.get(a, 0) for a in backfilled))
@@ -345,7 +365,7 @@ class Refresh:
     def select(self, key, universe, evaluate):
         # A rank or callback sees the entire eligible cohort. Reuse its answer
         # only if the clock, membership and every declared input are unchanged.
-        old = self.before and self.before.rules.get(key)
+        old = self.after.rules.get(key) or (self.before and self.before.rules.get(key))
         if old and old[0] == universe:
             selected = old[1]
             self.stats["reused_rules"] += 1

@@ -283,6 +283,51 @@ one numeric series per ticker. All definitions must be valid Python.
   stop_loss=0.05, take_profit=0.15)` for engine-managed exits. These settings
   use fractions. A close-based sell callback requests the next open.
 
+### Reuse a screen from Screening
+
+Choose **Use in Backtest** on a current or saved decision, or select **Use a
+universe screen** in the Backtest file controls. This transfers the reviewed
+Python definition. Choose the universe and dates for the backtest independently.
+The engine evaluates the screen at historical decision times, including tickers
+that fail today. Selecting only today's matches can bias historical results.
+
+For an existing file strategy, pass a resolved plan when selecting it.
+
+```python
+from research import load_files, load_screens
+
+alpha_file = "examples/alphas.py"
+plan = load_screens(alpha_file, "examples/screens.py").resolve("daily_uptrend")
+catalog = load_files(alpha_file, "examples/strategies.py")
+strategy = catalog.resolve("signals", screen=plan, exit_on_screen_failure=True)
+```
+
+To make the screen part of the strategy definition, add this line after
+creating the strategy in its Python file.
+
+```python
+strategy.use_screen("daily_uptrend", screen_file="examples/screens.py", exit_on_failure=True)
+```
+
+You can also supply `screen_file` to `load_files`. Each strategy can bind one
+screen, which can combine multiple rules. The two definitions must share the
+same alpha file. The screen interval must be as long as the strategy interval
+or longer. The run records screen identity and source fingerprints. Review and
+reload changed files before starting another run.
+
+- Structured rules and Python callbacks share the existing strategy engine
+  and alpha calculations. A passing screen is required for both long and
+  short entries, including when a local rule accepts any of several filters.
+  Local exit rules remain active. A portfolio uses the intersection of its
+  original selection and the screen at rebalance.
+- Intraday strategies consume the previous session's daily decision
+  throughout the session, including its closing bar. **Exit on daily screen
+  failure** is optional for signal strategies. A known failure can trigger an
+  exit at the next eligible open. An unknown result cannot trigger this exit.
+- Screen exits require a daily screen and a signal strategy. Specialized
+  execution hooks do not support imported screens. For price outcomes with
+  no simulated positions or orders, use [Performance](screening.md#screen-history-and-returns).
+
 ### Share filters across strategies
 
 Add a creator to the strategy file above. Use `@strategies.creator` on a

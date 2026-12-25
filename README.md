@@ -193,9 +193,11 @@ and updates the indicators you last applied. Draft edits wait for **Apply**.
 A manually shortened date range stays fixed. In **Screening**, choose
 **Activate screens** to follow the clock in the background. After a restart,
 choose **Resume screens** in the same run to catch up to its current clock.
-The simulation page summarizes matches, entries and exits. Manual runs keep their original
-cutoff until you choose **Refresh screen**. **Analysis** and **Backtest**
-refresh their available inputs. Start a new calculation to use those inputs
+The simulation page summarizes matches, entries and exits. Enable **Record
+screening history** to keep decisions between refreshes, including brief
+matches during a jump. Finished runs retain their own screening history.
+Manual runs keep their original cutoff until you choose **Refresh screen**.
+**Analysis** and **Backtest** refresh their available inputs. Start a new calculation to use those inputs
 in a report. Existing jobs and saved results keep their original cutoff.
 
 Enter shares (up to eight decimal places) and a limit price to buy or sell.
@@ -584,7 +586,14 @@ both single and batched screens reuse calculations across restarts and edits.
 checks each selected file's checksum and prepares only newly completed
 bars on verified advances. Expand **Screening performance** to see source
 verification time, schema reuse, price rows loaded and alpha calculations.
-See the [V4 comparison with V3](docs/screening.md#v4-benchmarks).
+
+Use **Historical screening** to study a date range and extend it as new data
+arrives. **History** shows recorded and reconstructed decisions. **Performance**
+and **Compare** measure forward returns against the eligible tickers at each
+decision. **Use in Backtest** applies the definition to the historical universe.
+See [screen history and returns](docs/screening.md#screen-history-and-returns),
+[strategy integration](docs/factor_backtesting.md#reuse-a-screen-from-screening)
+and [V5 measurements against V4](docs/screening.md#v5-benchmarks).
 
 The **Analysis** page runs these same scripts across multiple local tickers,
 without charts. It shows overall metrics, ranked ticker summaries, and individual

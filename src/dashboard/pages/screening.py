@@ -8,6 +8,7 @@ import streamlit as st
 from dashboard.backtest_tables import _stamp, local_datasets
 from dashboard.components.research_mode import RESEARCH_MODE_LABELS, research_mode_control
 from dashboard.components.screen_cache import activate, cache_controls, resume_controls
+from dashboard.components.screen_history import backtest_button, history_page, study_controls
 from dashboard.components.simulation_results import count_label
 from dashboard.components.source_controls import _provider_choice
 from dashboard.components.strategy_controls import _pick
@@ -136,12 +137,15 @@ def _selection(research, memory, simulation, saved):
             return None
     args = dict(tickers=tuple(tickers), provider=provider, layer=layer, research_mode=mode,
                 pipeline_ids=pipeline_ids or None, as_of=as_of)
+    record = memory.widget(st.checkbox, "Record screening history", value=False, key="screen-record-history",
+                           help="Save each decision, including intervening closes when you advance time. "
+                                "History stays available after clearing the cache.")
     first = plans[0]
     return ScreenSettings(first.alpha_file, first.screen_file, tuple(p.id for p in plans), first.fingerprints,
-                          tuple(revisions), args, all_symbols)
+                          tuple(revisions), args, all_symbols, record)
 
 
-def _run(research, settings, previous):
+def _run(research, settings, previous, pending):
     bar = st.progress(0, text="Preparing market data…")
     last = 0.0
 
@@ -157,12 +161,15 @@ def _run(research, settings, previous):
         # Streamlit reconstructs Research on every rerun. Keep the checkpoint
         # private to this tab and discard it on workspace or simulation changes.
         return evaluate(research, settings, previous, st.session_state.setdefault("screen-cache", {}),
-                        progress=update)
+                        progress=update, pending=pending)
     finally:
         bar.empty()
 
 
 def _performance(stats):
+    if "history_id" in stats:
+        st.caption(f"History {stats['history_id'][:8]} · {stats['history_written']:,} new decisions recorded · "
+                   f"{stats['history_write_seconds']:.3f} s saving history")
     st.caption(f"{stats['new_bars']:,} new bars · {stats['reused_bars']:,} bars reused · "
                f"{stats['reused_rules']:,} filters reused")
     if stats["fallbacks"]:
@@ -266,6 +273,8 @@ def _results(batch, *, active=False):
         source += f" · {RESEARCH_MODE_LABELS[args['research_mode']]}"
     st.caption(f"{source} · {batch.seconds:.2f} s for {count_label(len(batch.names), 'screen')}")
     _performance(result.stats)
+    backtest_button(key, batch.settings.alpha_file, batch.settings.screen_file,
+                    batch.settings.fingerprints, prefix)
     if snapshot.previous:
         st.caption(f"Decisions · {_stamp_label(snapshot.previous.closed_at)} → {_stamp_label(result.closed_at)}")
     elif snapshot.revised:
@@ -367,6 +376,11 @@ def screening_page(research):
     simulation = getattr(research, "simulation", None)
     memory = market_memory(f"screen:{research.pipeline.store.data_dir}:{research.runs_dir}")
     st.title("Screening")
+    view = st.radio("Screening view", ["Current", "History", "Performance", "Compare"],
+                    horizontal=True, key="screen-view", label_visibility="collapsed")
+    if view != "Current":
+        history_page(research, view)
+        return
     st.caption("Check local tickers at the latest completed bar during regular XNYS hours. "
                "Unknown results include the reason a ticker could not be evaluated.")
     if warning := st.session_state.pop("screen-forget-warning", None):
@@ -403,8 +417,11 @@ def screening_page(research):
                 label += "s"
             if not monitor and (st.button(label, type="primary", key="screen-run", disabled=disabled) or rebuild):
                 try:
-                    batch = _run(research, selection, previous)
+                    pending = []
+                    batch = _run(research, selection, previous, pending)
                     refresh_if_changed(clock=simulation.now if simulation else None)
+                    for recording in pending:
+                        recording.commit()
                     st.session_state.pop("screen-stale", None)
                     previous = st.session_state["screen-result"] = batch
                 except Exception as error:
@@ -420,6 +437,8 @@ def screening_page(research):
                     st.rerun()
                 else:
                     activate(ScreenMonitor(selection, previous=previous, cache=st.session_state.get("screen-cache")))
+        if not disabled:
+            study_controls(research, selection)
     if previous:
         if st.session_state.get("screen-stale"):
             st.warning("These results are stale. Showing the last successful refresh.")

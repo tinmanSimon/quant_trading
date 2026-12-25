@@ -3,6 +3,7 @@
 import polars as pl
 import streamlit as st
 
+from research import discover_screens, load_screens
 from research.files import discover_files, load_files, sources_changed
 from research.strategies import PortfolioStrategy, StrategyTemplate, UnifiedStrategy
 from research.timeframes import BACKTEST_TIMEFRAMES
@@ -62,6 +63,10 @@ def _requirements(rule):
 
 
 def _summary(strategy, catalog):
+    config = strategy.config
+    if "screen_id" in config:
+        st.caption(f"Universe screen · {config['screen_file']} · {config['screen_id']} · "
+                   f"{config['screen_timeframe']} · v{config['screen_version']}")
     active = {item["id"] for item in strategy.factors}
     worker = strategy.worker
     specialized = not isinstance(worker, UnifiedStrategy)
@@ -133,6 +138,56 @@ def _catalog(alpha, strategy, reload_files):
     return catalog
 
 
+def _reviewed_screens(memory, alpha, source, reload_files):
+    """Pin explicit choices and strategies' own use_screen() files across reruns."""
+    reviews = memory.values.setdefault("backtest_screen_reviews", {}).setdefault(alpha, {})
+    expected = None if reload_files else reviews.get(source)
+    if expected is not None and sources_changed(expected):
+        raise ValueError(f"{source} or its dependencies changed. Review them and click Reload files to continue.")
+    cached = st.session_state.get("backtest-screen-catalog")
+    if (reload_files or not cached or (cached.alpha_file, cached.screen_file) != (alpha, source)
+            or sources_changed(cached.fingerprints) or expected is not None and cached.fingerprints != expected):
+        cached = load_screens(alpha, source, expected_fingerprints=expected)
+        st.session_state["backtest-screen-catalog"] = cached
+    reviews[source] = cached.fingerprints
+    return cached
+
+
+def _resolve_file(memory, catalog, identifier, options, reload_files):
+    if not options and identifier in catalog.screen_bindings:
+        screen_id, source = catalog.screen_bindings[identifier]
+        if source:
+            screens = _reviewed_screens(memory, catalog.alpha_file, source, reload_files)
+            options = dict(screen=screens.resolve(screen_id))
+    return catalog.resolve(identifier, **options)
+
+
+def _screen_options(memory, alphas, reload_files):
+    if not memory.widget(st.checkbox, "Use a universe screen", key="backtest-use-screen",
+                         help="Apply a saved screen definition to the selected file strategies."):
+        return {}
+    if len(alphas) != 1:
+        raise ValueError("Choose one shared alpha file to apply a common universe screen.")
+    alpha, = alphas
+    _, files = discover_screens()
+    source = _pick(memory, st, "Screen file", files, "backtest-screen-file", preferred="examples/screens.py")
+    if source not in files:
+        raise ValueError("Choose an available screen file or restore its definition.")
+    previous = memory.values.get("backtest_screen_source")
+    if previous != source:
+        memory.values["widgets"].pop("backtest-screen-id", None)
+    cached = _reviewed_screens(memory, alpha, source, reload_files)
+    memory.values["backtest_screen_source"] = source
+    identifier = _pick(memory, st, "Universe screen", cached.screens, "backtest-screen-id", names=cached.screens)
+    plan = cached.resolve(identifier)
+    st.caption("Membership is calculated at historical decision times across the selected tickers. "
+               "Only passing tickers can enter or join a portfolio selection. Existing exit rules still apply.")
+    exit_on_failure = plan.timeframe == "1d" and memory.widget(
+        st.checkbox, "Exit on daily screen failure", key="backtest-screen-exit",
+        help="Signal strategies only. A known failure at the preceding daily close can exit a holding.")
+    return dict(screen=plan, exit_on_screen_failure=exit_on_failure)
+
+
 def _many(memory, label, options, key, *, default, display=str):
     """Keep missing choices visible so a saved comparison cannot silently shrink."""
     previous = memory.values["widgets"].get(key, [])
@@ -160,6 +215,8 @@ def _batch_summary(selections, timeframe):
                      "Version": strategy.version, "Interval": getattr(strategy, "execution_timeframe", timeframe),
                      "Execution": _MODES[mode],
                      "History": " · ".join(f"{tf} × {count}" for tf, count in history.items())})
+        if "screen_id" in config:
+            rows[-1]["Universe screen"] = f"{config['screen_file']} · {config['screen_id']}"
         if show_trailing:
             amount = worker.trailing_stop if isinstance(worker, UnifiedStrategy) else None
             rows[-1]["Trailing stop"] = f"{amount:.2%}" if amount is not None else "Off"
@@ -194,6 +251,7 @@ def _batch_files(memory, alpha_files, strategy_files, reload_files):
     if any(alpha not in alpha_files for alpha in pairs.values()):
         raise ValueError("A selected alpha file is missing. Restore the file or choose another one.")
 
+    options = _screen_options(memory, set(pairs.values()), reload_files)
     cache = st.session_state.pop("backtest-batch-catalogs", {})
     catalogs = {}
     for path, alpha in pairs.items():
@@ -231,7 +289,8 @@ def _batch_files(memory, alpha_files, strategy_files, reload_files):
         st.info("Choose at least two strategies to compare performance.")
         return None
     validate = st.button("Validate strategies", key="backtest-validate-strategies")
-    strategies = [catalogs[path].resolve(identifier) for path, identifier in chosen]
+    strategies = [_resolve_file(memory, catalogs[path], identifier, options, reload_files)
+                  for path, identifier in chosen]
     if validate:
         st.success("All selected strategies and alpha references are valid. Market data is checked when you run.")
     execution = {strategy.execution_timeframe for strategy in strategies}
@@ -253,6 +312,7 @@ def _files(memory, available, batch):
                  preferred="examples/strategies.py")
     if alpha not in alpha_files or path not in strategy_files:
         raise ValueError("A selected file is missing. Restore the file or choose another one.")
+    options = _screen_options(memory, {alpha}, reload_files)
     catalog = _catalog(alpha, path, reload_files)
     if not catalog.strategies:
         raise ValueError(f"No strategies were defined in {path}.")
@@ -284,7 +344,7 @@ def _files(memory, available, batch):
         raise ValueError(f"{identifier} is missing from {path}. Choose a strategy or restore its definition.")
     validate = st.button("Validate strategy", key="backtest-validate-strategy",
                          help="Check the selected logic and its dependencies without running a simulation.")
-    strategy = catalog.resolve(identifier)
+    strategy = _resolve_file(memory, catalog, identifier, options, reload_files)
     if validate:
         st.success("Strategy and alpha references are valid. Market data is checked when you run.")
     _summary(strategy, catalog)
@@ -345,6 +405,18 @@ def _registered(memory, entries, registry, available, batch):
 
 def strategy_controls(research, memory, available):
     st.subheader("Strategy")
+    if request := st.session_state.pop("screen-backtest-request", None):
+        # A handoff carries the reviewed definition only. Selecting today's
+        # passing symbols would exclude tickers that qualified in the past.
+        memory.values["widgets"].update({
+            "backtest-strategy-source": "files", "backtest-compare-strategies": False,
+            "backtest-alpha-file": request["alpha_file"], "backtest-use-screen": True,
+            "backtest-screen-file": request["screen_file"], "backtest-screen-id": request["screen_id"],
+            "backtest-screen-exit": False,
+        })
+        memory.values["backtest_screen_source"] = request["screen_file"]
+        reviews = memory.values.setdefault("backtest_screen_reviews", {}).setdefault(request["alpha_file"], {})
+        reviews[request["screen_file"]] = dict(request["fingerprints"])
     try:
         # Keep extension errors independent from the file workflow.
         entries = {entry.key: entry for entry in research.strategy_registry.definitions()

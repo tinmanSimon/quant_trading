@@ -1,0 +1,13 @@
+sample,tickers,mode,strategy,rounds,V4_ms,V5_ms,orders,trades,completed_trades,open_positions,positions,equity,rebalances,targets,factor_values
+raw,8,normal,structured,1,581.032,584.251,96,96,47,2,0,157,0,0,0
+raw,8,normal,python,1,598.863,578.493,96,96,47,2,0,157,0,0,0
+raw,8,normal,portfolio,1,589.792,581.272,20,20,0,3,486,157,6,48,48
+raw,8,simulation,structured,1,611.959,618.919,96,96,47,2,0,157,0,0,0
+raw,8,simulation,python,1,619.908,611.442,96,96,47,2,0,157,0,0,0
+raw,8,simulation,portfolio,1,624.194,614.381,20,20,0,3,486,157,6,48,48
+adjusted,8,normal,structured,1,4701.272,4662.364,96,96,47,2,0,157,0,0,0
+adjusted,8,normal,python,1,4674.449,4694.517,96,96,47,2,0,157,0,0,0
+adjusted,8,normal,portfolio,1,4708.804,4718.375,20,20,0,3,486,157,6,48,48
+adjusted,8,simulation,structured,1,4570.135,4592.836,96,96,47,2,0,157,0,0,0
+adjusted,8,simulation,python,1,4581.088,4580.516,96,96,47,2,0,157,0,0,0
+adjusted,8,simulation,portfolio,1,4575.888,4570.837,20,20,0,3,486,157,6,48,48

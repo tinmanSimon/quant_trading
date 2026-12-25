@@ -11,7 +11,7 @@ from ..multi_timeframe import validate_feed_basis
 from ..progress import report_progress
 from ..strategies.rules import FactorCalculator
 from .engine import evaluate_prepared, new_stats
-from .feeds import Observations, _load, catalog_session, market_request, schedule
+from .feeds import Observations, _load, _requests, catalog_session, market_request, schedule
 from .incremental import Refresh, definition_key
 from .library import ScreenPlan
 
@@ -108,6 +108,22 @@ class _Rules:
         return self.refresh.select((self.definition, key), universe, evaluate)
 
 
+def native_graph(tf, members, counts):
+    """Share only compatible calculations and reserve native rule histories."""
+    graph = _Graph(tf, members)
+    required = {}
+    for plan in members:
+        for alias, key in graph.aliases[plan.id].items():
+            if alias in counts[plan.id]:
+                required[key] = max(required.get(key, 0), counts[plan.id][alias])
+    # Each dependency edge can move an input back by at most one
+    # native interval. Keep spare history for newly edited lags.
+    lag = max(len(plan.rules) + 1 for plan in members)
+    graph.depths = {name: max(64, required.get(name, 1) + lag) for name in graph.identities}
+    graph.depth = max(lag + 1, max(graph.depths.values(), default=0))
+    return graph, required
+
+
 def _groups(plans, views, series, latest_local, incremental):
     """An older latest-local decision must not see a newer feed's data or errors."""
     groups, counts = {}, {}
@@ -125,18 +141,26 @@ def _groups(plans, views, series, latest_local, incremental):
             ends.append(None)
         for index, end in enumerate(ends):
             members = requests[end]
-            graph = _Graph(tf, members)
-            required = {}
-            for plan in members:
-                for alias, key in graph.aliases[plan.id].items():
-                    if alias in counts[plan.id]:
-                        required[key] = max(required.get(key, 0), counts[plan.id][alias])
-            # Each dependency edge can move an input back by at most one
-            # native interval. Keep spare history for newly edited lags.
-            lag = max(len(plan.rules) + 1 for plan in members)
-            graph.depths = {name: max(64, required.get(name, 1) + lag) for name in graph.identities}
-            graph.depth = max(lag + 1, max(graph.depths.values(), default=0))
+            graph, required = native_graph(tf, members, counts)
             yield (tf, index), graph, members, required
+
+
+def decision_inputs(plan, data):
+    """Expose just this screen's declared observations through this decision."""
+    view = Observations(data.symbols, data.as_of, data.simulation_id, data.closed_at)
+    if data.closed_at is None:
+        return view
+    needs, counts = _requests(plan, data)
+    for tf, stamps in needs.items():
+        latest = data.at(tf, data.closed_at)
+        view.closes[tf] = tuple(sorted(stamps | ({latest} if latest else set())))
+        for stamp in stamps:
+            for ticker in data.symbols:
+                point = ticker, tf, stamp
+                if (values := data.histories.get(point)) is not None:
+                    view.histories[point] = {a: seq[-counts[a]:] for a, seq in values.items() if a in counts}
+    view.issues = {k: v for k, v in data.issues.items() if needs.get(k[1])}
+    return view
 
 
 def _prepare(research, plans, refresh, stats, progress, **options):
@@ -155,6 +179,9 @@ def _prepare(research, plans, refresh, stats, progress, **options):
             tf = graph.timeframe
             native = Observations(request.symbols, request.as_of, request.simulation_id)
             stamps = set().union(*members.values())
+            if stamps and "proof_ends" in stats:
+                stats["proof_ends"].setdefault(tf, max(stamps))
+                stats["source_proof"].setdefault(tf, dict.fromkeys(request.symbols, frozenset()))
             child = None
             if refresh:
                 child = refresh.feed(native, graph, slot, (selections[tf],), max(stamps, default=None))
@@ -177,7 +204,7 @@ def _prepare(research, plans, refresh, stats, progress, **options):
     return views, total
 
 
-def run_batch(research, plans, *, progress=None, incremental=True, **options):
+def run_batch(research, plans, *, progress=None, incremental=True, inputs=None, **options):
     plans = tuple(plans)
     if not plans:
         raise ValueError("Provide at least one screen.")
@@ -188,6 +215,8 @@ def run_batch(research, plans, *, progress=None, incremental=True, **options):
     if type(incremental) is not bool:
         raise TypeError("incremental must be a boolean.")
     stats = new_stats(incremental)
+    if inputs and incremental:
+        stats.update(source_proof={}, proof_ends={})
     refresh = Refresh(research, None, stats) if incremental else None
     started = perf_counter()
     views, total = _prepare(research, plans, refresh, stats, progress, **options)
@@ -197,6 +226,8 @@ def run_batch(research, plans, *, progress=None, incremental=True, **options):
     for plan in plans:
         rules = _Rules(refresh, plan) if refresh else None
         results[plan.id] = evaluate_prepared(plan, views[plan.id], rules, stats)
+        if inputs and results[plan.id].closed_at is not None:
+            inputs(results[plan.id].closed_at, plan, decision_inputs(plan, views[plan.id]))
     report_progress(progress, "screening", completed=total, total=total, unit="ticker intervals")
     if refresh:
         refresh.publish()

@@ -10,6 +10,7 @@ from dashboard.backtest_tables import paged_table
 from dashboard.charts import CHART_CONFIG
 from dashboard.state.market_time import display_zone, local_stamp
 from dashboard.state.simulation import scoped_download
+from research import ResearchError
 from research.analysis.batch import BatchStore
 
 
@@ -216,4 +217,18 @@ def history(simulator):
     metrics(run)
     growth(run)
     ledgers(run)
-    _saved_research(simulator.research(run))
+    research = simulator.research(run)
+    _saved_research(research)
+    try:
+        histories = research.list_screen_histories()
+    except ResearchError as error:
+        st.warning(f"Could not read the screening archive. {error}")
+        return
+    if histories:
+        from .screen_history import history_page
+
+        with st.expander("Screening history", key=f"past-screens-{chosen}", on_change="rerun") as panel:
+            if panel.open:
+                view = st.radio("Saved screens", ["History", "Performance", "Compare"],
+                                horizontal=True, key=f"past-view-{chosen}")
+                history_page(research, view, archived=True)

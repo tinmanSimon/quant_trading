@@ -200,7 +200,24 @@ class Strategy(_RuleBuilder):
         self._rules = []
         self._required_filters = {}
         self.functions = {}
+        self.screen_id = self.screen_file = None
+        self.screen_exit_on_failure = False
         self.options = dict(options, mode=mode, selection=selection, weights=weights, portfolio=portfolio)
+
+    def use_screen(self, screen_id, *, screen_file=None, exit_on_failure=False):
+        """Require this screen for entries or portfolio selection, returning its filter ID.
+
+        Supply the screen file here or in load_files(), or pass the corresponding
+        resolved plan to Catalog.resolve(). Daily screen exits are opt-in.
+        """
+        if self.screen_id is not None:
+            raise ValueError("A strategy can bind one screen. Combine filters in the screen definition.")
+        if type(exit_on_failure) is not bool:
+            raise ValueError("exit_on_failure must be True or False.")
+        self.screen_id = _name(screen_id, "Screen ID")
+        self.screen_file = None if screen_file is None else _name(str(screen_file), "Screen file")
+        self.screen_exit_on_failure = exit_on_failure
+        return f"screen:{self.screen_id}"
 
     @property
     def rules(self):
@@ -289,13 +306,20 @@ class Strategy(_RuleBuilder):
             names.add(policy.get("config", {}).get("volatility_factor", "volatility"))
         return names
 
-    def compile(self, definitions, registry):
+    def compile(self, definitions, registry, *, screen=None, exit_on_failure=False):
         factors = [{k: v for k, v in d.items() if k != "description"} for d in definitions.values()]
         options = dict(self.options)
         for key in ("selection", "exit_on_screen_failure"):
             if key in options:
                 options[key] = _rule_id(options[key])
         options.update(factors=factors, factor_registry=registry, execution_timeframe=self.execution_timeframe)
+        if screen is not None:
+            from .universe import compose
+            functions = dict(self.functions)
+            rules = compose(screen, self._resolved_rules(definitions), functions, options, exit_on_failure)
+            if functions:
+                return Program(functions, rules=rules, **options)
+            return StructuredProgram(rules=rules, **options)
         if self.functions or not self._rules:
             return Program(self.functions, rules=self.rules, **options)
         return StructuredProgram(rules=self._resolved_rules(definitions), **options)

@@ -89,6 +89,7 @@ class SimulationResearch(Research):
         # A new scoped view is created on every advance. The screen engine
         # keeps a separate, run-keyed checkpoint in the originating workspace.
         self._screen_cache = base._screen_cache
+        self._screen_history_cache = base._screen_history_cache
 
     def _snapshot(self, tickers, inputs, **kwargs):
         if isinstance(tickers, (str, bytes)):
