@@ -23,6 +23,20 @@ def backtest_button(screen_id, alpha_file, screen_file, fingerprints, prefix):
               help="Use the screen definition to select eligible tickers at each strategy decision.")
 
 
+def _send_to_market(tickers, layer, provider):
+    st.session_state["screen-market-request"] = tickers, layer, provider
+    st.session_state["dashboard-page"] = "Market data"
+
+
+def market_button(frame, source, prefix):
+    # Capture the displayed decision even if an active screen refreshes on click.
+    tickers = tuple(frame["ticker"].filter(frame["matched"]))
+    st.button("Send to Market data", key=f"{prefix}-market", disabled=not tickers,
+              on_click=_send_to_market, args=(tickers, source["layer"], source["provider"]),
+              help="Highlight the matching tickers at the top of the Ticker dropdown. "
+                   "Sending again replaces the previous list.")
+
+
 def _show_saved(history_id):
     st.session_state["screen-view"] = "History"
     st.session_state["screen-history-selection"] = history_id
@@ -195,7 +209,9 @@ def _inspect(history, info, prefix, *, archived=False):
     _details(track(None, result), symbol)
     if not archived:
         spec = meta["files"][screen]
-        backtest_button(screen, spec["alpha_file"], spec["screen_file"], spec["fingerprints"], prefix)
+        with st.container(horizontal=True):
+            market_button(result.frame, meta, prefix)
+            backtest_button(screen, spec["alpha_file"], spec["screen_file"], spec["fingerprints"], prefix)
 
 
 def _performance(histories, prefix):

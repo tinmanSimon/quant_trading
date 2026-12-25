@@ -575,6 +575,9 @@ Pair [examples/alphas.py](examples/alphas.py) with
 [examples/screens.py](examples/screens.py), select **Daily uptrend** and choose
 **Run screen**. The page separates matches, nonmatches and unknowns. You can
 [define your own screens](docs/screening.md) using the same alpha files as Backtest.
+In **Matches**, choose **Send to Market data** to pin the matching tickers
+at the top of the **Ticker** dropdown. Choose **Remove ticker highlight**
+to restore alphabetical order and keep the current chart.
 Select **Additional screens** to share market data and alpha calculations.
 Choose **Activate screens** to follow new local data or the simulation clock.
 [Active screens](docs/screening.md#active-screens) track changes and show the

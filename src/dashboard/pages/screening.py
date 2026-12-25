@@ -8,7 +8,7 @@ import streamlit as st
 from dashboard.backtest_tables import _stamp, local_datasets
 from dashboard.components.research_mode import RESEARCH_MODE_LABELS, research_mode_control
 from dashboard.components.screen_cache import activate, cache_controls, resume_controls
-from dashboard.components.screen_history import backtest_button, history_page, study_controls
+from dashboard.components.screen_history import backtest_button, history_page, market_button, study_controls
 from dashboard.components.simulation_results import count_label
 from dashboard.components.source_controls import _provider_choice
 from dashboard.components.strategy_controls import _pick
@@ -298,6 +298,8 @@ def _results(batch, *, active=False):
     groups = [("Matches", matched.fill_null(False)), ("Nonmatches", (~matched).fill_null(False)),
               ("Unknown", matched.is_null())]
     tabs = st.tabs([f"{label} · {mask.sum():,}" for label, mask in groups])
+    with tabs[0]:
+        market_button(frame, args, f"screen-{prefix}")
     for tab, (_, mask) in zip(tabs, groups):
         with tab:
             if mask.any():

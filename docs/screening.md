@@ -19,6 +19,17 @@ current bar or insufficient history. A missing input cannot become a match
 through negation. An unknown ticker cannot take a slot in a ranking that
 requires its missing input.
 
+In **Matches**, choose **Send to Market data** to open the first available
+match on the screen's provider and layer. The **Ticker** dropdown lists the
+matches first, each marked **from screening**. The list respects **Inspect
+screen** and **Filter changes**. You can also send matches from the decision
+you inspect in **History**.
+
+The list stays fixed in this tab as active screens refresh. Sending another
+list replaces it. Choose **Remove ticker highlight** beside **Ticker** to
+restore alphabetical order while keeping the selected ticker. Switching
+workspaces or simulations also clears the list.
+
 ## Active screens
 
 Select **Daily uptrend** and add **15-minute crossover in a daily uptrend**

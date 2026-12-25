@@ -1,6 +1,6 @@
 """Recorded and replayed screening results in both dashboard workspaces."""
 
-from datetime import date
+from datetime import UTC, date, datetime
 
 from streamlit.testing.v1 import AppTest
 
@@ -18,12 +18,16 @@ def _view(app, name):
     return _check(app.radio(key="screen-view").set_value(name).run())
 
 
-def test_range_inspect_compare_export_and_reopen_without_python(definition, workspace):
+def _open_study():
     app = _choose(_open())
     app.date_input(key="screen-study-from").set_value(date(2024, 1, 2))
     app.date_input(key="screen-study-to").set_value(date(2024, 1, 9))
     _check(app.button(key="screen-study-run").click().run())
-    _check(app.button(key="screen-study-open").click().run())
+    return _check(app.button(key="screen-study-open").click().run())
+
+
+def test_range_inspect_compare_export_and_reopen_without_python(definition, workspace):
+    app = _open_study()
     assert app.radio(key="screen-view").value == "History"
     assert any("Rule" in df.value for df in app.dataframe)
     assert len(app.get("download_button")) >= 3
@@ -46,6 +50,15 @@ def test_range_inspect_compare_export_and_reopen_without_python(definition, work
         summary = next(df.value for df in app.dataframe if "Mean return (%)" in df.value)
         assert summary["complete"].sum() == 1
         assert len(app.get("download_button")) >= 2
+
+
+def test_send_saved_matches_uses_inspected_close_without_rerunning_screen(definition):
+    app = _open_study()
+    definition.write_text("raise Exception('history should not execute the files')")
+    close = next(box for box in app.selectbox if box.label == "Completed close")
+    _check(close.set_value(datetime(2024, 1, 4, 21, tzinfo=UTC)).run())
+    _check(app.button(key="screen-history-market").click().run())
+    assert app.selectbox(key="browse-symbol").options == ["XYZ", "ABC"]
 
 
 def test_active_recording_follows_simulation_and_survives_exit(definition, workspace):

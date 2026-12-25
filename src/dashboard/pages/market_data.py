@@ -122,6 +122,53 @@ def _data_page(research: Research, **render_options):
             st.warning(memory.warning)
 
 
+def _ticker_picker(field, memory, symbols, *, select_first):
+    received = st.session_state.get("screen-market-tickers", ())
+    pinned = list(dict.fromkeys(ticker for ticker in received if ticker in symbols))
+    options = pinned + sorted(symbols.difference(pinned))
+    if select_first and pinned:
+        # The dropdown opens scrolled to the current option, even on a new list.
+        memory.values["widgets"]["browse-symbol"] = pinned[0]
+    help_text = "Type in the dropdown to search all tickers from the selected provider."
+    if received:
+        if not pinned:
+            st.caption("None of the tickers from screening are available for this source.")
+        # Streamlit virtualizes and filters rows, but keeps each option's original
+        # zero-based data-key. Keep the badge out of the searchable ticker text.
+        keys = ",".join(f'[data-key="{i}"]' for i in range(len(pinned)))
+        st.html(f"""
+            <style>
+            .st-key-browse-ticker-heading {{ padding-bottom: .125rem; }}
+            .st-key-browse-ticker-heading p {{ font-size: .875rem; }}
+            .st-key-browse-clear-highlights button {{ min-height: 1.5rem; padding: 0 .375rem; }}
+            .st-key-browse-clear-highlights button p {{ font-size: .75rem; }}
+            [role="listbox"][aria-label="Ticker"] [role="option"]:is({keys}) [data-item-hl] {{
+                background-image: linear-gradient(#14b8a624, #14b8a624);
+                font-weight: 600;
+                &::after {{
+                    content: "from screening";
+                    margin-left: auto;
+                    padding: .125rem .5rem;
+                    border-radius: 1rem;
+                    background: #0f766e;
+                    color: white;
+                    font-size: .75rem;
+                    font-weight: 500;
+                }}
+            }}
+            </style>
+        """)
+        field = field.container(gap=None)
+        with field.container(key="browse-ticker-heading", horizontal=True, horizontal_alignment="distribute",
+                             vertical_alignment="center", gap="xsmall"):
+            st.markdown("Ticker", help=help_text, width="content")
+            st.button("Remove ticker highlight", key="browse-clear-highlights",
+                      on_click=st.session_state.pop, args=("screen-market-tickers", None))
+    return memory.widget(field.selectbox, "Ticker", options=options, key="browse-symbol",
+                         label_visibility="collapsed" if received else "visible",
+                         help=None if received else help_text)
+
+
 def _market_controls(research, memory, simulation):
     help_text = (
         "Drag or scroll to zoom, use the navigator to pan, and double-click to reset. "
@@ -135,6 +182,10 @@ def _market_controls(research, memory, simulation):
         st.subheader("Market data", help=help_text, anchor=False, width="content")
         sources = st.popover("Source & revisions", icon=":material/database:", key="browse-sources")
     layer_field, ticker_field, series_field = st.columns(3)
+    if request := st.session_state.pop("screen-market-request", None):
+        tickers, screen_layer, screen_provider = request
+        st.session_state["screen-market-tickers"] = tickers
+        memory.values["widgets"].update({"browse-layer": screen_layer, "browse-provider": screen_provider})
     layer = memory.widget(layer_field.radio, "Layer", options=[simulation.layer] if simulation else ["raw", "processed"],
                           horizontal=True, key="browse-layer",
                           help="Raw bars come from the provider. Processed bars use a saved pipeline.")
@@ -149,10 +200,11 @@ def _market_controls(research, memory, simulation):
         return
     with sources:
         provider = _provider_choice((item.request.provider for item in items), key="browse-provider", memory=memory)
+    if request and provider != screen_provider:
+        st.warning(f"The screening provider {screen_provider} is unavailable. Showing {provider} data instead.")
     items = [item for item in items if item.request.provider == provider]
-    symbols = sorted({item.request.symbol for item in items})
-    symbol = memory.widget(ticker_field.selectbox, "Ticker", options=symbols, key="browse-symbol",
-                           help="Type in the dropdown to search all tickers from the selected provider.")
+    symbol = _ticker_picker(ticker_field, memory, {item.request.symbol for item in items},
+                            select_first=bool(request))
     symbol_items = (research.pipeline.list_datasets(DataQuery(layer=layer, provider=provider, symbol=symbol))
                     if simulation else [item for item in items if item.request.symbol == symbol])
     identities = sorted({(item.request.provider, item.request.timeframe, item.pipeline_id) for item in symbol_items})

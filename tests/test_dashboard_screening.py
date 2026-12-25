@@ -62,13 +62,59 @@ def test_latest_explicit_cutoff_and_changed_screen(definition):
     _check(app.button(key="screen-reload-files").click().run())
     assert any("previous screen" in text.value for text in app.warning)
     assert not _run(app).frame["matched"].any()
+    assert app.button(key="screen-manual-market").disabled
     _check(app.checkbox(key="screen-all").uncheck().run())
     assert app.button(key="screen-run").disabled
     app.multiselect(key="screen-tickers").set_value(["XYZ"])
     _check(app.selectbox(key="screen-id").set_value("longer").run())
     assert _run(app).frame.select("ticker", "matched").rows() == [("XYZ", None)]
     assert app.tabs[-1].label == "Unknown · 1"
+    assert app.button(key="screen-manual-market").disabled
     assert app.dataframe[0].value["reason"].iloc[0]
+
+
+def test_send_filtered_matches_replaces_highlights_and_preserves_selection_on_clear(definition):
+    app = _check(AppTest.from_string(_APP, default_timeout=20).run())
+    _check(app.radio(key="browse-layer").set_value("processed").run())
+    _choose(app)
+    _check(app.checkbox(key="screen-custom-cutoff").check().run())
+    app.date_input(key="screen-date").set_value(date(2024, 1, 4))
+    _check(app.time_input(key="screen-time").set_value(time(21)).run())
+    _run(app)
+    _check(app.checkbox(key="screen-custom-cutoff").uncheck().run())
+    _run(app)
+    _check(app.button(key="screen-manual-market").click().run())
+    assert app.sidebar.radio(key="dashboard-page").value == "Market data"
+    assert app.radio(key="browse-layer").value == "raw"
+    assert app.selectbox(key="browse-provider").value == "yahoo"
+    assert app.session_state["screen-market-tickers"] == ("ABC", "XYZ")
+    assert app.selectbox(key="browse-symbol").options == ["ABC", "XYZ"]
+
+    page(app, "Screening")
+    _check(app.selectbox(key="screen-manual-change-daily").set_value("still_matched").run())
+    _check(app.button(key="screen-manual-market").click().run())
+    assert app.session_state["screen-market-tickers"] == ("XYZ",)
+    assert app.selectbox(key="browse-symbol").options == ["XYZ", "ABC"]
+    assert app.selectbox(key="browse-symbol").value == "XYZ"
+    _check(app.selectbox(key="browse-provider").set_value("other").run())
+    assert app.selectbox(key="browse-symbol").options == ["ABC"]
+    assert any("None of the tickers from screening" in item.value for item in app.caption)
+    _check(app.selectbox(key="browse-provider").set_value("yahoo").run())
+    assert app.selectbox(key="browse-symbol").options == ["XYZ", "ABC"]
+    _check(app.selectbox(key="browse-symbol").set_value("XYZ").run())
+    _check(app.button(key="browse-clear-highlights").click().run())
+    assert app.selectbox(key="browse-symbol").value == "XYZ"
+    assert app.selectbox(key="browse-symbol").options == ["ABC", "XYZ"]
+    assert not any(b.key == "browse-clear-highlights" for b in app.button)
+
+
+def test_market_handles_missing_screen_source_and_duplicate_tickers(workspace):
+    app = _check(AppTest.from_string(_APP, default_timeout=20).run())
+    app.session_state["screen-market-request"] = ("MISSING", "XYZ", "XYZ"), "raw", "removed"
+    _check(app.run())
+    assert any("removed is unavailable" in item.value for item in app.warning)
+    _check(app.selectbox(key="browse-provider").set_value("yahoo").run())
+    assert app.selectbox(key="browse-symbol").options == ["XYZ", "ABC"]
 
 
 def test_processed_screen_uses_per_interval_pipelines_and_invalidates_failed_refresh(workspace, definition):
@@ -171,9 +217,17 @@ def test_active_set_follows_committed_clock_and_explains_changes(definition):
     repeated = _settle(app)
     assert repeated.primary.stats["new_bars"] == 0
     assert repeated.snapshots["daily"].changes.rows() == [("ABC", "entered")]
+    _check(app.selectbox(key="screen-active-inspect").set_value("longer").run())
+    assert app.button(key="screen-active-market").disabled
+    _check(app.selectbox(key="screen-active-inspect").set_value("daily").run())
+    _check(app.button(key="screen-active-market").click().run())
+    assert app.selectbox(key="browse-symbol").options == ["ABC"]
+    assert app.button(key="browse-clear-highlights")
     page(app, "Historic simulation")
     _check(app.button(key="simulation-end").click().run())
     assert "screen-monitor" not in app.session_state
+    page(app, "Market data")
+    assert not any(b.key == "browse-clear-highlights" for b in app.button)
 
 
 def test_active_latest_tracks_new_symbols_and_pauses_on_edited_python(workspace, definition):

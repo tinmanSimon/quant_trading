@@ -470,6 +470,61 @@ def test_chart_streamlit_window_round_trips(tmp_path):
         f"_data_page(Research({str(root)!r}, runs_dir={str(tmp_path / 'runs')!r}))\n",
         encoding="utf-8",
     )
+    _run_streamlit_browser(tmp_path, app, STREAMLIT_INTERACTIONS,
+                           screenshot_path=tmp_path / "chart-window.png", timeout_seconds=240, native_clicks=True)
+    assert load_trend_settings(settings_path).config == saved_settings
+    assert settings_path.read_bytes() == original_settings
+    # Display filters and visibility never recalculate accepted trends.
+    # Navigation, calculation drafts, and a new identical instance reuse results.
+    assert calls_path.read_text().splitlines() == ["analysis"]
+
+
+@pytest.mark.browser
+def test_ticker_highlights_follow_search_results(tmp_path):
+    app = tmp_path / "picker.py"
+    app.write_text("""
+import streamlit as st
+from dashboard.pages.market_data import _ticker_picker
+from dashboard.state.workspace import MarketMemory
+
+st.session_state["screen-market-tickers"] = ("XYZ", "QRS")
+_ticker_picker(st, MarketMemory("picker", directory="state"), {"ABC", "QRS", "XYZ"}, select_first=True)
+""")
+    _run_streamlit_browser(tmp_path, app, r"""
+    (async () => {
+        const result = document.createElement("pre");
+        result.id = "result";
+        result.textContent = "PENDING";
+        document.body.appendChild(result);
+        async function until(test) {
+            for (let i = 0; i < 200; i++) {
+                if (test()) return;
+                await new Promise(resolve => setTimeout(resolve, 50));
+            }
+            throw new Error("Missing ticker control or option: " + test);
+        }
+        try {
+            const picker = () => document.querySelector('.st-key-browse-symbol [role="combobox"]');
+            await until(picker);
+            const input = picker();
+            input.focus();
+            // Both searches leave a single option in the first visible row.
+            for (const [symbol, highlighted] of [["QRS", true], ["ABC", false]]) {
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, symbol);
+                input.dispatchEvent(new Event("input", {bubbles: true}));
+                const row = () => document.querySelector('[role="option"]');
+                await until(() => row()?.textContent === symbol);
+                const badge = getComputedStyle(row().firstElementChild, "::after");
+                if (badge.content.includes("from screening") !== highlighted)
+                    throw new Error("Incorrect screening badge for " + symbol);
+            }
+            result.textContent = "PASS";
+        } catch (error) { result.textContent = "FAIL: " + error.stack; }
+    })();
+    """)
+
+
+def _run_streamlit_browser(tmp_path, app, browser_js, **browser_options):
     with socket.socket() as available:
         available.bind(("127.0.0.1", 0))
         port = available.getsockname()[1]
@@ -499,14 +554,7 @@ def test_chart_streamlit_window_round_trips(tmp_path):
                 time.sleep(0.05)
             log.seek(0)
             assert ready, log.read()
-            _run_browser_document(tmp_path, url=f"http://127.0.0.1:{port}",
-                                  browser_js=STREAMLIT_INTERACTIONS,
-                                  screenshot_path=tmp_path / "chart-window.png", timeout_seconds=240, native_clicks=True)
-            assert load_trend_settings(settings_path).config == saved_settings
-            assert settings_path.read_bytes() == original_settings
-            # Display filters and visibility never recalculate accepted trends.
-            # Navigation, calculation drafts, and a new identical instance reuse results.
-            assert calls_path.read_text().splitlines() == ["analysis"]
+            _run_browser_document(tmp_path, url=f"http://127.0.0.1:{port}", browser_js=browser_js, **browser_options)
         finally:
             process.terminate()
             try:
