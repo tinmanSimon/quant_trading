@@ -37,9 +37,10 @@ def table_slice(frame, first, count):
 
 
 def paged_table(ui, frame, *, key, label, column_config=None, page_size=500, transform=None,
-                preceding=0, empty_caption=None):
-    """Push pagination into a Parquet scan before calculating display-only columns."""
-    height = table_height(frame)
+                preceding=0, empty_caption=None, height=None):
+    """Slice before calculating display columns and return only the displayed page."""
+    if height is None:
+        height = table_height(frame)
     if not height and empty_caption:
         ui.caption(empty_caption)
         return
@@ -55,5 +56,7 @@ def paged_table(ui, frame, *, key, label, column_config=None, page_size=500, tra
     shown = table_slice(frame, first - before, page_size + before)
     if transform is not None:
         shown = transform(shown)
-    ui.dataframe(shown.slice(before), hide_index=True,
+    displayed = shown.slice(before)
+    ui.dataframe(displayed, hide_index=True,
                  **({'column_config': column_config} if column_config is not None else {}))
+    return displayed

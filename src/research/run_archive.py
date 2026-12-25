@@ -50,12 +50,15 @@ def summary_csv(run: ResearchRun) -> bytes:
         pl.lit(run.run_id).alias("run_id"),
         *(pl.lit(run.manifest.get(key)).alias(key) for key in ("start", "end")),
     ]
-    for metric in ("total_return", "max_drawdown"):
+    for metric in ("total_return", "max_drawdown", "order_rejection_rate",
+                   "entry_rejection_rate", "exit_rejection_rate"):
         if metric in data.columns:
             columns.append((100 * pl.col(metric)).alias(metric + "_pct"))
     data = data.with_columns(columns)
     first = ("rank", "strategy", "timeframe", "total_pnl", "total_return_pct", "final_equity",
-             "max_drawdown_pct", "trade_count", "total_fees", "stale_positions")
+             "max_drawdown_pct", "trade_count", "order_count", "rejected_order_count",
+             "order_rejection_rate_pct", "entry_rejection_rate_pct", "exit_rejection_rate_pct",
+             "total_fees", "stale_positions")
     data = data.select(*[key for key in first if key in data.columns], pl.exclude(first))
     # Custom account metrics can include lists or nested objects.
     output = StringIO()

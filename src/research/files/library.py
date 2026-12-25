@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction, signature
 
 from ..factors import FactorRegistry
@@ -21,12 +22,15 @@ def _unique(items, what):
     return keys
 
 
-def _callback(fn, argument="context"):
+def _callback(fn, argument="context", *, inputs=False):
     if not callable(fn) or iscoroutinefunction(fn):
         raise ValueError("Provide a synchronous Python function.")
     try:
-        signature(fn).bind(object())
+        args = (object(), object()) if inputs else (object(),)
+        signature(fn).bind(*args)
     except TypeError as exc:
+        if inputs:
+            raise ValueError(f"{fn.__name__} must accept bars and a mapping of alpha inputs.") from exc
         raise ValueError(f"{fn.__name__} must accept a single {argument} argument.") from exc
     return fn
 
@@ -51,13 +55,19 @@ class AlphaLibrary:
         self.definitions[id] = dict(factor, description=str(description))
         return id
 
-    def custom(self, id, timeframe, lookback, *, description="", version="1", vectorized=False):
-        """A bounded OHLCV window -> number, or an explicitly vectorized frame -> Series."""
+    def custom(self, id, timeframe, lookback, *, description="", version="1", vectorized=False,
+               depends_on=()):
+        """Calculate a number per window or a vectorized Series per valid stretch.
+
+        With depends_on, the second argument maps each declared ID to a Polars
+        Series aligned with bars. Lookback counts rows of ready inputs.
+        """
         if type(vectorized) is not bool:
             raise ValueError("vectorized must be True or False.")
+        dependencies = _unique(depends_on, "alpha dependency")
 
         def decorate(fn):
-            _callback(fn)
+            _callback(fn, "bars", inputs=bool(dependencies))
             if id in self.definitions:
                 raise ValueError(f"Duplicate alpha ID {id!r}.")
             kind = f"custom.{id}"
@@ -66,6 +76,8 @@ class AlphaLibrary:
             else:
                 self.registry.register_window(kind, version, fn)
             self.add(id, kind, timeframe, lookback, version=version, description=description)
+            if dependencies:
+                self.definitions[id]["depends_on"] = dependencies
             return fn
         return decorate
 
@@ -74,8 +86,8 @@ class AlphaLibrary:
 class _VectorCalculation:
     function: object
 
-    def calculate(self, frame):
-        return self.function(frame)
+    def calculate(self, frame, *, inputs=None):
+        return self.function(frame, inputs) if inputs else self.function(frame)
 
 
 def _rule_id(rule):
@@ -220,6 +232,33 @@ class Program(UnifiedStrategy):
             for dep in rule["depends_on"]:
                 if roles[dep] != "filter":
                     raise ValueError(f"{rule['name']}: {dep} must be a filter.")
+
+    def _prepare_factors(self, factors):
+        graph = {f["id"]: f.get("depends_on", []) for f in factors}
+        if not any(graph.values()):
+            return super()._prepare_factors(factors)
+        try:
+            order = tuple(TopologicalSorter(graph).static_order())
+        except CycleError as exc:
+            raise ValueError(f"Alpha dependency cycle: {' -> '.join(exc.args[1])}.") from exc
+        missing = set(order) - graph.keys()
+        if missing:
+            raise ValueError(f"Missing alpha dependencies: {sorted(missing)}.")
+        definitions = super()._prepare_factors(
+            [{k: v for k, v in f.items() if k != "depends_on"} for f in factors])
+        for alias in order:
+            inputs = graph[alias]
+            if not inputs:
+                continue
+            tf = definitions[alias]["timeframe"]
+            for source in inputs:
+                if definitions[source]["timeframe"] != tf:
+                    raise ValueError(f"Alpha {alias} and input {source} must use the same timeframe ({tf}).")
+            definitions[alias]["depends_on"] = list(inputs)
+            self.observations[alias] += max(self.observations[source] for source in inputs) - 1
+            self.lookbacks[tf] = max(self.lookbacks[tf], self.observations[alias])
+        # Dependencies precede consumers when constructing shared cache keys.
+        return {alias: definitions[alias] for alias in order}
 
     def parse_condition(self, name, condition, factors):
         inputs = condition["alphas"]

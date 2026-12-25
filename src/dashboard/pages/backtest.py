@@ -10,6 +10,7 @@ import streamlit as st
 from dashboard.backtest_tables import local_datasets, paged_table
 from dashboard.charts import CHART_CONFIG, line_chart
 from dashboard.components.decision_audit import order_evidence, rebalance_evidence
+from dashboard.components.order_rejections import rejection_columns, show_rejections
 from dashboard.components.research_mode import research_mode_control, show_research_mode
 from dashboard.components.run_archive import run_downloads
 from dashboard.components.simulation_results import simulation_snapshot_caption
@@ -153,10 +154,15 @@ def _show_strategy_ranking(run, ui):
         "final_equity": ui.column_config.NumberColumn("Final equity ($)", format="$%.2f"),
         "max_drawdown_pct": ui.column_config.NumberColumn("Max drawdown (%)", format="%.2f%%"),
         "trade_count": "Fills", "total_fees": ui.column_config.NumberColumn("Fees ($)", format="$%.2f"),
+        **rejection_columns(ui),
         "stale_positions": "Stale positions",
     }
     ui.dataframe(ranking.select([c for c in columns if c in ranking.columns]),
                  hide_index=True, column_config=columns)
+    if {"order_count", "rejected_order_count"} <= set(ranking.columns) and not ranking["order_count"].null_count():
+        if total := ranking["order_count"].sum():
+            rejected = ranking["rejected_order_count"].sum()
+            ui.caption(f"All strategies · {rejected:,} of {total:,} orders rejected ({rejected / total:.2%}).")
     return ui.selectbox("Inspect result", indices, format_func=labels.__getitem__, key=f"result-{run.run_id}")
 
 
@@ -250,6 +256,7 @@ def _show_result(run, *, ui=st):
     if not batch:
         st.dataframe(summary_returns(run.comparison), hide_index=True, column_config={
             "total_return_pct": st.column_config.NumberColumn("Total return (%)", format="%.2f%%"),
+            **rejection_columns(st),
         })
         st.caption("Return and drawdown metrics are fractions: 0.10 means 10%.")
     ticker_summary = most_traded_tickers(inspected)
@@ -335,6 +342,15 @@ def _show_result(run, *, ui=st):
     st.plotly_chart(line_chart(drawdown, columns=["drawdown"], title="Drawdown", timeframe="1h",
                                y_title="Fraction below prior peak"), config=CHART_CONFIG, width="stretch",
                     key=f"drawdown-{run.run_id}-{selected}")
+    orders = result.scan_table("orders")
+    schema = orders.collect_schema()
+    if "status" in schema or "signal_evidence" in schema:
+        # Every inspector uses the original row number, including after filtering.
+        if "order_number" in schema:
+            orders = orders.rename({"order_number": "source_order_number"})
+        orders = orders.with_row_index("order_number", offset=1)
+    if "status" in schema:
+        show_rejections(st, result, orders, key=f"{run.run_id}-{selected}")
     if result.scan_table("rebalances").collect_schema() or manifest.get("mode") == "portfolio":
         rebalance_evidence(st, result, detail_key)
         with st.expander("All factor values, targets and holdings"):
@@ -361,12 +377,8 @@ def _show_result(run, *, ui=st):
         st.write("Executed trades")
         paged_table(st, result.scan_table("trades"), key=f"trades-page-{run.run_id}-{selected}", label="Executed trades")
         st.write("Orders")
-        orders = result.scan_table("orders")
-        has_evidence = "signal_evidence" in orders.collect_schema()
-        if has_evidence:
-            orders = orders.with_row_index("order_number", offset=1)
         paged_table(st, orders, key=f"orders-page-{run.run_id}-{selected}", label="Orders")
-        if has_evidence:
+        if "signal_evidence" in schema:
             order_evidence(st, orders, key=f"order-evidence-{run.run_id}-{selected}")
     with st.expander("Account values and metrics"):
         initial_cash = float(result.settings.initial_cash)

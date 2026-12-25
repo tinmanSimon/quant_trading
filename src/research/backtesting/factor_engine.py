@@ -13,7 +13,7 @@ from research.portfolio import PortfolioRegistry, build_targets, should_rebalanc
 
 from .engine import TIMESTAMP, _bound, _display_number, _execution_frame
 from .factor_execution import execute_targets
-from .metrics import TradeTotals, calculate_metrics
+from .metrics import OrderTotals, TradeTotals, calculate_metrics
 from .models import BacktestResult, ExecutionSettings
 from .streaming import LedgerTable, claim_tables
 
@@ -172,6 +172,7 @@ def run_target_portfolio(frames, spec, *, strategy, features, start: datetime, e
     factor_parts = LedgerTable(destination, "factor_values", factor_schema)
     rebalance_rows = LedgerTable(destination, "rebalances", REBALANCE_SCHEMA)
     fills = TradeTotals()
+    order_totals = OrderTotals(by_action=False)
     turnovers, executed = [], 0
     cash, holdings, last_rebalance = settings.initial_cash, {}, None
 
@@ -274,6 +275,7 @@ def run_target_portfolio(frames, spec, *, strategy, features, start: datetime, e
                                "decision_timestamp": times[previous][1], "bar_timestamp": label,
                                "decision_bar_timestamp": previous}
                         orders.append(row)
+                        order_totals.add(row["status"], row["reason"])
                         if row["quantity"] > 0:
                             fills.add(row)
                             trades.append(row)
@@ -310,12 +312,15 @@ def run_target_portfolio(frames, spec, *, strategy, features, start: datetime, e
     equity_schema = EQUITY_SCHEMA if observed is None else {**EQUITY_SCHEMA, "stale_position_count": pl.Int64}
     equity_frame = pl.DataFrame(equity_rows, schema=equity_schema)
     metrics = calculate_metrics(equity_frame, fills)
+    order_metrics, rejections = order_totals.summary()
+    metrics.update(order_metrics)
     metrics.update(rebalance_count=executed, gross_turnover=sum(turnovers),
                    final_cash=float(cash), open_position_count=len(holdings))
     return BacktestResult(
         symbol="PORTFOLIO", strategy_spec=strategy_spec(strategy),
         settings=settings, equity=equity_frame, trades=trades.finish(), orders=orders.finish(), metrics=metrics,
         metadata={"flow": "unified", "mode": "portfolio", "account_model": "shared_cash_long_only_factor",
+                  "order_rejections": rejections,
                   "start": start.isoformat(), "end": end.isoformat(), "settings": settings.to_dict(),
                   "execution": "next_bar_open", "decision_timestamp_semantics": "actual_calendar_bar_close",
                   "cash_arithmetic": "Decimal_800_significant_digits", "sale_proceeds": spec.sale_proceeds,

@@ -13,7 +13,7 @@ from .multi_timeframe import _plan_key
 from .strategies import UnifiedStrategy
 
 
-def _keys(plan, snapshot):
+def _keys(plan, snapshot, identities):
     """Only share identical calculations on the exact same slice of one pinned feed."""
     worker = plan.worker
     if not isinstance(worker, UnifiedStrategy):
@@ -28,8 +28,12 @@ def _keys(plan, snapshot):
         # A custom registry can override load() even for built-in factors.
         implementation = (registry.calculation_identity(spec) if type(registry) is FactorRegistry
                           else id(registry))
-        keys[alias] = (tf, windows[tf], implementation, type(registry),
-                       json.dumps(spec.to_dict(), sort_keys=True), worker.observations[alias])
+        # A derived calculation also depends on the identity behind each input
+        # name. Intern keys in this batch to keep shared subgraphs compact.
+        inputs = tuple((name, keys[name]) for name in factor.get("depends_on", ()))
+        identity = (tf, windows[tf], implementation, type(registry),
+                    json.dumps(spec.to_dict(), sort_keys=True), worker.observations[alias], inputs)
+        keys[alias] = (tf, identities.setdefault(identity, len(identities)))
     return keys
 
 
@@ -44,7 +48,8 @@ class AlphaLayout:
 
     @classmethod
     def build(cls, plans, snapshot, enabled):
-        keys = [_keys(p, snapshot) if enabled else {} for p in plans]
+        identities = {}
+        keys = [_keys(p, snapshot, identities) if enabled else {} for p in plans]
         counts = Counter(k for account in keys for k in set(account.values()))
         feeds = {snapshot.manifest["timeframe"]: snapshot, **snapshot.additional_feeds}
         offsets, lengths, blocks = {}, {}, {}

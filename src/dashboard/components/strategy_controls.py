@@ -90,6 +90,7 @@ def _summary(strategy, catalog):
     _preview("Alphas", [
         {"Alpha ID": name, "Used": name in active, "Calculation": item["name"],
          "Timeframe": item["timeframe"], "Lookback": item["lookback"],
+         "Depends on": ", ".join(item.get("depends_on", ())),
          "Description": item.get("description", "")}
         for name, item in catalog.alphas.items()
     ], "alphas")

@@ -1263,6 +1263,11 @@ Save your own copies in `private_strategies/alphas/` and
 needed by the selected strategies contribute data and warm-up requirements.
 Selecting a Python file executes local code. Use only sources you trust.
 
+To [reuse other alphas](docs/factor_backtesting.md#reuse-other-alphas), add
+`depends_on=["fast", "slow"]` to `@alphas.custom`. The callback receives
+`(bars, inputs)` with a series for each declared input on the same timeframe.
+See `sma_spread_15m` in [examples/alphas.py](examples/alphas.py).
+
 To [share filters across strategies](docs/factor_backtesting.md#share-filters-across-strategies),
 define a setup function with `@strategies.creator`. A filter marked
 `required_for="buy"` in that setup applies to every buy created through the
@@ -1304,6 +1309,10 @@ to see another strategy in the same comparison. On either results page,
 **Download strategy summary CSV** exports all strategies in ranking order,
 including account metrics, return and drawdown percentages, and strategy
 configurations.
+
+The ranking and CSV also report order counts and rejection rates. In
+**Inspect result**, open [**Order rejections**](docs/factor_backtesting.md#inspect-rejected-orders)
+to check the reasons, filter rejected orders and inspect their signal evidence.
 
 To keep a portable copy, choose **Download full run ZIP**. For runs of
 128 MiB or more, **Save full run ZIP** writes directly to a local path on

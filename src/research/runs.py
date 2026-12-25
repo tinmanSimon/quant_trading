@@ -1,5 +1,6 @@
 """Versioned, checksummed research artifacts, separate from market data."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -16,6 +17,7 @@ import polars as pl
 
 from .backtesting import BacktestResult, ExecutionSettings, compare_results
 from .backtesting.compare import strategy_name
+from .backtesting.metrics import order_summary
 from .errors import ResearchError
 
 
@@ -207,6 +209,12 @@ class _StoredTable:
         return pl.scan_parquet(self.path)
 
 
+@lru_cache(maxsize=1024)
+def _legacy_order_summary(orders: _StoredTable):
+    """Cache only the compact summary, keyed by file identity and checksum."""
+    return order_summary(orders.scan())
+
+
 class _SavedResult(BacktestResult):
     """Expose the regular DataFrame API without retaining every table read."""
 
@@ -220,13 +228,16 @@ class _SavedResult(BacktestResult):
         value = super().__getattribute__(name)
         return value.scan() if isinstance(value, _StoredTable) else value.lazy()
 
+    def _order_summary(self):
+        return deepcopy(_legacy_order_summary(super().__getattribute__("orders")))
+
     def __repr__(self):
         # Printing a run in a notebook should not read all its Parquet files.
         return f"BacktestResult(symbol={self.symbol!r}, strategy={strategy_name(self.strategy_spec)!r}, saved=True)"
 
 
 def _open_run(path: Path, document: dict, *, verified=False) -> ResearchRun:
-    """Rank account summaries. Table data stays on disk until accessed."""
+    """Rank account summaries. Only legacy results need a projected order scan."""
     results = []
     for entry in document["results"]:
         frames = {}

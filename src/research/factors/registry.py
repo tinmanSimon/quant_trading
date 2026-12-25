@@ -134,11 +134,15 @@ class _WindowFactor:
     def __init__(self, spec, callback):
         self.spec, self.callback = spec, callback
 
-    def calculate(self, frame):
+    def calculate(self, frame, *, inputs=None):
         n = self.spec.lookback
         values = [None] * min(frame.height, n - 1)
         for i in range(n, frame.height + 1):
-            result = self.callback(frame.slice(i - n, n).clone(), **self.spec.config)
+            window = frame.slice(i - n, n).clone()
+            if inputs:
+                result = self.callback(window, {key: series.slice(i - n, n) for key, series in inputs.items()})
+            else:
+                result = self.callback(window, **self.spec.config)
             if result is not None and not isinstance(result, (Real, np.bool_)):
                 raise ValueError(f"{self.spec.name} must return a numeric value, boolean or None.")
             values.append(None if result is None else float(result))

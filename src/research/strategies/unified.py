@@ -200,6 +200,20 @@ class UnifiedStrategy(BracketStrategy):
     def parse_condition(self, name, condition, factors):
         return _condition(condition, factors)
 
+    def _prepare_factors(self, factors):
+        by_id = {}
+        self.factor_specs, self.observations = {}, {}
+        self.lookbacks = {self.execution_timeframe: 1}
+        for raw in factors:
+            item, spec = _factor(raw, self.execution_timeframe, self.factor_registry)
+            key, tf = item["id"], item["timeframe"]
+            if key in by_id:
+                raise ValueError("Factor IDs must be unique.")
+            by_id[key], self.factor_specs[key] = item, spec
+            self.observations[key] = spec.lookback + int(spec.name in _EXTRA_CLOSE)
+            self.lookbacks[tf] = max(self.lookbacks.get(tf, 0), self.observations[key])
+        return by_id
+
     def __init__(self, *, execution_timeframe="15m", mode="signals", factors=None, rules=None,
                  selection=None, weights=None, portfolio=None, factor_registry=None,
                  allow_overnight=True, max_holding_days=None, stop_loss=None, trailing_stop=None,
@@ -235,18 +249,8 @@ class UnifiedStrategy(BracketStrategy):
                 weights = example_weights
         if not isinstance(factors, list):
             raise ValueError("Factors must be a list.")
-        by_id = {}
-        self.factor_specs, self.observations = {}, {}
-        self.lookbacks = {execution_timeframe: 1}
         self.rule_inputs, self.clock_dependencies = {}, set()
-        for raw in factors:
-            item, spec = _factor(raw, execution_timeframe, self.factor_registry)
-            key, tf = item["id"], item["timeframe"]
-            if key in by_id:
-                raise ValueError("Factor IDs must be unique.")
-            by_id[key], self.factor_specs[key] = item, spec
-            self.observations[key] = spec.lookback + int(spec.name in _EXTRA_CLOSE)
-            self.lookbacks[tf] = max(self.lookbacks.get(tf, 0), self.observations[key])
+        by_id = self._prepare_factors(factors)
         self.factors = list(by_id.values())
         self.rules, self.ordered_rules = _rules(self, [] if rules is None else rules, by_id)
         self.lookback = self.lookbacks[execution_timeframe]

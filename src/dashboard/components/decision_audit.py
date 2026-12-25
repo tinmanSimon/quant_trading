@@ -31,14 +31,17 @@ def rebalance_evidence(ui, result, run_id):
         paged_table(ui, frame, key=f"{run_id}-{selected}-{title}", label=title, empty_caption="No records.")
 
 
-def order_evidence(ui, orders, *, key):
-    height = table_height(orders)
-    if not height or "signal_evidence" not in orders.collect_schema():
+def order_evidence(ui, orders, *, key, number=None):
+    if "signal_evidence" not in orders.collect_schema():
         return
-    idx = ui.number_input("Inspect order number", min_value=1, max_value=height, step=1, key=key)
-    order = table_slice(orders, idx - 1, 1).row(0, named=True)
-    ui.caption(f"{order['symbol']} · {order['side']} · {order['timestamp']} · "
-               f"{order.get('exit_reason') or 'entry'}")
+    if number is None:
+        height = table_height(orders)
+        if not height:
+            return
+        number = ui.number_input("Inspect order number", min_value=1, max_value=height, step=1, key=key)
+    order = table_slice(orders, number - 1, 1).row(0, named=True)
+    ui.caption(" · ".join(str(order[k]) for k in ("symbol", "side", "timestamp", "position_action",
+                                                   "exit_reason", "status", "reason") if order.get(k)))
     if order.get("exit_reason") == "trailing_stop":
         ui.caption(f"Trailing stop {order['stop_price_exact']} · last updated {order['stop_updated_at']}. "
                    "The table shows the original entry signal.")

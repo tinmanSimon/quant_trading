@@ -14,7 +14,7 @@ from research.strategies.bracket import BracketStrategy
 
 from .engine import TIMESTAMP, _bound, _display_number, _execution_frame, quantity_fields, result_schemas
 from .execution import MAX_SHARES, SHARE_QUANTUM, ZERO, Fill, affordable_units, fee, rebalance
-from .metrics import TradeTotals, calculate_metrics
+from .metrics import OrderTotals, TradeTotals, calculate_metrics
 from .streaming import LedgerTable, claim_tables
 from research.progress import report_progress
 from .models import BacktestResult, ExecutionSettings, as_decimal
@@ -327,6 +327,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     orders = LedgerTable(destination, "orders", {**order_schema, **fill_extra})
     completed = LedgerTable(destination, "completed_trades", {**completed_schema, **position_fields})
     fills, outcomes, directions = TradeTotals(), Counter(), Counter()
+    order_totals = OrderTotals(by_action=True)
     realized = Decimal(0)
     next_id = 1
     has_shorts = bool(getattr(strategy, "enable_shorts", False))
@@ -449,6 +450,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
             else:
                 trade["signal_evidence"] = prepared_signal.explain(decision_index)
         orders.append({**trade, **requested, "status": fill.status, "reason": fill.reason})
+        order_totals.add(fill.status, fill.reason, position_action)
         if fill.quantity:
             fills.add(trade)
             trades.append(trade)
@@ -678,6 +680,8 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                                                     **({"available_holdings": pl.Int64} if allocation_mode == "holding_slots" else {}),
                                                     **_money_schema(("reserved_margin", "short_proceeds"))})
         metrics = calculate_metrics(equity_frame, fills)
+        order_metrics, rejections = order_totals.summary()
+        metrics.update(order_metrics)
         unrealized = sum((Decimal(p["unrealized_pnl_exact"]) for p in open_records), Decimal(0))
         total = Decimal(records[-1]["equity_exact"]) - settings.initial_cash
         if total != realized + unrealized:
@@ -699,6 +703,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
         trades=trades.finish(), orders=orders.finish(), metrics=metrics, completed_trades=completed.finish(),
         open_positions=pl.DataFrame(open_records, schema={**OPEN_SCHEMA, **position_fields}),
         metadata={"start": start.isoformat(), "end": end.isoformat(), "tickers": sorted(data),
+                  "order_rejections": rejections,
                   "warmup_bars": warmup, "account_model": ("shared_cash_long_short" if has_shorts else "shared_cash_long_only")
                                                         + ("_fractional_shares" if settings.fractional_shares else "_whole_shares"),
                   "short_accounting": "reserve_raw_entry_notional_and_lock_sale_proceeds_until_cover",

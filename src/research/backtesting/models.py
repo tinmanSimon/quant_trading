@@ -6,6 +6,8 @@ from numbers import Real
 
 import polars as pl
 
+from .metrics import order_summary
+
 
 def as_decimal(value, name: str) -> Decimal:
     if isinstance(value, bool) or not isinstance(value, (Real, Decimal)):
@@ -80,6 +82,19 @@ class BacktestResult:
     rebalances: pl.DataFrame = field(default_factory=pl.DataFrame)
     targets: pl.DataFrame = field(default_factory=pl.DataFrame)
     positions: pl.DataFrame = field(default_factory=pl.DataFrame)
+
+    def __post_init__(self):
+        # Built-in engines count orders before spilling them to disk. Older
+        # runs and custom accounts may only supply the ledger itself.
+        if "order_rejections" not in self.metadata:
+            metrics, reasons = self._order_summary()
+            if metrics:
+                # Never mutate a loaded manifest or a caller-owned dictionary.
+                self.metrics = {**self.metrics, **metrics}
+                self.metadata = {**self.metadata, "order_rejections": reasons}
+
+    def _order_summary(self):
+        return order_summary(self.scan_table("orders"))
 
     def scan_table(self, name: str) -> pl.LazyFrame:
         """Query a ledger without requiring full materialization of saved tables."""

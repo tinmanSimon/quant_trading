@@ -145,8 +145,9 @@ def test_dashboard_shows_shared_cash_outcomes_and_position_details(research, mon
     assert any("one shared cash account" in caption.value for caption in app.caption)
     assert {metric.label for metric in app.metric} == {
         "Wins", "Losses", "Inconclusive stops", "Realized P&L", "Unrealized P&L", "Total P&L",
-        "Account change (%)",
+        "Account change (%)", "Order rejection rate", "Entry rejection rate", "Exit rejection rate",
     }
+    assert all(m.value == "0.00%" for m in app.metric if m.label.endswith("rejection rate"))
     change = run.results[0].metrics["total_pnl"] / float(run.results[0].settings.initial_cash)
     assert next(m.value for m in app.metric if m.label == "Account change (%)") == f"{change:+.2%}"
     assert any("Completed trades" in item.value for item in app.markdown)

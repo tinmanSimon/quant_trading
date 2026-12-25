@@ -38,6 +38,7 @@ def account_returns(frame: pl.DataFrame, initial_cash: float) -> pl.DataFrame:
 
 
 def summary_returns(frame: pl.DataFrame) -> pl.DataFrame:
-    if "total_return" not in frame.columns:
-        return frame
-    return frame.with_columns((100 * pl.col("total_return")).alias("total_return_pct"))
+    rates = [key for key in ("order_rejection_rate", "entry_rejection_rate", "exit_rejection_rate")
+             if key in frame.columns]
+    shown = [*rates, "total_return"] if "total_return" in frame.columns else rates
+    return frame.with_columns((100 * pl.col(key)).alias(key + "_pct") for key in shown).drop(rates)

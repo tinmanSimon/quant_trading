@@ -65,6 +65,46 @@ of the same length. Ensure a value never uses subsequent rows. Test on a short
 prefix and confirm that appending future bars preserves all earlier outputs.
 The framework cannot enforce causality inside arbitrary Python code.
 
+### Reuse other alphas
+
+Declare `depends_on` on a custom alpha to reuse built-in or custom calculations.
+The second argument maps those IDs to Polars Series aligned with `bars`, oldest
+first. The original OHLCV columns remain separate. For example, add this to
+the library above to compare a new fast average with the existing slow one.
+
+```python
+alphas.add("fast", "sma", "15m", 10)
+
+
+@alphas.custom("spread", "15m", 1, vectorized=True, depends_on=["fast", "average"])
+def spread(bars, inputs):
+    return inputs["fast"] / inputs["average"] - 1
+
+
+@alphas.custom("spread_change", "15m", 2, depends_on=["spread"])
+def spread_change(bars, inputs):
+    return inputs["spread"][-1] - inputs["spread"][0]
+```
+
+In the strategy file, declare only the IDs a rule reads, for example
+`@strategy.buy(alphas=["spread_change"])`. The engine follows those references
+and reuses each series for that ticker. Other strategies in a comparison
+can share the same inputs and derived values when indicator sharing is on.
+The **Alphas** preview shows direct dependencies under **Depends on**.
+
+The lookback counts consecutive rows **after all inputs are ready**. Here,
+`spread` first becomes available on bar 20 and `spread_change` on bar 21.
+A rule requesting two observations of `spread_change` needs 22 bars. Missing
+or nonfinite inputs break the derived history. Window callbacks receive exactly
+their declared number of valid rows. Vectorized callbacks run once per
+uninterrupted stretch and return a numeric Series of the same length.
+
+All inputs of a derived alpha must use its timeframe. Combine different
+timeframes in a strategy rule so each series uses its own completed-bar clock.
+You can declare alphas in any order. When selecting a strategy, the engine
+checks the required references for missing IDs and circular dependencies.
+Existing custom alphas without dependencies still take just `bars`.
+
 ## Combine several alphas in one screen
 
 Save this as `private_strategies/strategies/my_rules.py`.
@@ -405,6 +445,44 @@ orders and stale valuations. **Saved runs** reopens the entire comparison.
 To keep a copy outside the runs directory, [export a full ZIP or a summary
 CSV](../README.md#saved-results-and-reproducibility). Only the ZIP can
 restore the interactive result.
+
+### Inspect rejected orders
+
+**Strategy ranking** and **Download strategy summary CSV** include total and
+rejected order counts and rejection percentages. The percentage across
+strategies uses the sum of rejected attempts divided by the sum of all
+attempts. An order counts as rejected only when its status is `rejected`.
+Reduced fills still count as fills. Repeated signals and retries each count
+as separate attempts.
+
+Choose **Inspect result** to see **Order rejections** for one strategy. The
+breakdown shows each reason's share of rejections and of all orders. Entry
+and exit percentages use their respective attempt counts, including short
+entries and covers. An empty denominator has no rate. Rebalancing orders
+without an explicit position action have only an overall rate.
+
+Expand **Rejected orders** to filter by ticker, reason and inclusive UTC
+dates. **Inspect rejected order** opens the original signal evidence when
+available. Order numbers match **Trades and orders → Orders**, even after
+filtering and pagination. Reopening an older run calculates missing metrics
+from the saved orders without changing its files.
+
+In Python, `result.metrics["order_rejection_rate"]` is a fraction and
+`result.metadata["order_rejections"]` holds counts by reason and action.
+For example, read the first 100 rejections without loading the full ledger.
+
+```python
+import polars as pl
+
+rejected = (
+    leader.scan_table("orders")
+    .with_row_index("order_number", offset=1)
+    .filter(pl.col("status") == "rejected")
+    .select("order_number", "timestamp", "symbol", "side", "reason")
+    .head(100)
+    .collect()
+)
+```
 
 ## Different pipelines by timeframe
 

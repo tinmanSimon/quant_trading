@@ -84,6 +84,13 @@ class Catalog:
         definition = self._definitions[strategy_id]
         try:
             required = definition.dependencies()
+            pending = list(required)
+            while pending:
+                alias = pending.pop()
+                for source in self.alphas.get(alias, {}).get("depends_on", ()):
+                    if source not in required:
+                        required.add(source)
+                        pending.append(source)
             missing = required - self.alphas.keys()
             if missing:
                 raise ValueError(f"Missing alpha IDs in {self.alpha_file}: {sorted(missing)}.")

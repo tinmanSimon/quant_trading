@@ -307,6 +307,7 @@ class FactorStore:
                 self.clocks[symbol, tf] = shared[key]
         self.keys = {f["id"]: (f["timeframe"], f["name"], f["version"], f["lookback"],
                                json.dumps(f["config"], sort_keys=True)) for f in strategy.factors}
+        self.dependencies = {f["id"]: f["depends_on"] for f in strategy.factors if f.get("depends_on")}
         self.cache = {s: {} for s in self.symbols}
         self.alpha_cache = alpha_cache
         self.readiness = execution_readiness(snapshots, strategy.lookbacks, strategy.execution_timeframe,
@@ -357,30 +358,44 @@ class FactorStore:
             return {**dict.fromkeys(self.keys), "__closed_at": {}, "__selected": None}
         return None
 
-    def _calculate(self, frame, alias):
+    def _calculate(self, frame, alias, inputs, required, start=0):
         spec = self.strategy.factor_specs[alias]
-        values = self.strategy.factor_registry.load(spec).calculate(frame.clone())
+        calculation = self.strategy.factor_registry.load(spec)
+        if inputs:
+            series = {name: pl.Series(name, values[start:start + frame.height]) for name, values in inputs.items()}
+            values = calculation.calculate(frame.clone(), inputs=series)
+        else:
+            values = calculation.calculate(frame.clone())
         if (not isinstance(values, pl.Series) or len(values) != frame.height
                 or not (values.dtype.is_numeric() or values.dtype == pl.Null)):
             raise ValueError(f"{alias} must return one numeric value per input bar.")
         values = values.cast(pl.Float64).to_numpy()
-        warmup = self.strategy.observations[alias] - 1
+        warmup = required - 1
         if warmup and np.isfinite(values[:warmup]).any():
             values = values.copy()
             values[:warmup] = np.nan
         return values
 
-    def _values(self, frame, alias, available):
+    def _values(self, frame, alias, available, inputs):
+        required = self.strategy.observations[alias]
+        if inputs:
+            # Input histories are already warm wherever all inputs are finite.
+            required = self.strategy.factor_specs[alias].lookback
+            available = np.ones(frame.height, dtype=bool) if available is None else available.copy()
+            for values in inputs.values():
+                available &= np.isfinite(values)
+            if frame.height < required:
+                return np.full(frame.height, np.nan)
         if available is None or available.all():
-            return self._calculate(frame, alias)
+            return self._calculate(frame, alias, inputs, required)
         # Restart stateful indicators at every break. A placeholder
         # for marking a holding must never enter a calculation.
         values = np.full(frame.height, np.nan)
         edges = np.flatnonzero(np.diff(available, prepend=False, append=False))
         for start, end in edges.reshape(-1, 2):
-            if end - start >= self.strategy.observations[alias]:
+            if end - start >= required:
                 part = frame.slice(int(start), int(end - start))
-                values[start:end] = self._calculate(part, alias)
+                values[start:end] = self._calculate(part, alias, inputs, required, start)
         return values
 
     def factor(self, symbol, alias):
@@ -390,11 +405,14 @@ class FactorStore:
             feed = self.snapshots[key[0]]
             frame = feed.frames[symbol]
             available = getattr(feed, "availability", {}).get(symbol)
+            # Resolve upstream series before taking any shared cache lock. Two
+            # different alphas can use the same non-reentrant lock.
+            inputs = {name: self.factor(symbol, name).values for name in self.dependencies.get(alias, ())}
             if self.alpha_cache is None:
-                values = self._values(frame, alias, available)
+                values = self._values(frame, alias, available, inputs)
             else:
                 values = self.alpha_cache.values(
-                    symbol, alias, frame.height, lambda: self._values(frame, alias, available))
+                    symbol, alias, frame.height, lambda: self._values(frame, alias, available, inputs))
             observed = getattr(feed, "observed", {}).get(symbol)
             cache[key] = _Series(self.clocks[symbol, key[0]], values, observed)
         return cache[key]
