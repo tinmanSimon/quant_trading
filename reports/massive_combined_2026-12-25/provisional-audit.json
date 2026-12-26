@@ -1,0 +1,46 @@
+{
+  "provisional_pipeline": "79d44e5e33380184a40d29e7b8997d63c3273d2b0033e544f139bd6f4e3ad784",
+  "inactive_revisions": 16933,
+  "removed_files": 0,
+  "final_snapshot": "d708fcbe2e34ee1cb32223e5f1070d9de3cb0fa6c14ec42c344fd1ddd08183b7",
+  "comparisons": {
+    "15m": {
+      "same_parent_rows_and_dates": 8257,
+      "changed": [
+        "BXRX",
+        "CUBA",
+        "CYAN",
+        "EFSH",
+        "FIXX_2024",
+        "OCCI",
+        "SAVA",
+        "SWSS",
+        "TGI",
+        "VBIX",
+        "VISL",
+        "WHLM",
+        "WINT"
+      ],
+      "identical_files": 8244
+    },
+    "1d": {
+      "same_parent_rows_and_dates": 8676,
+      "changed": [
+        "BXRX",
+        "CUBA",
+        "CYAN",
+        "EFSH",
+        "FIXX_2024",
+        "OCCI",
+        "SAVA",
+        "SWSS",
+        "TGI",
+        "VBIX",
+        "VISL",
+        "WHLM",
+        "WINT"
+      ],
+      "identical_files": 8663
+    }
+  }
+}

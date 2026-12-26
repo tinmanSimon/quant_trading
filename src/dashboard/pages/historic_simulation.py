@@ -6,12 +6,16 @@ import sqlite3
 
 import streamlit as st
 
-from dashboard.components.simulation_results import count_label, growth, history, ledgers, metrics, money
+from dashboard.components.security_histories import period_labels, ticker_label, ticker_text
+from dashboard.components.simulation_results import (
+    count_label, growth, history, ledgers, metrics, money, simulation_tickers,
+)
 from dashboard.pages.screening import active_screens
 from dashboard.state.market_time import display_zone, local_stamp, start_instants, timezone_selector
 from dashboard.state.workspace import market_memory
 from data_pipeline import DataQuery
 from data_pipeline.exceptions import DataPipelineError
+from data_pipeline.security_master import is_security_id
 from research.simulation import SimulationError
 
 
@@ -38,14 +42,14 @@ def _start_time(state):
     return choice
 
 
-def _submit(simulator, run, action, pipelines=None, *, prefix="simulation"):
+def _submit(simulator, run, action, pipelines=None, *, prefix="simulation", universe=None, ticker=None):
     """Commit against the version the user saw, before the next page render."""
     state = st.session_state
     try:
         if action == "start":
             simulator.start(start=_start_time(state), layer=state["simulation-layer"], provider=state["simulation-provider"],
                             pipelines=pipelines, cash=state["simulation-cash"], previous=run,
-                            tickers=None if state["simulation-all"] else state["simulation-tickers"])
+                            tickers=universe if state["simulation-all"] else state["simulation-tickers"])
             for key in ("simulation-symbol", "simulation-type", "simulation-quantity", "simulation-limit",
                         "simulation-stop", "simulation-pending", "simulation-result"):
                 state.pop(key, None)
@@ -64,7 +68,7 @@ def _submit(simulator, run, action, pipelines=None, *, prefix="simulation"):
                 raise SimulationError("Enter both prices." if stop_limit else "Enter a limit price.")
             updated = simulator.place(run, symbol=symbol, side=choice.split()[0].lower(),
                                       quantity=state["simulation-quantity"], limit=limit, stop=stop)
-            message = (f"Order #{updated.orders[-1].number} queued. It activates at the next {symbol} open. "
+            message = (f"Order #{updated.orders[-1].number} queued. It activates at the next {ticker} open. "
                        "Advance through bar close to confirm fills.")
         elif action == "cancel":
             number = state["simulation-pending"]
@@ -79,7 +83,7 @@ def _submit(simulator, run, action, pipelines=None, *, prefix="simulation"):
         else:
             raise SimulationError("Unknown simulation action.")
     except _ERRORS as error:
-        state[f"{prefix}-error"] = str(error)
+        state[f"{prefix}-error"] = ticker_text(error)
     else:
         state[f"{prefix}-notice"] = message
 
@@ -91,7 +95,7 @@ def _feedback(prefix):
         st.success(notice)
 
 
-def _setup(simulator, active):
+def _setup(simulator, active, periods=None):
     left, right = st.columns(2)
     layer = left.radio("Layer", ["raw", "processed"], horizontal=True, key="simulation-layer")
     try:
@@ -118,10 +122,39 @@ def _setup(simulator, active):
         refs = [r for r in refs if pipelines.get(r.timeframe, r.pipeline_id) == r.pipeline_id]
         st.caption("Prices use the selected processing pipelines. Split and dividend adjustments use "
                    "fixed units from the start of the simulation.")
-    symbols = sorted({r.symbol for r in refs})
+    labels = {}
+    universe = None
+    if provider == "massive" and any(is_security_id(r.symbol) for r in refs):
+        if any(not is_security_id(r.symbol) for r in refs):
+            permanent = st.checkbox("Follow ticker changes", value=True, key="simulation-permanent-ids")
+            refs = [r for r in refs if is_security_id(r.symbol) == permanent]
+        universe = tuple(sorted({r.symbol for r in refs}))
+        if active is None:
+            try:
+                labels = {s: label.removesuffix(f" · {s}") for s, label in simulator.setup_labels(refs).items()}
+            except _ERRORS as error:
+                st.error(str(error))
+                return
+        else:
+            labels = period_labels(universe, periods)
+        if labels:
+            if active is None:
+                st.caption("Setup shows retrospective ticker history. During replay, orders and positions "
+                           "stay with the same security across name changes.")
+            else:
+                st.caption("Ticker names are limited to the active simulation’s selected feeds and clock.")
+            if layer == "processed":
+                st.caption("Some distributions use the ex-date open or close to calculate adjusted returns. "
+                           "During that session, earlier intraday prices can reflect a later valuation.")
+
+    def display(symbol):
+        return ticker_label(symbol, labels)
+
+    symbols = sorted({r.symbol for r in refs}, key=display)
     tickers, bulk = st.columns([3, 1], vertical_alignment="bottom")
     all_symbols = bulk.checkbox("All tickers", key="simulation-all")
     selected = tickers.multiselect("Tickers", symbols, disabled=all_symbols, key="simulation-tickers",
+                                   format_func=display,
                                    placeholder=f"All {len(symbols):,} tickers" if all_symbols else "Search by symbol")
     selected_set = set(symbols if all_symbols else selected)
     st.caption(f"{len(selected_set):,} of {count_label(len(symbols), 'ticker')} selected. "
@@ -150,7 +183,7 @@ def _setup(simulator, active):
                        "The account and trades are saved automatically.")
         st.form_submit_button("Start new simulation", key="simulation-start", type="primary",
                               disabled=not selected_set, icon=":material/play_arrow:", on_click=_submit,
-                              args=(simulator, active, "start", pipelines))
+                              args=(simulator, active, "start", pipelines), kwargs={"universe": universe})
 
 
 def _advance_controls(simulator, run, step, unit, action, *, prefix):
@@ -198,11 +231,12 @@ def _shares(quantity):
     return f"{quantity:,.8f}".rstrip("0").rstrip(".")
 
 
-def _ticket(simulator, run):
+def _ticket(simulator, run, labels):
     st.subheader("Place order")
     ticker, kind = st.columns([1, 1.4])
     symbol = ticker.selectbox("Ticker", list(run.by_symbol), key="simulation-symbol",
-                              on_change=_clear_ticket_prices)
+                              format_func=lambda value: ticker_label(value, labels), on_change=_clear_ticket_prices)
+    name = ticker_label(symbol, labels)
     choice = kind.selectbox("Order type", ["Buy limit", "Sell limit", "Sell stop-limit", "Buy stop-limit"],
                             key="simulation-type")
     stop_limit = "stop" in choice
@@ -216,9 +250,9 @@ def _ticket(simulator, run):
             stamp = data["timestamp"][-1]
             label = local_stamp(stamp) if tf.endswith(("m", "h")) else stamp.date().isoformat()
             quote = f"Last close ${data['close'][-1]:,.4f}  \nBar label · {label}"
-        st.caption(f"{symbol} · {tf} execution · {quote}")
+        st.caption(f"{name} · {tf} execution · {quote}")
     except _ERRORS as error:
-        st.error(f"Cannot verify the selected feed. {error}")
+        st.error(f"Cannot verify the selected feed. {ticker_text(error, labels)}")
         return
     with st.form(f"simulation-ticket-{run.run_id}", border=False):
         st.number_input("Shares", min_value=0.00000001, value=1.0, step=0.01,
@@ -233,10 +267,10 @@ def _ticket(simulator, run):
         st.caption(f"Available to buy · {money(run.available_cash)}   |   "
                    f"Available to sell · {_shares(available)} {'share' if available == 1 else 'shares'}")
         st.form_submit_button("Place order", key="simulation-place", width="stretch",
-                              on_click=_submit, args=(simulator, run, "place"))
+                              on_click=_submit, args=(simulator, run, "place"), kwargs={"ticker": name})
 
 
-def _pending(simulator, run):
+def _pending(simulator, run, labels):
     pending = {o.number: o for o in run.orders if o.pending}
     if not pending:
         return
@@ -248,7 +282,7 @@ def _pending(simulator, run):
         size = _shares(order.quantity)
         if order.filled_quantity:
             size = f"{_shares(order.remaining)} of {size} left"
-        return (f"#{number} · {order.symbol} · {order.side.title()} {size} · "
+        return (f"#{number} · {ticker_label(order.symbol, labels)} · {order.side.title()} {size} · "
                 f"Limit {order.limit:f}{stop} · {order.status}")
 
     order, action = st.columns([4, 1], vertical_alignment="bottom")
@@ -267,13 +301,14 @@ def _active(simulator, run):
     _clock(simulator, run)
     metrics(run)
     active_screens(compact=True)
+    labels, periods = simulation_tickers(simulator.research(run), run)
     trade, portfolio = st.columns([1, 1.35], border=True)
     with trade:
-        _ticket(simulator, run)
+        _ticket(simulator, run, labels)
     with portfolio:
         growth(run)
-    _pending(simulator, run)
-    ledgers(run)
+    _pending(simulator, run, labels)
+    ledgers(run, labels, periods)
     with st.expander("How orders work"):
         st.write("The first bar that opens strictly after submission on the ticker’s shortest interval "
                  "activates the order. The clock moves only when you advance it. Orders remain open until "
@@ -289,7 +324,7 @@ def _active(simulator, run):
                  "in full. Short sales, commissions and separate dividend payments are disabled.")
     with st.expander("Start another simulation", key=f"replace-{run.run_id}", on_change="rerun") as setup:
         if setup.open:
-            _setup(simulator, run)
+            _setup(simulator, run, periods)
     st.caption("End this simulation to review past simulations and access other data sources.")
 
 

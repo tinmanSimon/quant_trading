@@ -102,7 +102,7 @@ def test_toolbar_stop_between_writes_and_retry_preserves_pinned_recipe(monkeypat
     assert {output.pipeline_id for output in outputs} == {first.pipeline_id}
 
 
-def test_select_all_processes_only_matching_batches_and_restores_manual_selection(monkeypatch, tmp_path):
+def setup_mixed_batches(monkeypatch, tmp_path):
     from dataclasses import replace
 
     research, aapl, app = setup(monkeypatch, tmp_path)
@@ -114,6 +114,11 @@ def test_select_all_processes_only_matching_batches_and_restores_manual_selectio
     ingest(replace(msft, symbol="NVDA", provider="massive"), daily_frame("NVDA"))
     ingest(replace(msft, symbol="AMD", timeframe="15m"), daily_frame("AMD"))
     add_scaling(app, 2.)
+    return research, aapl, first, second, app
+
+
+def test_select_all_processes_only_matching_batches_and_restores_manual_selection(monkeypatch, tmp_path):
+    research, aapl, first, second, app = setup_mixed_batches(monkeypatch, tmp_path)
     app.multiselect(key="process-tickers").set_value(["MSFT"]).run()
     batches = next(field for field in app.multiselect if field.label == "Raw batches")
     batches.set_value([second.dataset_id]).run()
@@ -132,6 +137,56 @@ def test_select_all_processes_only_matching_batches_and_restores_manual_selectio
     app.checkbox(key="process-all-tickers").uncheck().run()
     assert app.multiselect(key="process-tickers").value == ["MSFT"]
     assert next(field for field in app.multiselect if field.label == "Raw batches").value == [second.dataset_id]
+
+
+def test_pasted_tickers_save_only_matches_and_preserve_manual_selection(monkeypatch, tmp_path):
+    research, _, first, second, app = setup_mixed_batches(monkeypatch, tmp_path)
+    app.checkbox(key="process-paste-tickers").check().run()
+    assert button(app, "Preview processing").disabled
+    app.text_area(key="process-ticker-list").set_value("NVDA, AMD").run()
+    assert button(app, "Process and save").disabled
+    text = " msft, NVDA,\nMSFT  AMD, ,"
+    app.text_area(key="process-ticker-list").set_value(text).run()
+    assert any("1 of 3 unique tickers selected · 2 active raw batches" in c.value for c in app.caption)
+    assert any("Skipping 2 tickers" in w.value for w in app.warning)
+    assert any(block.value == "NVDA, AMD" for block in app.code)
+    button(app, "Process and save").click().run()
+    assert not app.exception and not app.error
+    output, = research.pipeline.list_datasets(DataQuery(layer="processed"))
+    assert output.request.symbol == "MSFT" and set(output.parent_ids) == {first.dataset_id, second.dataset_id}
+
+    app.checkbox(key="process-all-tickers").check().run()
+    assert not any(field.key == "process-ticker-list" for field in app.text_area)
+    app.checkbox(key="process-all-tickers").uncheck().run()
+    assert app.text_area(key="process-ticker-list").value == text
+    app.checkbox(key="process-paste-tickers").uncheck().run()
+    assert app.multiselect(key="process-tickers").value == ["AAPL"]
+
+
+def test_paste_500_of_5000_tickers_previews_in_list_order(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    research, raw, app = setup(monkeypatch, tmp_path)
+    add_scaling(app, 2.)
+    batches = [replace(raw, dataset_id=f"{i:032x}", request=replace(raw.request, symbol=f"T{i:04d}"))
+               for i in range(5000)]
+    monkeypatch.setattr(research.pipeline, "list_datasets", lambda query: batches)
+    calls = []
+
+    def preview(groups, *, preview, **kwargs):
+        assert preview
+        calls.append(list(groups.items()))
+        return {"other_events": [], "results": []}
+
+    monkeypatch.setattr(research.pipeline, "process_many", preview)
+    app.checkbox(key="process-paste-tickers").check().run()
+    subset = batches[::-10]
+    app.text_area(key="process-ticker-list").set_value(",".join(item.request.symbol for item in subset)).run()
+    assert not calls and not app.multiselect
+    assert any("500 of 500 unique tickers selected" in c.value for c in app.caption)
+    button(app, "Preview processing").click().run()
+    assert not app.exception and not app.error
+    assert calls == [[(item.request.symbol, [item.dataset_id]) for item in subset]]
 
 
 def massive_setup(monkeypatch, tmp_path):
@@ -163,6 +218,54 @@ def massive_setup(monkeypatch, tmp_path):
     app.sidebar.radio[0].set_value("Process data").run()
     assert not app.exception and not app.error and not calls
     return research, raw, app, calls
+
+
+def test_local_security_names_require_a_pinned_snapshot(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from data_pipeline.exceptions import ProcessingError
+    from data_pipeline.massive_identities import LOCAL_IDENTITY_PREFIX
+
+    research, raw, app, calls = massive_setup(monkeypatch, tmp_path)
+    name = "AAPL_2024"
+    local = research.pipeline.store.write_raw(
+        replace(raw.request, symbol=name), daily_frame(name),
+        quality=replace(raw.quality, provider_version=LOCAL_IDENTITY_PREFIX + raw.dataset_id))
+    app.checkbox(key="process-all-tickers").check().run()
+    assert not app.exception
+    assert button(app, "Process and save").disabled
+    assert any("local security names" in box.value for box in app.info)
+    with pytest.raises(ProcessingError, match="local security name"):
+        research.pipeline.process_many({name: [local.dataset_id]}, processors=(), adjust_corporate_actions=True)
+    app.checkbox(key="process-separate-identities").uncheck().run()
+    button(app, "Preview processing").click().run()
+    assert not app.exception and not app.error
+    assert [symbols for symbols, *_ in calls] == [["AAPL"]]
+    app.checkbox(key="process-separate-identities").check().run()
+    app.selectbox(key="process-add").set_value(("adjust_corporate_actions", "1")).run()
+    button(app, "Add processor").click().run()
+    assert not app.exception
+    assert button(app, "Fetch corporate actions from Massive").disabled
+    assert button(app, "Refresh Massive actions").disabled
+    assert len(calls) == 1
+
+
+def test_pasted_massive_symbols_preserve_case_and_warn_before_fetch(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    research, raw, app, calls = massive_setup(monkeypatch, tmp_path)
+    for symbol in ("GEW", "GEw"):
+        research.pipeline.ingest_frame(replace(raw.request, symbol=symbol), daily_frame(symbol))
+    app.checkbox(key="process-paste-tickers").check().run()
+    app.text_area(key="process-ticker-list").set_value(" GEw, GEw, gew ").run()
+    assert not calls and not app.exception
+    assert any("requires uppercase symbols" in w.value for w in app.warning)
+    assert {block.value for block in app.code} == {"gew", "GEw"}
+    app.checkbox(key="process-auto-adjust").uncheck().run()
+    add_scaling(app, 2.)
+    button(app, "Process and save").click().run()
+    assert not app.exception and not app.error and not calls
+    output, = research.pipeline.list_datasets(DataQuery(layer="processed"))
+    assert output.request.symbol == "GEw"
 
 
 def test_massive_default_adjustments_pin_preview_and_preserve_raw(monkeypatch, tmp_path):

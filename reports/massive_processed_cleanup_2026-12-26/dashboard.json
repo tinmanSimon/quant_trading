@@ -1,0 +1,20 @@
+{
+  "15m": {
+    "loaded": "71eb686bae5aabeaf80d4d131f09ddc8bc437cd24e58310df723ef251676e70d",
+    "older_snapshot_menu_absent": true,
+    "options": [
+      "15m \u2192 15m \u00b7 ab3255419d51",
+      "15m \u2192 1h \u00b7 551c7af7f4bf",
+      "15m \u2192 4h \u00b7 71eb686bae5a"
+    ],
+    "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651"
+  },
+  "1d": {
+    "loaded": "2e801677a15243bfe7a1fe9842a3530f9d2e764c03a3f969c0a06973878bc203",
+    "older_snapshot_menu_absent": true,
+    "options": [
+      "1d \u2192 1d \u00b7 2e801677a152"
+    ],
+    "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651"
+  }
+}

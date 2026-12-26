@@ -7,12 +7,21 @@ from uuid import uuid4
 import streamlit as st
 
 from data_pipeline import DataQuery
-from data_pipeline.processing import discover_processors
+from data_pipeline.corporate_actions import ActionSnapshot
+from data_pipeline.massive_identities import original_revision
+from data_pipeline.security_master import adjustment_master_id, is_security_id, load_master
+from data_pipeline.exceptions import DataPipelineError
+from data_pipeline.processing import Pipeline, discover_processors
 from data_pipeline.processing_batch import action_bounds_for_inputs
 from data_pipeline.processing_retry import prepare_failed_retry
 from dashboard.backtest_tables import local_datasets
 from dashboard.components.corporate_actions import action_workers, render_other_events
+from dashboard.components.listing_status import snapshot_checksum
+from dashboard.components.security_histories import (
+    alias_selection, master_labels, period_labels, raw_universe, selected_master, show_periods, ticker_label, ticker_text,
+)
 from dashboard.components.schema_controls import processor_controls
+from dashboard.components.source_controls import _tickers
 from dashboard.fetch_progress import FetchProgressDisplay
 from dashboard.processing_progress import ProcessingProgressDisplay, show_interruption
 from dashboard.state.workspace import market_memory
@@ -54,7 +63,14 @@ def pipeline_name(research, pipeline_id, items=None):
 
 
 def pipeline_label(research, pipeline_id, items=None):
-    return f"{pipeline_name(research, pipeline_id, items)} · {pipeline_id[:12]}"
+    name = pipeline_name(research, pipeline_id, items)
+    if items and not getattr(research, "simulation", None):
+        example = next((item for item in items if item.pipeline_id == pipeline_id), None)
+        if checksum := snapshot_checksum(getattr(example, "adjustment_json", "")):
+            name += f" · snapshot {checksum[:12]}"
+            if adjustment_master_id(example.adjustment_json):
+                name = "Ticker history · " + name
+    return f"{name} · {pipeline_id[:12]}"
 
 
 def _add_step(memory, identity):
@@ -77,19 +93,68 @@ def _change_step(memory, index, action):
     memory.save()
 
 
-def _load_recipe(memory, pipeline_id, output=None):
+def _load_recipe(memory, pipeline_id, output=None, *, expected_snapshot=None):
     if output is None:
         recipe = memory.values["recipes"][pipeline_id]
         specs, name = recipe["specs"], recipe["name"]
     else:
         # A processed dataset can outlive its dashboard recipe or come from the CLI.
         specs = json.loads(output.processors_json)
+        if expected_snapshot is not None:
+            action, = (step for step in specs if step["name"] == "adjust_corporate_actions")
+            snapshot = ActionSnapshot.from_dict(action["config"]["snapshot"])
+            if snapshot.source != "massive" or snapshot.checksum != expected_snapshot:
+                raise ValueError("The pipeline's corporate-action snapshot differs from its catalog entry.")
         name = " → ".join(step["name"] for step in specs)
     memory.values["steps"] = [dict(step, id=uuid4().hex) for step in specs]
     # Replay the exact saved recipe, including older unadjusted recipes.
     memory.values["widgets"]["process-auto-adjust"] = False
     memory.values["widgets"]["process-name"] = name
     memory.save()
+
+
+def _snapshot_picker(research, memory, raw, timeframe):
+    """Offer whole pipelines by pinned snapshot, including resamplers of the selected raw bars."""
+    parents = {item.dataset_id for item in raw}
+    if not parents or getattr(research, "simulation", None) is not None:
+        return
+    examples = {}
+    for item in local_datasets(research, "processed", st.session_state):
+        if (item.active and item.request.provider == "massive" and item.adjustment_json
+                and item.pipeline_id not in examples and item.parent_ids
+                and parents.issuperset(item.parent_ids)):
+            examples[item.pipeline_id] = item
+    by_snapshot = {}
+    dates = {}
+    for key, item in examples.items():
+        checksum = snapshot_checksum(item.adjustment_json)
+        if not checksum:
+            continue
+        meta = json.loads(item.adjustment_json)
+        if meta.get("source") == "massive":
+            dates[checksum] = meta["reference_date"]
+            by_snapshot.setdefault(checksum, {})[key] = item
+    if not by_snapshot:
+        return
+    checksum = st.selectbox(
+        "Saved corporate-action snapshot", sorted(dates, key=lambda s: (dates[s], s), reverse=True),
+        format_func=lambda s: f"snapshot {s[:12]} · {dates[s]}", key="process-snapshot",
+        help="Massive snapshots in active processed data made from this source bar size.")
+    outputs = by_snapshot[checksum]
+    choices = sorted(outputs, key=lambda k: (outputs[k].request.timeframe != timeframe,
+                                             outputs[k].request.timeframe, k))
+    pipeline_id = st.selectbox(
+        "Pipeline for this snapshot", choices, key="process-snapshot-pipeline",
+        format_func=lambda k: f"{timeframe} → {outputs[k].request.timeframe} · {k[:12]}")
+    st.caption("Load the entire saved pipeline, including its session schedule if present. "
+               "This replaces the current steps and keeps your ticker selection. No prices are processed.")
+    if st.button("Load snapshot pipeline", key="process-load-snapshot"):
+        try:
+            _load_recipe(memory, pipeline_id, outputs[pipeline_id], expected_snapshot=checksum)
+        except (ValueError, KeyError, TypeError) as error:
+            st.error(f"Could not load snapshot {checksum[:12]}. {error}")
+        else:
+            st.success(f"Loaded snapshot {checksum[:12]} · pipeline {pipeline_id[:12]}")
 
 
 def _recipe_picker(research, memory, provider, timeframe):
@@ -156,12 +221,16 @@ def _massive_step(research, groups, selection, *, requested, workers, pin):
     return step
 
 
-def _process_batch(research, groups, pipeline, *, preview):
+def _process_batch(research, groups, pipeline, *, preview, labels=None):
     progress = ProcessingProgressDisplay(st, _scope(research), pipeline.fingerprint,
                                          len(groups), preview=preview)
+
+    def update(event):
+        progress(dict(event, ticker=ticker_label(event["ticker"], labels)))
+
     batch = research.pipeline.process_many(
         groups, processors=pipeline, preview=preview, adjust_corporate_actions=False,
-        progress=progress, should_stop=progress.should_stop)
+        progress=update, should_stop=progress.should_stop)
     progress.finish(batch.get("stopped", False))
     return batch
 
@@ -241,24 +310,97 @@ def processing_page(research):
             st.warning(memory.warning)
 
 
-def _select_raw_inputs(memory, raw, provider, timeframe):
-    symbols = sorted({item.request.symbol for item in raw})
+def _massive_histories(memory, raw):
+    """Keep local histories and their unsplit originals out of the same selection."""
+    raw = raw_universe(memory, raw, key="process-permanent-ids")
+    sources = {item.dataset_id: original_revision(item) for item in raw}
+    aliases = {key: parent for key, parent in sources.items() if parent is not None}
+    if not aliases:
+        return raw
+    separate = memory.widget(
+        st.checkbox, "Use separate histories for reused tickers", value=True,
+        key="process-separate-identities",
+        help="Replace each affected raw batch with its reviewed local histories. "
+             "Uncheck to work with the original Massive symbols, which may span multiple issuers.")
+    if not separate:
+        return [item for item in raw if item.dataset_id not in aliases]
+    stale = {key for key, parent in aliases.items() if parent not in sources}
+    if stale:
+        st.warning("Some separated histories refer to inactive raw batches and have been omitted. "
+                   "Review any replacement batches before processing.")
+    hidden = set(aliases.values()) | stale
+    return [item for item in raw if item.dataset_id not in hidden]
+
+
+def _select_raw_inputs(memory, raw, provider, timeframe, *, master=None):
+    available = {item.request.symbol for item in raw}
+
+    def show_count(summary, batches):
+        label = "batch" if len(batches) == 1 else "batches"
+        st.caption(f"{summary} · {len(batches):,} active raw {label} · {provider} · {timeframe}")
+
     if memory.widget(st.checkbox, "Select all available tickers", key="process-all-tickers",
                      help="Include every active raw batch for this provider and source bar size. "
-                          "Uncheck to restore your manual selection."):
+                          "Uncheck to paste a list or choose tickers manually."):
         # Avoid rendering or persisting thousands of selected tags and batch IDs.
-        st.caption(f"All {len(symbols):,} tickers selected · {len(raw):,} active raw batches · "
-                   f"{provider} · {timeframe}")
-        return symbols, raw
+        if len(available) == 1:
+            summary = "1 security selected" if master else "1 ticker selected"
+        else:
+            noun = "securities" if master else "tickers"
+            summary = f"All {len(available):,} {noun} selected"
+        show_count(summary, raw)
+        return sorted(available), raw
 
+    if memory.widget(st.checkbox, "Paste a ticker list", key="process-paste-tickers"):
+        text = memory.widget(
+            st.text_area, "Tickers (commas, spaces, or new lines)", key="process-ticker-list",
+            placeholder="AAPL, MSFT, NVDA",
+            help="Each match includes all active raw batches for the selected provider and bar size. "
+                 "Duplicates are ignored. Only Yahoo symbols are converted to uppercase.")
+        requested = _tickers(text, provider)
+        if master:
+            tickers, missing, reused, incomplete = alias_selection(master, requested, available)
+            if reused:
+                st.info(f"The list includes {len(reused):,} reused ticker "
+                        f"{'name' if len(reused) == 1 else 'names'}. Each matching security stays separate.")
+            if incomplete:
+                st.warning(f"{len(set(incomplete)):,} additional histories lack {timeframe} bars.")
+        else:
+            tickers = [symbol for symbol in requested if symbol in available]
+            missing = [symbol for symbol in requested if symbol not in available]
+        chosen = set(tickers)
+        batches = [item for item in raw if item.request.symbol in chosen]
+        if master:
+            count = "security" if len(tickers) == 1 else "securities"
+            names = "name" if len(requested) == 1 else "names"
+            summary = f"{len(tickers):,} {count} from {len(requested):,} unique {names}"
+        elif len(requested) == 1:
+            summary = "1 ticker selected" if tickers else "No matching ticker"
+        else:
+            summary = f"{len(tickers):,} of {len(requested):,} unique tickers selected"
+        show_count(summary, batches)
+        if missing:
+            st.warning(f"Skipping {len(missing):,} ticker{'s' if len(missing) != 1 else ''} "
+                       f"without active {provider} {timeframe} raw data.")
+            with st.expander("Skipped tickers"):
+                st.code(", ".join(missing), language=None, wrap_lines=True)
+        return tickers, batches
+
+    names = master_labels(master, available, dated=True) if master else {}
+
+    def display(symbol):
+        return ticker_label(symbol, names)
+
+    symbols = sorted(available, key=display)
     tickers = memory.widget(st.multiselect, "Tickers to process", options=symbols,
-                            default=symbols[:1], key="process-tickers")
+                            format_func=display, default=symbols[:1],
+                            key="process-security-tickers" if master else "process-tickers")
     chosen = set(tickers)
     batches = [item for item in raw if item.request.symbol in chosen]
     # Keep an independent batch selection for each manual ticker set.
     batch_key = "process-batches-" + repr((provider, timeframe, tuple(tickers)))
     labels = {
-        item.dataset_id: f"{item.request.symbol} · {item.first_timestamp.date()} to "
+        item.dataset_id: f"{display(item.request.symbol)} · {item.first_timestamp.date()} to "
                          f"{item.last_timestamp.date()} · {item.row_count:,} bars · {item.dataset_id[:8]}"
         for item in batches
     }
@@ -268,7 +410,7 @@ def _select_raw_inputs(memory, raw, provider, timeframe):
     return tickers, [item for item in batches if item.dataset_id in selected_ids]
 
 
-def _result_details(rows, *, preview):
+def _result_details(rows, *, preview, labels):
     """Keep thousands of individual messages and before/after tables out of the browser."""
     if len(rows) <= 20:
         return rows
@@ -280,15 +422,31 @@ def _result_details(rows, *, preview):
         if st.checkbox("Show only tickers with warnings", key=f"process-warnings-only-{preview}"):
             rows = warned
     st.dataframe([{
-        "Ticker": row["symbol"], "Status": row["status"],
+        "Ticker": ticker_label(row["symbol"], labels), "Status": row["status"],
         "Rows": row.get("output_rows" if preview else "rows"),
-        "Error": row.get("error", ""), "Warnings": " ".join(row.get("warnings", [])),
+        "Error": ticker_text(row.get("error", ""), labels),
+        "Warnings": ticker_text(" ".join(row.get("warnings", [])), labels),
     } for row in rows], hide_index=True)
     if not preview:
         return []
     by_symbol = {row["symbol"]: row for row in rows}
-    symbol = st.selectbox("Preview ticker", list(by_symbol), key="process-preview-ticker")
+    symbol = st.selectbox("Preview ticker", list(by_symbol), key="process-preview-ticker",
+                          format_func=lambda value: ticker_label(value, labels))
     return [by_symbol[symbol]]
+
+
+def _report_labels(research, report):
+    """A previous processing request may use a different snapshot than the open editor."""
+    symbols = {row["symbol"] for row in report if is_security_id(row["symbol"])}
+    if not symbols:
+        return {}
+    for row in report:
+        if key := adjustment_master_id(row.get("adjustment_json")):
+            try:
+                return master_labels(load_master(research.pipeline.store.data_dir, key), symbols)
+            except DataPipelineError:
+                break
+    return period_labels(symbols, {})
 
 
 def _render_processing(research, memory):
@@ -303,14 +461,38 @@ def _render_processing(research, memory):
     raw = research.pipeline.list_datasets(DataQuery(layer="raw"))
     selected = []
     tickers = []
+    master = None
     provider = timeframe = ""
     if raw:
         provider = memory.widget(st.selectbox, "Provider", options=sorted({item.request.provider for item in raw}), key="process-provider")
         raw = [item for item in raw if item.request.provider == provider]
         timeframe = memory.widget(st.selectbox, "Source bar size", options=sorted({item.request.timeframe for item in raw}), key="process-timeframe")
         raw = [item for item in raw if item.request.timeframe == timeframe]
-        tickers, selected = _select_raw_inputs(memory, raw, provider, timeframe)
-        st.caption("Selected batches are combined per ticker in timestamp order. Each ticker is processed separately.")
+        if provider == "massive":
+            try:
+                raw = _massive_histories(memory, raw)
+                master = selected_master(research, raw)
+            except DataPipelineError as error:
+                st.error(str(error))
+                return
+            if master:
+                st.caption(f"Security master {master.checksum[:12]} · {len(raw):,} histories. "
+                           "Search by any ticker or dated alias. Pasted aliases for the same "
+                           "holding count once. Reused symbols select all separate histories.")
+        tickers, selected = _select_raw_inputs(memory, raw, provider, timeframe, master=master)
+        if master:
+            show_periods(research, master, tickers, title="Selected histories")
+        if provider == "massive":
+            mixed_case = [symbol for symbol in tickers if symbol != symbol.upper()]
+            if mixed_case:
+                st.warning("The Massive corporate-action fetch requires uppercase symbols. Separate these "
+                           "tickers before fetching actions. Changing case can select a different security.")
+                with st.expander(f"Symbols containing lowercase letters ({len(mixed_case):,})"):
+                    st.code(", ".join(mixed_case), language=None, wrap_lines=True)
+        if master:
+            st.caption("Each security ID is processed once. Its prices stay together across ticker changes.")
+        else:
+            st.caption("Selected batches are combined per ticker in timestamp order. Each ticker is processed separately.")
     else:
         st.info("No active raw datasets. Open Fetch to download input data; you can still prepare a pipeline here.")
     bounds = (min(item.first_timestamp for item in selected).date(), max(item.last_timestamp for item in selected).date()) if selected else None
@@ -328,14 +510,25 @@ def _render_processing(research, memory):
         return frame
 
     st.subheader("Processing pipeline")
+    if provider == "massive":
+        _snapshot_picker(research, memory, raw, timeframe)
+    local_names = bool(master) or any(original_revision(item) is not None for item in selected)
+    if master:
+        st.info("Load a snapshot pipeline above to apply the verified splits and dividends. "
+                "For 1h or 4h outputs choose the 15m source. These histories use the saved action data offline.")
+        st.caption("Payouts are reflected in adjusted prices. Separate securities and cash balances "
+                   "are not credited. Some distributions use retrospective prices from the ex-date session.")
+    elif local_names:
+        st.info("This selection includes local security names. To adjust prices, load the matching snapshot pipeline "
+                "or import its snapshot in the adjustment step. Vendor lookups cannot resolve these names.")
     _recipe_picker(research, memory, provider, timeframe)
     name = memory.widget(st.text_input, "Pipeline name", value="", key="process-name", placeholder="My processing pipeline")
     steps = memory.values.setdefault("steps", [])
     auto_adjust = False
-    if provider == "massive" and not any(step["name"] == "adjust_corporate_actions" for step in steps):
+    if provider == "massive" and not master and not any(step["name"] == "adjust_corporate_actions" for step in steps):
         auto_adjust = memory.widget(st.checkbox, "Adjust splits and cash dividends with Massive",
                                     value=True, key="process-auto-adjust")
-        if auto_adjust:
+        if auto_adjust and not local_names:
             workers = action_workers(memory, "process-action-workers")
             st.caption("Previewing or saving fetches actions with MASSIVE_API_KEY. Adjustments run before "
                        "any steps below. The recipe keeps the snapshot and raw data stays unchanged. "
@@ -350,8 +543,8 @@ def _render_processing(research, memory):
     else:
         st.info("No usable processors were discovered in the processors package.")
     st.caption("New processor files are discovered automatically. Restart the dashboard after editing already imported Python code.")
-    specs = []
-    valid = bool(selected) if auto_adjust else bool(steps)
+    processors = []
+    valid = bool(selected) and not local_names if auto_adjust else bool(steps)
     for index, step in enumerate(steps):
         identity = step["name"], step["version"]
         definition = definitions.get(identity)
@@ -376,18 +569,22 @@ def _render_processing(research, memory):
             try:
                 config = processor_controls(definition, memory, prefix, step.get("config"), bounds,
                                             context={"tickers": tickers, "provider": provider,
+                                                     "local_names": local_names,
+                                                     "master": master,
+                                                     "security_master": master.checksum if master else None,
                                                      "data_dir": research.pipeline.store.data_dir,
                                                      "action_bounds": action_bounds, "reference_bars": reference_bars,
                                                      "coverage_starts": coverage_starts})
                 step["config"] = config
-                canonical = registry.configure(step["name"], step["version"], config)
-                specs.append({"name": step["name"], "version": step["version"], "config": canonical})
+                # Construct each processor once. A verified snapshot can contain
+                # tens of thousands of events, even when selecting a single name.
+                processors.append(registry.create(step["name"], step["version"], config))
             except Exception as error:
                 st.error(f"Step {index + 1}: {error}")
                 valid = False
     if not steps and not auto_adjust:
         st.info("Add at least one processor to create processed data.")
-    if sum(spec["name"] == "adjust_corporate_actions" for spec in specs) > 1:
+    if sum(step.name == "adjust_corporate_actions" for step in processors) > 1:
         st.error("Use only one corporate-action adjustment step per pipeline.")
         valid = False
     groups = {symbol: [] for symbol in tickers}
@@ -399,6 +596,7 @@ def _render_processing(research, memory):
     left, right = st.columns(2)
     preview = left.button("Preview processing", disabled=not valid or not groups)
     save = right.button("Process and save", type="primary", disabled=not valid or not groups)
+    saveable = True
     if valid and auto_adjust:
         try:
             step = _massive_step(research, groups, selection, requested=preview or save or save_recipe,
@@ -409,10 +607,11 @@ def _render_processing(research, memory):
         if step is None:
             valid = False
         else:
-            specs.insert(0, step)
-    pipeline = registry.load(specs) if valid else None
+            processors.insert(0, registry.create(step["name"], step["version"], step["config"]))
+            saveable = any(item["status"] == "complete" for item in step["config"]["snapshot"]["coverage"])
+    pipeline = Pipeline(processors) if valid else None
     if save_recipe:
-        if auto_adjust and not any(item["status"] == "complete" for item in specs[0]["config"]["snapshot"]["coverage"]):
+        if not saveable:
             st.error("Massive returned incomplete coverage for every ticker. The recipe was not saved.")
             return
         _save_recipe(memory, pipeline, name)
@@ -420,44 +619,47 @@ def _render_processing(research, memory):
     if pipeline:
         with st.expander("Exact pipeline configuration"):
             st.caption(f"Pipeline ID: {pipeline.fingerprint}")
-            if len(pipeline.canonical_json) > 500_000:
+            if len(pipeline.canonical_json) > 500_000 or "SID_" in pipeline.canonical_json:
                 st.download_button("Download exact pipeline configuration", pipeline.canonical_json,
                                    "pipeline.json", "application/json", on_click="ignore")
             else:
                 st.json(pipeline.identities)
     signature = (pipeline.fingerprint if pipeline else None, selection)
     preview_key = "process-preview:" + _scope(research)
+    labels = master_labels(master, tickers) if master else {}
     if preview:
-        batch = _process_batch(research, groups, pipeline, preview=True)
+        batch = _process_batch(research, groups, pipeline, preview=True, labels=labels)
         st.session_state[preview_key] = (signature, batch["results"])
         st.session_state[preview_key + ":events"] = (signature, batch["other_events"])
     event_preview = st.session_state.get(preview_key + ":events")
     if event_preview and event_preview[0] == signature and event_preview[1]:
-        render_other_events(event_preview[1], key="process-preview-events")
+        render_other_events(event_preview[1], key="process-preview-events", labels=labels)
     cached = st.session_state.get(preview_key)
     if cached and cached[0] == signature:
         st.subheader("Preview")
         st.caption("The full selected input was processed. Tables show the first 100 rows. "
                    "Preview saves no processed prices; corporate-action snapshots are retained for reproducibility.")
-        for result in _result_details(cached[1], preview=True):
-            st.markdown(f"**{result['symbol']}**")
+        for result in _result_details(cached[1], preview=True, labels=labels):
+            st.markdown(f"**{ticker_label(result['symbol'], labels)}**")
             if "error" in result:
-                st.error(result["error"])
+                st.error(ticker_text(result["error"], labels))
                 continue
             st.write(f"{result['input_rows']:,} {result['input_timeframe']} bars → {result['output_rows']:,} {result['output_timeframe']} bars")
             for warning in result.get("warnings", []):
-                st.warning(warning)
+                st.warning(ticker_text(warning, labels))
             before, after = st.columns(2)
-            before.caption("Raw input")
-            before.dataframe(result["before"], hide_index=True)
-            after.caption("Processed output")
-            after.dataframe(result["after"], hide_index=True)
+            for column, title, frame in ((before, "Raw input", result["before"]),
+                                         (after, "Processed output", result["after"])):
+                column.caption(title)
+                if labels and "symbol" in frame.columns:
+                    frame = frame.with_columns(frame["symbol"].replace(labels))
+                column.dataframe(frame, hide_index=True)
     if save:
         # Pin before the first write. Even a toolbar Stop leaves the same
         # recipe available after a server restart, including partial coverage.
-        if not auto_adjust or any(item["status"] == "complete" for item in specs[0]["config"]["snapshot"]["coverage"]):
+        if saveable:
             _save_recipe(memory, pipeline, name)
-        batch = _process_batch(research, groups, pipeline, preview=False)
+        batch = _process_batch(research, groups, pipeline, preview=False, labels=labels)
         memory.values["report"] = batch["results"]
         # A report can contain a multi-megabyte action snapshot already
         # pinned in the saved recipe. Avoid another copy in the workspace.
@@ -475,24 +677,27 @@ def _render_processing(research, memory):
         saved_batch = memory.values["corporate_action_report"] = retried
         report = memory.values["report"] = retried["results"]
         st.success(f"Tickers retried · {len(report):,} · Pipeline {retried['pipeline_id'][:12]}")
+    labels = _report_labels(research, report)
     if saved_batch.get("other_events"):
         st.caption("Events from the last saved processing request")
-        render_other_events(saved_batch["other_events"], key="process-saved-events")
+        render_other_events(saved_batch["other_events"], key="process-saved-events", labels=labels)
         st.download_button("Download complete processing report", lambda: json.dumps(saved_batch, indent=2),
                            "processing_report.json", "application/json", key="process-report-json", on_click="ignore")
     if report:
         st.subheader("Last processing results")
-        for row in _result_details(report, preview=False):
+        for row in _result_details(report, preview=False, labels=labels):
+            name = ticker_label(row["symbol"], labels)
             if row["status"] == "Failed":
-                st.error(f"{row['symbol']}: {row['error']}")
+                st.error(f"{name}: {ticker_text(row['error'], labels)}")
             else:
-                st.success(f"{row['symbol']}: {row['status']} · {row['rows']:,} rows · {row['dataset_id'][:12]}")
+                st.success(f"{name}: {row['status']} · {row['rows']:,} rows · {row['dataset_id'][:12]}")
             for warning in row.get("warnings", []):
-                st.warning(f"{row['symbol']}: {warning}")
+                st.warning(f"{name}: {ticker_text(warning, labels)}")
         active = research.pipeline.store.active_processed_ids()
         outputs = [row for row in report if row.get("dataset_id") in active]
         if outputs:
-            lookup = {row["dataset_id"]: row["symbol"] + " · " + row["dataset_id"][:12] for row in outputs}
+            lookup = {row["dataset_id"]: ticker_label(row["symbol"], labels) + " · " + row["dataset_id"][:12]
+                      for row in outputs}
             chosen = st.selectbox("Saved output", list(lookup), format_func=lookup.__getitem__, key="process-output")
             left, right = st.columns(2)
             left.button("Open in Market data", on_click=_open_output, args=(research, chosen, "Market data"))

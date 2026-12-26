@@ -261,12 +261,73 @@ executed Python scripts remain outside that boundary.
 
 ### Processing data in the dashboard
 
-Open **Process data** and choose a provider and **Source bar size**.
-Check **Select all available tickers** to include every active raw batch for
-that combination. The count updates when you change the source. Uncheck it to
-return to manual ticker and batch selection. Selecting tickers alone does not
-fetch actions or start processing. If you added the adjustment processor
-manually, fetch a new snapshot when the selection exceeds its coverage.
+Open **Process data**, choose a provider and **Source bar size**, then select
+your inputs.
+
+- Use **Tickers to process** and **Raw batches** to choose individual batches.
+- Check **Paste a ticker list** to process just the symbols you enter, such as
+  `AAPL, MSFT, NVDA`. Spaces and new lines also work. The dashboard ignores
+  duplicates, includes every active raw batch for each match and lists skipped
+  symbols under **Skipped tickers**. Use exact case for Massive and Databento.
+  Yahoo symbols are converted to uppercase.
+- Check **Select all available tickers** to include every active raw batch for
+  that provider and bar size. Uncheck it to return to your pasted list or
+  manual selection.
+
+Check the selection count before previewing or saving. Selecting tickers alone
+does not fetch actions or start processing. If you added the adjustment
+processor manually, fetch a new snapshot when the selection exceeds its
+coverage. A session schedule can be reused across tickers on the same
+calendar if it covers all the sessions you want to resample.
+
+To reuse a Massive snapshot, go to **Processing pipeline** and select
+**Saved corporate-action snapshot**. Choose the output interval under
+**Pipeline for this snapshot**, then click **Load snapshot pipeline**.
+The choices come from active processed data for the source bar size.
+With 15m input, for example, you can load a saved 1h or 4h pipeline with
+its exact session schedule. Loading replaces the current steps while
+keeping your selected tickers. It does not fetch or process data.
+
+#### Massive histories with permanent security IDs
+
+The [December 2026 review](reports/security_history_verified_2026-12-26/README.md)
+links each holding to a permanent `SID_` key. In **Process data**, choose
+**massive**, turn on **Follow ticker changes**, and load the saved
+snapshot **9be574eb8603** as described above. Use **15m** as the source for
+15m, 1h and 4h, or **1d** for native daily bars. These recipes include
+the reviewed corporate actions and the applicable schedules and exclusions.
+All four run offline and use security master `d671700f172e`.
+
+Paste old or current names, dated aliases, or permanent IDs. For example,
+`AACI_2025, XRPN` selects one history. Pasting `AACI` selects three separate
+histories because different securities used that name. Check **Selected
+histories** to see the ticker periods, exchange changes and trade dates.
+The [input mapping](reports/security_history_verified_2026-12-26/tickers-2940-final.csv)
+links all 2,940 downloaded names to their IDs.
+
+In **Backtest** choose **Processed**, **massive** and **Adjusted-price
+research**. When using several intervals, enable **Choose pipelines by
+timeframe** and select the permanent-ID pipelines with the same snapshot.
+Only one date-compatible security may match a typed name. Choose its dated
+alias or ID if the name is ambiguous. A position, working order and
+indicator history all use the same ID across a documented ticker change.
+Strategy code that tests a symbol string should use the ID. The ticker
+history in saved results is retrospective.
+
+Splits change historical price and volume units. Gross payouts and priced
+distributions enter returns through prices. A backtest does not issue
+separate dividend cash, warrants or new positions for spin-offs. Some
+distribution valuations use the ex-date open or close, so they can be
+unavailable at an earlier intraday decision. See the [review and exceptions](reports/security_history_verified_2026-12-26/REVIEW.md).
+
+The [December 26 cleanup](reports/massive_processed_cleanup_2026-12-26/README.md)
+kept the four Massive pipelines for `9be574eb8603`. Older snapshots such as
+`d708fcbe2e34` no longer appear in the processed data selector. Their
+corporate action records remain on disk. To browse dated raw inputs, turn
+off **Follow ticker changes** and keep **Use separate histories for
+reused tickers** on. Turn both options off for the original vendor inputs.
+
+#### Fetching actions and processing vendor inputs
 
 For Massive bars, **Adjust splits and cash dividends with Massive**
 is on by default. You can preview and save with just this step. It runs before
@@ -575,9 +636,13 @@ Pair [examples/alphas.py](examples/alphas.py) with
 [examples/screens.py](examples/screens.py), select **Daily uptrend** and choose
 **Run screen**. The page separates matches, nonmatches and unknowns. You can
 [define your own screens](docs/screening.md) using the same alpha files as Backtest.
-In **Matches**, choose **Send to Market data** to pin the matching tickers
-at the top of the **Ticker** dropdown. Choose **Remove ticker highlight**
-to restore alphabetical order and keep the current chart.
+Reports and CSVs show the exchange ticker at each decision. Periods spanning
+a rename show both tickers. Sort a result table by clicking a column heading,
+then select rows with the checkboxes. Shift-click a second checkbox for a
+range, or use the header checkbox for all rows. **Send to Market data** pins
+only the selected tickers at the top of the **Ticker** dropdown in table
+order. Choose **Remove ticker highlight** to restore alphabetical order
+and keep the current chart.
 Select **Additional screens** to share market data and alpha calculations.
 Choose **Activate screens** to follow new local data or the simulation clock.
 [Active screens](docs/screening.md#active-screens) track changes and show the
@@ -1021,6 +1086,12 @@ are unchanged. Intraday display timezones are selectable; daily timestamps remai
 session-date labels. Recorded omissions appear below the chart. Use **Show
 omission details** for individual records and **Dataset metadata** to check
 whether omission history is available.
+
+When you return to **Market data** in the same session, the dashboard reuses
+the ticker list and requests the last visible window for the same chart.
+Catalog changes, switching layers or changing **Include historical revisions**
+refresh the list. Historic simulations always check which bars have closed
+at the current simulation time.
 
 The browser receives at most 2,000 candles including nearby buffers, plus a small
 full-history overview. Moving to earlier data replaces the old window and evicts

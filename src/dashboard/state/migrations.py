@@ -1,7 +1,20 @@
 """Compatibility for saved analysis selections and former trend-only results."""
 
+from dataclasses import replace
+
 from research.analysis import AppliedRun, LogicSpec
 from research.analysis.core.runner import source_key
+
+
+def restore_recipe_analysis(runner, snapshot, context, previous_identity):
+    """Re-key only results verified against the same revisions with full recipes."""
+    run = runner.restore(snapshot, replace(context, identity=previous_identity))
+    if run is None:
+        return None
+    run.source_key = source_key(context)
+    run.keys = {spec.instance_id: runner._key(spec, context) for spec in run.specs
+                if spec.instance_id in run.results}
+    return runner.restore(runner.snapshot(run), context)
 
 
 def upgrade_flat_bar_statistics_settings(specs, registry):

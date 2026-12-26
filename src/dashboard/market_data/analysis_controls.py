@@ -168,7 +168,7 @@ def _signature(registry):
     return sha256(json.dumps(values, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _state(memory, registry, context, selection, legacy_identity=None):
+def _state(memory, registry, context, selection, legacy_identity=None, previous_source=None):
     key = _STATE_PREFIX + sha256(memory.scope.encode()).hexdigest()
     signature = _signature(registry)
     state = st.session_state.get(key)
@@ -177,6 +177,14 @@ def _state(memory, registry, context, selection, legacy_identity=None):
         snapshot = memory.load_chart_analysis()
         compatible = snapshot is not None and snapshot.get("specs") == selection["applied"]
         run = runner.restore(snapshot, context) if compatible else None
+        if run is None and compatible and previous_source and snapshot.get("version") == 2:
+            from dashboard.state.migrations import restore_recipe_analysis
+            run = restore_recipe_analysis(runner, snapshot, context, previous_source())
+            if run is not None:
+                try:
+                    memory.save_chart_analysis(runner.snapshot(run))
+                except (OSError, ValueError):
+                    st.warning("Could not update the saved chart results. They remain available in this session.")
         if snapshot is not None and run is None and snapshot.get("version") == 1:
             st.info("Saved chart results need one Apply to support live display filters. "
                     "Your selected calculations and display settings have been preserved.")
@@ -205,7 +213,7 @@ def _refresh_due(selection, state, series_key, simulation_clock):
 
 
 def render_logic_controls(context, memory, registry=None, *, simulation_clock=None, series_key=None,
-                          legacy_identity=None):
+                          legacy_identity=None, previous_source=None):
     """Return applied results for this source; editing drafts never executes logic."""
     if registry is None:
         if st.button("Reload analyses", key="chart-logic-reload",
@@ -227,7 +235,8 @@ def render_logic_controls(context, memory, registry=None, *, simulation_clock=No
         st.warning(f"Chart logic discovery: {issue}")
     if selection is None:
         return None
-    state = _state(memory, registry, context, selection, legacy_identity if simulation_clock else None)
+    state = _state(memory, registry, context, selection, legacy_identity if simulation_clock else None,
+                   previous_source)
     runner = state["runner"]
     choices = {(item.name, item.version): item for item in definitions}
     draft = deepcopy(selection["draft"])

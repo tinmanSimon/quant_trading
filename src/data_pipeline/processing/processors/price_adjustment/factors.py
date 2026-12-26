@@ -7,14 +7,14 @@ import math
 
 import polars as pl
 
-from ....corporate_actions.models import SPLIT_TYPES, CASH_DIVIDEND_TYPES
+from ....corporate_actions.models import SPLIT_TYPES, CASH_DIVIDEND_TYPES, IN_KIND_DISTRIBUTION
 from ....exceptions import ProcessingError
 from .events.cash_dividends import cash_dividend_factors
 from .events.splits import split_factors
 from .validation import EXCHANGE_ZONE, event_boundary
 
 
-def event_factors(events, timestamp_convention):
+def event_factors(events, timestamp_convention, *, overnight=False):
     splits = {event.effective_at.astimezone(EXCHANGE_ZONE).date()
               for event in events if event.event_type in SPLIT_TYPES}
     # Separate cash distributions on the same date need verified event-only
@@ -28,6 +28,10 @@ def event_factors(events, timestamp_convention):
         day = event.effective_at.astimezone(EXCHANGE_ZONE).date()
         if event.event_type in SPLIT_TYPES:
             factors = split_factors(event)
+        elif event.event_type == IN_KIND_DISTRIBUTION:
+            # The security being distributed has separate shares and volume.
+            # Reference prices already reflect any cash due on this ex-date.
+            factors = event.price_factor, 1.0
         elif event.event_type in CASH_DIVIDEND_TYPES:
             if cash_counts[day] > 1 and event.price_factor is None:
                 raise ProcessingError(
@@ -36,7 +40,7 @@ def event_factors(events, timestamp_convention):
             factors = cash_dividend_factors(event, simultaneous_split=day in splits)
         else:
             continue
-        result.append((event_boundary(event, timestamp_convention), *factors))
+        result.append((event_boundary(event, timestamp_convention, overnight=overnight), *factors))
     return result
 
 
@@ -48,9 +52,10 @@ class FactorSchedule:
     initial_volume: float
 
 
-def build_schedule(events, timestamp_convention):
+def build_schedule(events, timestamp_convention, *, overnight=False):
     """Keep independent per-event terms for validation alongside cumulative factors."""
-    factors = tuple(event_factors(events, timestamp_convention))
+    factors = tuple(event_factors(events, timestamp_convention, overnight=True) if overnight
+                    else event_factors(events, timestamp_convention))
     grouped = defaultdict(list)
     for stamp, price, volume in factors:
         grouped[stamp].append((price, volume))

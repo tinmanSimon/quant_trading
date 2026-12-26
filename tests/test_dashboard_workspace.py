@@ -10,6 +10,7 @@ from streamlit.testing.v1 import AppTest
 
 from dashboard.workspace import MarketMemory
 from data_pipeline import DataRequest
+from data_pipeline.processing import ScalePrices
 from research import Research
 
 
@@ -115,6 +116,101 @@ def test_legacy_ticker_search_does_not_limit_the_ticker_selector(market):
     assert not restored.exception and not restored.error
     assert restored.selectbox(key="browse-symbol").value == "AAA"
     assert restored.selectbox(key="browse-symbol").options == ["AAA", "TEST"]
+
+
+def test_market_return_reuses_menu_and_refreshes_after_catalog_changes(market, monkeypatch):
+    research, _, script = market
+    pipeline = research.pipeline
+    list_datasets = pipeline.list_datasets
+    calls = []
+
+    def observe(query):
+        calls.append(query)
+        return list_datasets(query)
+
+    monkeypatch.setattr(pipeline, "list_datasets", observe)
+    app = AppTest.from_string(script, default_timeout=20).run()
+    app.selectbox(key="browse-symbol").set_value("TEST").run()
+    app.sidebar.radio[0].set_value("Saved runs").run()
+    calls.clear()
+    app.sidebar.radio[0].set_value("Market data").run()
+    assert not app.exception and not app.error
+    assert app.selectbox(key="browse-symbol").value == "TEST"
+    assert [query.symbol for query in calls] == ["TEST"]
+
+    app.sidebar.radio[0].set_value("Saved runs").run()
+    original = next(item for item in list_datasets() if item.request.symbol == "AAA")
+    frame = pipeline.read_dataset(original.dataset_id).with_columns(pl.lit("BBB").alias("symbol"))
+    pipeline.ingest_frame(DataRequest("BBB", original.request.start, original.request.end,
+                                      timeframe="1d"), frame)
+    app.sidebar.radio[0].set_value("Market data").run()
+    assert not app.exception and not app.error
+    assert app.selectbox(key="browse-symbol").options == ["AAA", "BBB", "TEST"]
+    calls.clear()
+    app.checkbox(key="browse-history").check().run()
+    assert any(query.symbol is None and query.include_history for query in calls)
+
+
+def test_processed_return_only_loads_selected_recipe_and_rechecks_prices(market, monkeypatch):
+    research, _, script = market
+    pipeline = research.pipeline
+    raw = next(item for item in pipeline.list_datasets() if item.request.symbol == "AAA")
+    selected, other = (pipeline.process(raw.dataset_id, processors=[ScalePrices(scale)]) for scale in (2, 3))
+    app = AppTest.from_string(script, default_timeout=20).run()
+    app.radio(key="browse-layer").set_value("processed").run()
+    app.selectbox(key="browse-series").set_value(("yahoo", "1d", selected.pipeline_id)).run()
+    app.sidebar.radio[0].set_value("Saved runs").run()
+    list_datasets = pipeline.list_datasets
+    calls = []
+
+    def observe(query):
+        calls.append(query)
+        return list_datasets(query)
+
+    monkeypatch.setattr(pipeline, "list_datasets", observe)
+    app.sidebar.radio[0].set_value("Market data").run()
+    assert not app.exception and not app.error
+    assert [query.pipeline_id for query in calls] == [selected.pipeline_id]
+    assert any(other.pipeline_id[:12] in label for label in app.selectbox(key="browse-series").options)
+    app.sidebar.radio[0].set_value("Saved runs").run()
+    (pipeline.store.data_dir / selected.relative_path).unlink()
+    app.sidebar.radio[0].set_value("Market data").run()
+    assert any("DataIntegrityError" in error.value for error in app.error)
+    assert not len(app.session_state["market-chart-cache"])
+
+
+def test_processed_snapshot_migrates_once_only_when_verified_bars_match(market, monkeypatch):
+    from dashboard.pages import market_data
+
+    research, calls, script = market
+    pipeline = research.pipeline
+    raw = next(item for item in pipeline.list_datasets() if item.request.symbol == "AAA")
+    pipeline.process(raw.dataset_id, processors=[ScalePrices(2)])
+    # Create a snapshot with the former full-recipe identity.
+    with monkeypatch.context() as patch:
+        patch.setattr(market_data, "compact_metadata", lambda item: item.to_json())
+        app = AppTest.from_string(script, default_timeout=20).run()
+        app.radio(key="browse-layer").set_value("processed").run()
+        _add_trend(app)
+        _apply(app)
+    memory = MarketMemory(str(pipeline.store.data_dir))
+    old = memory.load_chart_analysis()
+    assert len(calls) == 1
+    read = pipeline.read
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "read", lambda query: read(query).with_columns(pl.col("close") + .01))
+        changed = AppTest.from_string(script, default_timeout=20).run()
+        assert any("No results" in item.value for item in changed.caption)
+        assert memory.load_chart_analysis() == old
+    restored = AppTest.from_string(script, default_timeout=20).run()
+    assert not restored.error and not restored.exception
+    updated = memory.load_chart_analysis()
+    assert updated["source_key"] != old["source_key"]
+    assert updated["results"] == old["results"]
+    again = AppTest.from_string(script, default_timeout=20).run()
+    assert not again.error and not again.exception
+    assert not any("No results" in item.value for item in again.caption)
+    assert len(calls) == 1
 
 
 def test_market_navigation_and_new_session_restore_exact_workspace(market, monkeypatch):

@@ -7,6 +7,7 @@ from .corporate_actions import ActionSnapshot
 from .corporate_actions.cache import MassiveActionCache
 from .corporate_actions.providers.massive import DEFAULT_ACTION_WORKERS, MassiveActionProvider
 from .exceptions import ProcessingError, RequestDataMismatchError
+from .massive_identities import require_vendor_tickers
 from .models import DataQuery
 from .processing import Pipeline
 from .processing.processors.price_adjustment import AdjustCorporateActions
@@ -79,6 +80,7 @@ def select_failed_inputs(app, report, *, timeframe):
                     raise ProcessingError(f"{symbol}: original raw inputs are missing or inactive.")
             elif len(active) != 1:
                 raise ProcessingError(f"{symbol}: cannot identify a unique raw revision for this legacy report.")
+            require_vendor_tickers(active)
             starts, last = action_bounds_for_inputs(active)
             if (starts[symbol] < coverage.start or last > snapshot.reference_date
                     or ("input_ids" not in row and starts[symbol] != coverage.start)

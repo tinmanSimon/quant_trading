@@ -2,11 +2,13 @@
 
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, time, timedelta
+from functools import partial
 
 import polars as pl
 import streamlit as st
 from uuid import uuid4
 
+from dashboard.components.security_histories import catalog_labels, ticker_label, ticker_text
 from dashboard.pages.processing import pipeline_name
 from data_pipeline import DataQuery
 from data_pipeline.exceptions import DatasetNotFoundError
@@ -90,9 +92,19 @@ def _operations(pipeline) -> bool:
     return bool(pending)
 
 
-def _batch_delete(pipeline, items, *, root, layer, provider, pending):
-    symbols = st.multiselect("Tickers to delete", sorted({item.request.symbol for item in items}),
-                             key="delete-batch-symbols")
+def _affected_files(plan):
+    frame = plan.to_frame()
+    if "relative_path" in frame and frame["relative_path"].str.contains("symbol=SID_").any():
+        # The parent folders use internal IDs. The exact file names and
+        # revision checksums still identify every affected file.
+        frame = frame.with_columns(file=pl.col("relative_path").str.split("/").list.last()).drop("relative_path")
+    st.dataframe(frame, hide_index=True)
+
+
+def _batch_delete(pipeline, items, labels, *, root, layer, provider, pending):
+    display = partial(ticker_label, labels=labels)
+    symbols = st.multiselect("Tickers to delete", sorted({item.request.symbol for item in items}, key=display),
+                             format_func=display, key="delete-batch-symbols")
     st.caption("Deletes all dates, timeframes, processing pipelines, and historical revisions for the selected tickers in this layer and provider.")
     identity = (root, layer, provider, tuple(sorted(symbols)))
     if st.session_state.get("delete-batch-identity") != identity:
@@ -123,17 +135,17 @@ def _batch_delete(pipeline, items, *, root, layer, provider, pending):
         return
     batch_id, plans = batch
     st.subheader("Batch deletion preview")
-    st.write(f"{layer} · {provider} · {', '.join(symbols)}")
+    st.write(f"{layer} · {provider} · {', '.join(map(display, symbols))}")
     st.dataframe(pl.DataFrame([
-        {"ticker": plan.query.symbol, "timeframe": plan.query.timeframe,
+        {"ticker": display(plan.query.symbol), "timeframe": plan.query.timeframe,
          "pipeline": plan.query.pipeline_id or "", "rows_to_remove": plan.removed_rows,
          "rows_to_retain": plan.retained_rows, "source_bytes": plan.source_bytes}
         for plan in plans
     ]), hide_index=True)
     with st.expander("Affected files"):
         for plan in plans:
-            st.write(f"{plan.query.symbol} · {plan.query.timeframe} · {plan.query.pipeline_id or 'raw'}")
-            st.dataframe(plan.to_frame(), hide_index=True)
+            st.write(f"{display(plan.query.symbol)} · {plan.query.timeframe} · {plan.query.pipeline_id or 'raw'}")
+            _affected_files(plan)
     st.write(f"Total rows to remove: {sum(plan.removed_rows for plan in plans):,}")
     st.warning("This permanently removes the previewed data with no undo. Other layers and providers remain unchanged. "
                "Saved results remain available, but deleted source revisions cannot be reread. "
@@ -147,7 +159,7 @@ def _batch_delete(pipeline, items, *, root, layer, provider, pending):
         failed = False
         with st.spinner("Deleting selected ticker data…"):
             for plan in plans:
-                row = {"ticker": plan.query.symbol, "timeframe": plan.query.timeframe,
+                row = {"ticker": display(plan.query.symbol), "timeframe": plan.query.timeframe,
                        "pipeline": plan.query.pipeline_id or "", "operation_id": plan.operation_id,
                        "status": "not_attempted", "message": ""}
                 if not failed:
@@ -158,7 +170,7 @@ def _batch_delete(pipeline, items, *, root, layer, provider, pending):
                         failed = report.status != "completed"
                     except Exception as error:
                         failed = True
-                        row.update(status="failed", message=f"{type(error).__name__}: {error}")
+                        row.update(status="failed", message=f"{type(error).__name__}: {ticker_text(error, labels)}")
                 results.append(row)
         st.session_state["delete-batch-results"] = results
         st.rerun()
@@ -228,7 +240,7 @@ def _processed_pipelines(research, items, *, root, provider, pending):
     columns[2].metric("Rows to remove", f"{plan.removed_rows:,}")
     columns[3].metric("File size", _bytes(plan.source_bytes))
     with st.expander("Affected files"):
-        st.dataframe(plan.to_frame(), hide_index=True)
+        _affected_files(plan)
     st.warning("This permanently removes the previewed processed files. There is no undo. "
                "Saved backtest results remain available, but deleted revisions cannot be reread.")
     _confirm_delete(pipeline, plan, pending)
@@ -280,10 +292,13 @@ def deletion_page(research):
     if mode == "Processed pipelines":
         _processed_pipelines(research, items, root=root, provider=provider, pending=pending)
         return
+    labels = catalog_labels(research, items)
     if mode == "Batch tickers":
-        _batch_delete(pipeline, items, root=root, layer=layer, provider=provider, pending=pending)
+        _batch_delete(pipeline, items, labels, root=root, layer=layer, provider=provider, pending=pending)
         return
-    symbol = st.selectbox("Ticker to delete", sorted({item.request.symbol for item in items}), key="delete-symbol")
+    display = partial(ticker_label, labels=labels)
+    symbol = st.selectbox("Ticker to delete", sorted({item.request.symbol for item in items}, key=display),
+                          format_func=display, key="delete-symbol")
     items = [item for item in items if item.request.symbol == symbol]
     timeframe = st.selectbox("Timeframe", sorted({item.request.timeframe for item in items}), key="delete-timeframe")
     items = [item for item in items if item.request.timeframe == timeframe]
@@ -330,11 +345,11 @@ def deletion_page(research):
         st.info("No stored bars match this interval. Nothing will be deleted.")
         return
     st.subheader("Deletion preview")
-    st.write(f"{layer} · {provider} · {symbol} · {timeframe}")
+    st.write(f"{layer} · {provider} · {display(symbol)} · {timeframe}")
     if pipeline_id:
         st.caption(f"Processor pipeline: {pipeline_id}")
     st.write(f"{start.isoformat()} ≤ timestamp < {end.isoformat()}")
-    st.dataframe(plan.to_frame(), hide_index=True)
+    _affected_files(plan)
     st.write(f"Rows to remove: {plan.removed_rows:,} · Rows to retain: {plan.retained_rows:,}")
     st.caption(f"Affected original files: {_bytes(plan.source_bytes)}. "
                f"Estimated temporary space for surviving data: {_bytes(plan.estimated_temporary_bytes)}. "

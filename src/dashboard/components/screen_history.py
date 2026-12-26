@@ -1,11 +1,13 @@
 """Reopen stored decisions without executing the Python files that produced them."""
 
 from datetime import UTC, datetime, time, timedelta
+from hashlib import sha256
 from time import perf_counter
 
 import polars as pl
 import streamlit as st
 
+from dashboard.components.screen_tickers import named_frame, screen_tickers
 from dashboard.state.market_time import local_stamp
 from research import load_screens
 from research.files import sources_changed
@@ -24,17 +26,36 @@ def backtest_button(screen_id, alpha_file, screen_file, fingerprints, prefix):
 
 
 def _send_to_market(tickers, layer, provider):
+    if not tickers:
+        return
     st.session_state["screen-market-request"] = tickers, layer, provider
     st.session_state["dashboard-page"] = "Market data"
 
 
-def market_button(frame, source, prefix):
-    # Capture the displayed decision even if an active screen refreshes on click.
-    tickers = tuple(frame["ticker"].filter(frame["matched"]))
-    st.button("Send to Market data", key=f"{prefix}-market", disabled=not tickers,
-              on_click=_send_to_market, args=(tickers, source["layer"], source["provider"]),
-              help="Highlight the matching tickers at the top of the Ticker dropdown. "
-                   "Sending again replaces the previous list.")
+@st.fragment
+def selectable_report(display, symbols, source, prefix, decision):
+    """Keep row selection local to the displayed decision, even during an active refresh."""
+    toolbar = st.container(horizontal=True, vertical_alignment="center")
+    selected = ()
+    if symbols:
+        # A row index must never carry over to another filter, revision or universe.
+        revision = sha256(repr((decision, symbols)).encode()).hexdigest()[:20]
+        event = st.dataframe(display, hide_index=True, width="stretch", on_select="rerun",
+                             selection_mode="multi-row", key=f"{prefix}-rows-{revision}")
+        # Streamlit returns original row positions in *visible* order, including
+        # Shift-click ranges and the header checkbox. Keep that order intact.
+        selected = tuple(symbols[i] for i in event.selection.rows if type(i) is int and 0 <= i < len(symbols))
+    else:
+        st.caption("No tickers in this group.")
+    with toolbar:
+        clicked = st.button("Send to Market data", key=f"{prefix}-market", disabled=not selected,
+                            on_click=_send_to_market, args=(selected, source["layer"], source["provider"]),
+                            help="Replace the highlights with the selected tickers in the order shown.")
+        if symbols:
+            st.caption(f"**{len(selected):,} of {len(symbols):,} selected** · Shift-click for a range. "
+                       "The header checkbox selects all. Sorting clears the selection.")
+    if clicked:
+        st.rerun()  # Navigate outside this fragment.
 
 
 def _show_saved(history_id):
@@ -112,13 +133,14 @@ def _download(label, frame, prefix):
                        on_click="ignore")
 
 
-def _manage(research, info, history):
+def _manage(research, info, history, names):
     meta, uid = info["metadata"], info["history_id"]
     with st.expander("Definition and history settings"):
         st.caption(f"{len(meta['tickers']):,} tickers · {meta['research_mode']} · {meta['definition'][:12]}")
         for key, spec in meta["files"].items():
             st.text(f"{key} · v{spec['version']} · {spec['alpha_file']} · {spec['screen_file']}")
-        st.text(", ".join(meta["tickers"]))
+        labels = names.labels(meta["tickers"], info["end"], since=info["start"])
+        st.text(", ".join(labels.get(s, s) for s in meta["tickers"]))
         if meta["pipeline_ids"]:
             st.json(meta["pipeline_ids"])
         if meta["kind"] == "study":
@@ -143,7 +165,7 @@ def _manage(research, info, history):
             st.rerun()
 
 
-def _inspect(history, info, prefix, *, archived=False):
+def _inspect(history, info, prefix, names, *, archived=False):
     from dashboard.pages.screening import _details
 
     uid = info["history_id"]
@@ -179,7 +201,10 @@ def _inspect(history, info, prefix, *, archived=False):
                "The first observation for each ticker is a baseline.")
     st.dataframe(rows, hide_index=True, width="stretch")
     ticker, change = st.columns(2)
-    ticker = ticker.selectbox("History ticker", sorted(events["ticker"].unique()), index=None,
+    symbols = events["ticker"].unique().to_list()
+    labels = names.labels(symbols, rows["closed_at"].max(), since=rows["closed_at"].min())
+    display = labels.get if labels else str
+    ticker = ticker.selectbox("History ticker", sorted(symbols, key=display), index=None, format_func=display,
                               placeholder="All tickers", key=f"{prefix}-ticker-{uid}")
     selected = change.multiselect("Changes", sorted(events["change"].unique()), key=f"{prefix}-changes-{uid}")
     if ticker:
@@ -187,13 +212,15 @@ def _inspect(history, info, prefix, *, archived=False):
         episodes = episodes.filter(pl.col("ticker") == ticker)
     if selected:
         events = events.filter(pl.col("change").is_in(selected))
-    st.dataframe(events, hide_index=True, width="stretch")
+    named_events = names.dated(events)
+    st.dataframe(named_events, hide_index=True, width="stretch")
     with st.container(horizontal=True):
         _download("Export decisions", rows, f"{prefix}-decisions-{uid}")
-        _download("Export events", events, f"{prefix}-events-{uid}")
+        _download("Export events", named_events, f"{prefix}-events-{uid}")
     with st.expander("Qualification periods across the full history"):
-        st.dataframe(episodes, hide_index=True, width="stretch")
-        _download("Export periods", episodes, f"{prefix}-episodes-{uid}")
+        named_periods = names.dated(episodes, through=last)
+        st.dataframe(named_periods, hide_index=True, width="stretch")
+        _download("Export periods", named_periods, f"{prefix}-episodes-{uid}")
 
     st.subheader("Inspect a decision")
     closes = rows["closed_at"].to_list()[::-1]
@@ -202,15 +229,20 @@ def _inspect(history, info, prefix, *, archived=False):
     revision = st.selectbox("Revision", sorted(revisions["revision"], reverse=True), key=f"{prefix}-revision-{uid}")
     result = history.result(screen, closed, revision=revision)
     st.caption(f"Observed through {local_stamp(result.as_of)} · {meta['timeframes'][screen]}")
-    st.dataframe(result.frame, hide_index=True, width="stretch")
     symbols = result.frame["ticker"].to_list()
+    labels = names.labels(symbols, result.closed_at)
+    display = named_frame(result.frame, labels)
+    if archived:
+        st.dataframe(display, hide_index=True, width="stretch")
+    else:
+        selectable_report(display, symbols, meta, prefix, (uid, screen, closed, revision))
     symbol = st.selectbox("Explain saved ticker", symbols, key=f"{prefix}-explain-{uid}-{ticker}",
+                          format_func=labels.get if labels else str,
                           index=symbols.index(ticker) if ticker in symbols else 0)
     _details(track(None, result), symbol)
     if not archived:
         spec = meta["files"][screen]
         with st.container(horizontal=True):
-            market_button(result.frame, meta, prefix)
             backtest_button(screen, spec["alpha_file"], spec["screen_file"], spec["fingerprints"], prefix)
 
 
@@ -236,7 +268,12 @@ def _performance(histories, prefix):
     for history in histories:
         report = history.performance(values, sample=sample, entry=entry, horizon_unit=unit,
                                      group_by=("screen_id", *groups))
-        for output, frame in ((rows, report.rows), (summaries, report.summary)):
+        names = screen_tickers(history.research, history.metadata)
+        labels = {}
+        if "ticker" in groups:
+            labels = names.labels(report.summary["ticker"], report.rows["closed_at"].max(),
+                                  since=report.rows["closed_at"].min())
+        for output, frame in ((rows, names.dated(report.rows)), (summaries, named_frame(report.summary, labels))):
             output.append(frame.with_columns(history=pl.lit(history.history_id[:8])))
     summary = pl.concat(summaries)
     outcomes = pl.concat(rows)
@@ -281,9 +318,10 @@ def history_page(research, view, *, archived=False):
         info = infos[key]
         history = research.load_screen_history(key)
         if view == "History":
+            names = screen_tickers(research, info["metadata"])
             if not archived:
-                _manage(research, info, history)
-            _inspect(history, history.info(), prefix, archived=archived)
+                _manage(research, info, history, names)
+            _inspect(history, history.info(), prefix, names, archived=archived)
         else:
             _performance([history], prefix)
     except Exception as error:

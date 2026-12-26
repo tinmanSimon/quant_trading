@@ -1,0 +1,12 @@
+{
+  "master": "9e763b0c4cd8541ba9addfca5d07898219a8ae10c0a8043d8e56ce86b337481e",
+  "snapshot": "a34c6a5d0ea46c9b67f9b95f230cea60155528cffee1c3c8bb6507a299202c85",
+  "previous": "3b5b4f95bba46562c4b46847945be556f410a6488e1b0314dd881e409eccffee",
+  "protected": 98789,
+  "new_catalog_records": 48528,
+  "provisional_to_history": 56734,
+  "sidecars": 14,
+  "catalog_sha256": "c57f34efde77a50bfbf40d46dc32fb13555db4e2a19d8d6379cc80f87ac31804",
+  "trial_catalog_sha256": "893ba1ebe7fecc40041c1b21e714126c40cf055894207324042137c64460f26c",
+  "files_sha256": "3a120b1715e25d7188059eb0e665c15a9d7d73f3a4c725d6f7f6d3e1b040c80d"
+}

@@ -61,7 +61,7 @@ def viewport_request(value, chart_id):
             return None
     if value["start"] >= value["end"] or not 0 < value["width"] <= 10000:
         return None
-    return value
+    return {name: value[name] for name in ("chart_id", "request_id", "start", "end", "width")}
 
 
 def navigation_request(value, chart_id, total_count):
@@ -130,7 +130,16 @@ def render_series_chart(series, *, chart_id, timeframe, timezone, title="", tren
                         overlay_revision=0, navigation_command=None, follow_id=None):
     key = "market-price-chart-" + chart_id
     state = st.session_state.get(key, {})
-    request = state.get("viewport") if isinstance(state, dict) else getattr(state, "viewport", None)
+    viewport = state.get("viewport") if isinstance(state, dict) else getattr(state, "viewport", None)
+    # Streamlit discards the component's state when switching pages. Keep only
+    # the last requested bounds so the first reply on return covers the saved
+    # browser view, with candles and overlays rebuilt from the current series.
+    request = viewport_request(viewport, chart_id)
+    saved = viewport_request(st.session_state.get("market-chart-viewport"), chart_id)
+    if saved and (not request or request["request_id"] <= saved["request_id"]):
+        request = saved
+    elif request:
+        st.session_state["market-chart-viewport"] = request
     payload = window_payload(series, chart_id=chart_id, timeframe=timeframe, timezone=timezone,
                              title=title, request=request, trends=trends, overlays=overlays,
                              overlay_revision=overlay_revision, navigation_command=navigation_command)

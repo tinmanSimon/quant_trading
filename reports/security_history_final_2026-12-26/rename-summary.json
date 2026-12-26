@@ -1,0 +1,23 @@
+{
+  "all": {
+    "total": 1949,
+    "over_twofold": 222,
+    "with_actions": 224,
+    "with_share_changes": 215,
+    "no_regular_slot": 3
+  },
+  "both_listed": {
+    "total": 1030,
+    "over_twofold": 36,
+    "with_actions": 99,
+    "with_share_changes": 92,
+    "no_regular_slot": 2
+  },
+  "either_OTC": {
+    "total": 919,
+    "over_twofold": 186,
+    "with_actions": 125,
+    "with_share_changes": 123,
+    "no_regular_slot": 1
+  }
+}

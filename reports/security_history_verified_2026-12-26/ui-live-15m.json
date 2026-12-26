@@ -1,0 +1,13 @@
+{
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "permanent_ids": true,
+  "source": "15m",
+  "tf": "15m",
+  "pipeline": "ab3255419d51985f8d627f504868cbd180e4ac471bdb67a53118ee8b84c07fd7",
+  "options": [
+    "15m \u2192 15m \u00b7 ab3255419d51",
+    "15m \u2192 1h \u00b7 551c7af7f4bf",
+    "15m \u2192 4h \u00b7 71eb686bae5a"
+  ],
+  "preview": true
+}

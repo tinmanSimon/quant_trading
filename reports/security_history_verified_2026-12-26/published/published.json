@@ -1,0 +1,28 @@
+{
+  "counts": {
+    "15m": 8084,
+    "1d": 8087
+  },
+  "events": 48804,
+  "evidence": "1c491efd90c78e12434d2c5c79fb9f6b08cad5312bff679c132b382a1ea43139",
+  "inputs_sha256": "8ace636d19ef0f6c0938f99f9a47e39c1a9bd174f880920bef3aa9fb092c94d6",
+  "master": "d671700f172e3a0fa12f4c7b4663db2e80adc25603ec283c2fcc179e131f2b94",
+  "sha256": {
+    "allocation.json": "a898851e9b97603dc23d2ace05101cfc4087a350062b4ffbba7f0aa49d7dd38e",
+    "listing-status.csv": "3c808372169570b2fdf5ddd92acb9c60badd364dd0e95abde45e7dc08f03f6dd",
+    "plan.csv": "364318dff793dd597804c5288c782ee8246a2b0252245f5e6b2d32ce456f7f19",
+    "refetched-bars.csv": "c57f153e11b6ead7385fd97e96c041a49fc5508c048d9504de59919ab05ff3bf",
+    "security-master.csv": "2a33aa45e662df9be9b458a5223cd88088a3608528872033c01e31ed6f98dcd7",
+    "source-windows.csv": "319dee8125ace79d5bd1b14a57ee416d09d38e9d64bb76b371c08095f6b84b49",
+    "vendor-revisions.csv": "0a68e8558872f8f0c599a0cd86c28c8f6f78e293992ec803d26f177caae750eb",
+    "vendor-revisions.json": "1f4d2f434b8db5763292385d0241d1c66cf90e4b40c2cdb9d4d3b00aa2f99c90"
+  },
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "totals": {
+    "bars": 154541742,
+    "daily_days": 6464312,
+    "identical_overlaps": 1326,
+    "invalid_minutes": 17395,
+    "invalid_without_history": 8
+  }
+}

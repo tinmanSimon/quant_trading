@@ -1,0 +1,14 @@
+{
+  "tf": "4h",
+  "files": 8084,
+  "rows": 12275979,
+  "sma2_raw_talib_deviations_over_1ppm": 2183,
+  "sma2_completed_windows": 12267895,
+  "sma2_deviations_over_1ppm": 0,
+  "sma20_raw_talib_deviations_over_1ppm": 1497,
+  "sma20_completed_windows": 12123536,
+  "sma20_deviations_over_1ppm": 0,
+  "sma2_maximum_relative_error": 9.991319521536823e-12,
+  "sma20_maximum_relative_error": 9.236322108814102e-12,
+  "screening_mismatches": 0
+}

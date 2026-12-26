@@ -7,6 +7,7 @@ import json
 
 import streamlit as st
 
+from dashboard.components.security_histories import master_labels, ticker_label, ticker_text
 from dashboard.fetch_progress import FetchProgressDisplay
 from data_pipeline.corporate_actions.cache import MassiveActionCache
 from data_pipeline.corporate_actions.reference_closes import massive_reference_closes
@@ -26,16 +27,11 @@ def action_workers(memory, key):
     return workers
 
 
-def snapshot_controls(label, value, memory, key, bounds, context):
+def _fetch_controls(memory, key, bounds, context, tickers):
     from data_pipeline.corporate_actions.providers import (
-        DatabentoActionProvider, MassiveActionProvider, YahooActionProvider, import_snapshot,
+        DatabentoActionProvider, MassiveActionProvider, YahooActionProvider,
     )
 
-    context = context or {}
-    st.markdown(f"**{label}**")
-    st.caption("Splits and cash dividends are adjusted. Other events are reported. "
-               "The snapshot and reference date are saved in the recipe; processing never refreshes them silently.")
-    tickers = context.get("tickers", [])
     event_provider = memory.widget(st.selectbox, "Corporate-action provider",
                                    options=list(_PROVIDERS), key=key + "-provider")
     first, last = context.get("action_bounds") or bounds or (date.today(), date.today())
@@ -61,9 +57,10 @@ def snapshot_controls(label, value, memory, key, bounds, context):
                    "Other-event coverage and historical ticker identity are not verified by Yahoo.")
     else:
         st.caption("Databento requires subscriptions for Security Master, Corporate Actions and Adjustment Factors.")
-    fetch = st.button("Fetch corporate actions from " + source, key=key + "-fetch", disabled=not tickers)
+    can_fetch = bool(tickers) and not context.get("local_names")
+    fetch = st.button("Fetch corporate actions from " + source, key=key + "-fetch", disabled=not can_fetch)
     if source == "Massive":
-        refresh = st.button("Refresh Massive actions", key=key + "-refresh", disabled=not tickers)
+        refresh = st.button("Refresh Massive actions", key=key + "-refresh", disabled=not can_fetch)
     if fetch or refresh:
         try:
             provider = context.get("provider", "")
@@ -86,6 +83,31 @@ def snapshot_controls(label, value, memory, key, bounds, context):
             memory.values["widgets"][key] = json.dumps(snapshot.to_dict(), indent=2)
         except Exception as error:
             st.error(f"Corporate-action fetch failed: {error}")
+    return source
+
+
+def _display_actions(rows, labels):
+    """Keep the original snapshot keys intact for processing and reimport."""
+    if not labels:
+        return rows
+    return [{key: ticker_text(value, labels) if isinstance(value, str) and "SID_" in value else value
+             for key, value in row.items() if key != "security_id"} for row in rows]
+
+
+def snapshot_controls(label, value, memory, key, bounds, context):
+    from data_pipeline.corporate_actions.providers import import_snapshot
+
+    context = context or {}
+    st.markdown(f"**{label}**")
+    tickers = context.get("tickers", [])
+    if context.get("security_master"):
+        source = None
+        st.caption("This history uses a saved snapshot for all ticker changes. Share conversions adjust prices "
+                   "and volume. Cash and priced distributions adjust prices only. Other events appear in the report.")
+    else:
+        st.caption("The recipe keeps the snapshot and reference date. Processing adjusts splits and cash dividends "
+                   "and reports other events. It only refreshes the snapshot on request.")
+        source = _fetch_controls(memory, key, bounds, context, tickers)
     uploaded = st.file_uploader("Import verified corporate-action snapshot", type=["json"], key=key + "-upload")
     if st.button("Use imported snapshot", key=key + "-import", disabled=uploaded is None):
         try:
@@ -98,7 +120,9 @@ def snapshot_controls(label, value, memory, key, bounds, context):
         text = json.dumps(value or {}, indent=2)
     # Don't round-trip many megabytes of editable JSON on every widget
     # interaction. Existing snapshots remain editable on explicit request.
-    if len(text) <= 500_000 or st.checkbox("Edit large corporate-action snapshot", key=key + "-edit"):
+    if "SID_" not in text and (
+        len(text) <= 500_000 or st.checkbox("Edit large corporate-action snapshot", key=key + "-edit")
+    ):
         text = memory.widget(st.text_area, "Corporate-action snapshot (JSON)",
                              value=text, key=key, height=220)
     else:
@@ -110,7 +134,17 @@ def snapshot_controls(label, value, memory, key, bounds, context):
         raise ValueError(f"Load a valid corporate-action snapshot: {error}") from error
     st.caption(f"Source: {snapshot.source} · Reference date: {snapshot.reference_date} · "
                f"Snapshot: {snapshot.checksum[:12]}")
-    if (source == "Massive" and snapshot.source == "massive"
+    labels = {}
+    if snapshot.security_master:
+        st.caption(f"Ticker history · security master {snapshot.security_master[:12]}")
+        master = context.get("master")
+        if master and master.checksum == snapshot.security_master:
+            labels = master_labels(master, (item.symbol for item in snapshot.coverage))
+        else:
+            labels = {item.symbol: ticker_label(item.symbol) for item in snapshot.coverage}
+    if tickers and snapshot.security_master != context.get("security_master"):
+        raise ValueError("This snapshot uses a different security history. Load the snapshot for the selected inputs.")
+    if (source == "Massive" and snapshot.source == "massive" and not snapshot.security_master
             and any(item.status == "complete" for item in snapshot.coverage)):
         if st.button("Reuse this snapshot for other bar sizes", key=key + "-seed",
                      help="For trusted older snapshots only. New fetches already save completed tickers "
@@ -123,25 +157,25 @@ def snapshot_controls(label, value, memory, key, bounds, context):
     missing = set(tickers).difference(item.symbol for item in snapshot.coverage)
     if missing:
         st.warning(f"The current snapshot is missing {len(missing):,} of {len(tickers):,} selected tickers. "
-                   "Fetch corporate actions again or import a snapshot covering the selection.")
+                   "Choose or import a snapshot covering the selection.")
     data = snapshot.to_dict()
-    st.dataframe(data["coverage"], hide_index=True)
+    st.dataframe(_display_actions(data["coverage"], labels), hide_index=True)
     failures = [item for item in snapshot.coverage if item.status != "complete"]
     if len(failures) > 10:
         st.warning(f"{len(failures):,} tickers have incomplete coverage. See the coverage table for details.")
     else:
         for coverage in failures:
-            st.warning(f"{coverage.symbol}: {coverage.details}")
+            st.warning(f"{ticker_label(coverage.symbol, labels)}: {ticker_text(coverage.details, labels)}")
     if snapshot.events and (len(snapshot.events) <= 1_000 or st.checkbox(
             f"Show all {len(snapshot.events):,} corporate actions", key=key + "-show-events")):
-        st.dataframe(data["events"], hide_index=True)
+        st.dataframe(_display_actions(data["events"], labels), hide_index=True)
     return data
 
 
-def render_other_events(rows, *, key):
+def render_other_events(rows, *, key, labels=None):
     st.subheader("Other corporate actions")
     st.caption("These events are reported without automatic adjustment. Coverage is shown for every requested ticker.")
-    st.dataframe(rows, hide_index=True)
+    st.dataframe(_display_actions(rows, labels), hide_index=True)
     stream = StringIO()
     fields = list(dict.fromkeys(field for row in rows for field in row))
     if fields:

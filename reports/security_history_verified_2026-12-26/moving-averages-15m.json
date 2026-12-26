@@ -1,0 +1,19 @@
+{
+  "timeframe": "15m",
+  "ticker_changes": 1969,
+  "security_ids": 1509,
+  "status": {
+    "paired": 1969
+  },
+  "stream_batch_differences": 0,
+  "sma_2": {
+    "measured": 1969,
+    "over_1ppm": 0,
+    "max_relative_error": 1.1551648526619829e-11
+  },
+  "sma_20": {
+    "measured": 1953,
+    "over_1ppm": 0,
+    "max_relative_error": 1.5860535107492524e-11
+  }
+}

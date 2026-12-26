@@ -1,0 +1,18 @@
+{
+  "1d": {
+    "securities": 8087,
+    "bars": 6464312,
+    "adjusted": 3304919,
+    "suspensions": 0,
+    "max_relative_error": 1.5664092580664768e-15
+  },
+  "15m": {
+    "securities": 8084,
+    "bars": 154541741,
+    "adjusted": 79624909,
+    "suspensions": 1,
+    "max_relative_error": 1.5969597932415323e-15
+  },
+  "discrepancies": 0,
+  "net_events": 48701
+}

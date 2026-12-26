@@ -1,0 +1,58 @@
+{
+  "snapshot": "a34c6a5d0ea46c9b67f9b95f230cea60155528cffee1c3c8bb6507a299202c85",
+  "pipeline": "97eaf6c286b6532d5c1687dffd8ea37d108f2f858f110cf40109cb62ffd97a6e",
+  "names": [
+    "AACI_2025",
+    "XRPN"
+  ],
+  "positions": [
+    {
+      "record_id": 1,
+      "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+      "direction": "long",
+      "signal_index": 1,
+      "signal_timestamp": "2025-10-23 00:00:00+00:00",
+      "entry_index": 2,
+      "entry_timestamp": "2025-10-24 13:30:00+00:00",
+      "entry_bar_timestamp": "2025-10-24 00:00:00+00:00",
+      "quantity": 38.83495145,
+      "entry_open": 10.3,
+      "entry_open_exact": "10.3",
+      "entry_price": 10.3,
+      "entry_price_exact": "10.30",
+      "stop_price": null,
+      "stop_price_exact": null,
+      "win_price": null,
+      "win_price_exact": null,
+      "entry_budget": 400.0,
+      "entry_budget_exact": "400.0",
+      "entry_fees": 0.0,
+      "entry_fees_exact": "0E-8",
+      "reserved_margin": 0.0,
+      "reserved_margin_exact": "0",
+      "short_proceeds": 0.0,
+      "short_proceeds_exact": "0",
+      "last_price": 10.26,
+      "last_price_exact": "10.26",
+      "market_value": 398.446601877,
+      "market_value_exact": "398.4466018770",
+      "unrealized_pnl": -1.553398058,
+      "unrealized_pnl_exact": "-1.5533980580",
+      "quantity_exact": "38.83495145"
+    }
+  ],
+  "history": [
+    {
+      "ticker": "AACI",
+      "market": "stocks",
+      "start": "2025-10-24",
+      "end": "2025-10-29"
+    },
+    {
+      "ticker": "XRPN",
+      "market": "stocks",
+      "start": "2025-10-30",
+      "end": "2025-11-05"
+    }
+  ]
+}

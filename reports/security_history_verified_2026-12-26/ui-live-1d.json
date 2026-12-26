@@ -1,0 +1,12 @@
+{
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "permanent_ids": true,
+  "source": "1d",
+  "tf": "1d",
+  "pipeline": "2e801677a15243bfe7a1fe9842a3530f9d2e764c03a3f969c0a06973878bc203",
+  "options": [
+    "1d \u2192 1d \u00b7 2e801677a152"
+  ],
+  "preview": true,
+  "bulk": "2,844 securities from 2,940 unique names \u00b7 2,844 active raw batches \u00b7 massive \u00b7 1d"
+}

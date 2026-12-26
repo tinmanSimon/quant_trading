@@ -510,6 +510,18 @@ class LocalDataStore:
             ).fetchall()
             return [DatasetRef(*row) for row in rows]
 
+    def massive_adjustments(self, pipeline_id: str) -> tuple[str, ...]:
+        """Read the identity contract without expanding every large adjustment recipe."""
+        with self._session(create=False) as connection:
+            if connection is None:
+                return ()
+            rows = connection.execute(
+                "SELECT DISTINCT coalesce(json_extract_string(metadata_json, '$.adjustment_json'), '') "
+                "FROM datasets WHERE active AND provider='massive' AND layer='processed' AND pipeline_id=?",
+                [pipeline_id],
+            ).fetchall()
+        return tuple(row[0] for row in rows)
+
     def list_datasets(self, query: DataQuery | None = None) -> list[StoredDataset]:
         """Without a query, list active datasets in both layers."""
         selection = getattr(self._read_sessions, "selection", None)

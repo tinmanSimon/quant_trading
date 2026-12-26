@@ -1,0 +1,202 @@
+[
+  {
+    "company": "Megan Holdings Limited",
+    "ref": "34-107167",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2026/34-107167.pdf",
+    "ticker": "MGN",
+    "start": "December 14, 2026 8:00 PM",
+    "through": "December 28, 2026 7:59 PM"
+  },
+  {
+    "company": "TJGC Group Limited",
+    "ref": "34-106668",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2026/34-106668.pdf",
+    "ticker": "TJGC",
+    "start": "October 15, 2026 4:00 AM",
+    "through": "October 28, 2026 11:59 PM"
+  },
+  {
+    "company": "Happy City Holdings Limited",
+    "ref": "34-105675",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2026/34-105675.pdf",
+    "ticker": "HCHL",
+    "start": "June 12, 2026 4:00 AM",
+    "through": "June 26, 2026 11:59 PM"
+  },
+  {
+    "company": "TechCreate Group Ltd.",
+    "ref": "34-104763",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2026/34-104763.pdf",
+    "ticker": "TCGL",
+    "start": "February 2, 2026 4:00 AM",
+    "through": "February 2, 2026 11:59 PM"
+  },
+  {
+    "company": "JM Group Limited",
+    "ref": "34-104613",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2026/34-104613.pdf",
+    "ticker": "JMG",
+    "start": "January 15, 2026 4:00 AM",
+    "through": "January 29, 2026 11:59 PM"
+  },
+  {
+    "company": "Magnitude International Ltd",
+    "ref": "34-104317",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104317.pdf",
+    "ticker": "MAGH",
+    "start": "December 5, 2025 4:00 AM",
+    "through": "December 18, 2025 11:59 PM"
+  },
+  {
+    "company": "MaxsMaking Inc.",
+    "ref": "34-104180",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104180.pdf",
+    "ticker": "MAMK",
+    "start": "November 17, 2025 4:00 AM",
+    "through": "December 1, 2025 11:59 PM"
+  },
+  {
+    "company": "Charming Medical Limited",
+    "ref": "34-104176",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104176.pdf",
+    "ticker": "MCTA",
+    "start": "November 12, 2025 4:00 AM",
+    "through": "November 25, 2025 11:59 PM"
+  },
+  {
+    "company": "Robot Consulting Co., Ltd.",
+    "ref": "34-104169",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104169.pdf",
+    "ticker": "LAWR",
+    "start": "October 23, 2025 4:00 AM",
+    "through": "November 5, 2025 11:59 PM"
+  },
+  {
+    "company": "Premium Catering (Holdings) Limited",
+    "ref": "34-104168",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104168.pdf",
+    "ticker": "PC",
+    "start": "October 17, 2025 4:00 AM",
+    "through": "October 30, 2025 11:59 PM"
+  },
+  {
+    "company": "NusaTrip Incorporated",
+    "ref": "34-104167",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104167.pdf",
+    "ticker": "NUTR",
+    "start": "October 9, 2025 4:00 AM",
+    "through": "October 22, 2025 11:59 PM"
+  },
+  {
+    "company": "Empro Group Inc.",
+    "ref": "34-104166",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104166.pdf",
+    "ticker": "EMPG",
+    "start": "October 9, 2025 4:00 AM",
+    "through": "October 22, 2025 11:59 PM"
+  },
+  {
+    "company": "Pitanium Limited",
+    "ref": "34-104165",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104165.pdf",
+    "ticker": "PTNM",
+    "start": "October 6, 2025 4:00 AM",
+    "through": "October 17, 2025 11:59 PM"
+  },
+  {
+    "company": "Platinum Analytics Cayman Limited",
+    "ref": "34-104164",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104164.pdf",
+    "ticker": "PLTS",
+    "start": "October 6, 2025 4:00 AM",
+    "through": "October 17, 2025 11:59 PM"
+  },
+  {
+    "company": "Etoiles Capital Group Co., Ltd",
+    "ref": "34-104163",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104163.pdf",
+    "ticker": "EFTY",
+    "start": "October 6, 2025 4:00 AM",
+    "through": "October 17, 2025 11:59 PM"
+  },
+  {
+    "company": "QMMM Holdings Limited",
+    "ref": "34-104113",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104113.pdf",
+    "ticker": "QMMM",
+    "start": "September 29, 2025 4:00 AM",
+    "through": "October 10, 2025 11:59 PM"
+  },
+  {
+    "company": "Smart Digital Group Limited",
+    "ref": "34-104112",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2025/34-104112.pdf",
+    "ticker": "SDM",
+    "start": "September 29, 2025 4:00 AM",
+    "through": "October 10, 2025 11:59 PM"
+  },
+  {
+    "company": "Chanson International Holding",
+    "ref": "34-101272",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2024/34-101272.pdf",
+    "ticker": "CHSN",
+    "start": "October 8, 2024 4:00 am",
+    "through": "October 21, 2024 11:59 pm"
+  },
+  {
+    "company": "BAIYU Holdings, Inc.",
+    "ref": "34-100956",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2024/34-100956.pdf",
+    "ticker": "BYU",
+    "start": "September 6, 2024 9:30 am",
+    "through": "September 19, 2024 11:59 pm"
+  },
+  {
+    "company": "Agri-Fintech Holdings, Inc.",
+    "ref": "34-98921",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2023/34-98921.pdf",
+    "ticker": "TMNA",
+    "start": "November 14, 2023 4:00 am",
+    "through": "November 28, 2023 11:59 pm"
+  },
+  {
+    "company": "Tingo Group, Inc.",
+    "ref": "34-98920",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2023/34-98920.pdf",
+    "ticker": "TIO",
+    "start": "November 14, 2023 4:00 am",
+    "through": "November 28, 2023 11:59 pm"
+  },
+  {
+    "company": "Green Automotive Company",
+    "ref": "34-98519",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2023/34-98519.pdf",
+    "ticker": "GACR",
+    "start": "September 27, 2023 9:30 am",
+    "through": "October 10, 2023 11:59 pm"
+  },
+  {
+    "company": "TOP Financial Group Limited",
+    "ref": "34-97493",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2023/34-97493.pdf",
+    "ticker": "TOP",
+    "start": "May 12, 2023 9:30 am",
+    "through": "May 25, 2023 11:59 pm"
+  },
+  {
+    "company": "Viabuilt Ventures, Inc.,",
+    "ref": "34-95397",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2022/34-95397.pdf",
+    "ticker": "CIK0001575975",
+    "start": "August 1, 2022 9:30 am",
+    "through": "August 12, 2022 11:59 pm"
+  },
+  {
+    "company": "Digatrade Financial Corporation",
+    "ref": "34-95156",
+    "link": "https://www.sec.gov/files/litigation/suspensions/2022/34-95156.pdf",
+    "ticker": "DIGAF",
+    "start": "June 27, 2022 9:30 am",
+    "through": "July 11, 2022 11:59 pm"
+  }
+]

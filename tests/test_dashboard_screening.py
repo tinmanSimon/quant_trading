@@ -41,6 +41,14 @@ def _run(app):
     return app.session_state["screen-result"][-1]
 
 
+def _select_rows(app, prefix, *rows):
+    # AppTest has no interactive dataframe API. Supply the original indices
+    # in the same display order as a browser selection.
+    key, = (k for k in app.session_state.filtered_state if k.startswith(f"{prefix}-rows-"))
+    app.session_state[key] = {"selection": {"rows": list(rows), "columns": [], "cells": []}}
+    return _check(app.run())
+
+
 def test_latest_explicit_cutoff_and_changed_screen(definition):
     app = _choose(_check(AppTest.from_string(_APP, default_timeout=20).run()))
     assert _run(app).frame.select("ticker", "close_1d").rows() == [("ABC", 105.), ("XYZ", 305.)]
@@ -58,6 +66,9 @@ def test_latest_explicit_cutoff_and_changed_screen(definition):
     assert result.as_of == datetime(2024, 1, 4, 21, tzinfo=UTC)
     assert result.frame.select("ticker", "matched").rows() == [("ABC", False), ("XYZ", True)]
     assert [df.value["ticker"].tolist() for df in app.dataframe] == [["XYZ"], ["ABC"]]
+    _select_rows(app, "screen-manual-nonmatches", 0)
+    assert not app.button(key="screen-manual-nonmatches-market").disabled
+    assert app.button(key="screen-manual-market").disabled
     definition.write_text(definition.read_text().replace("> 102", "> 500"))
     _check(app.button(key="screen-reload-files").click().run())
     assert any("previous screen" in text.value for text in app.warning)
@@ -83,15 +94,21 @@ def test_send_filtered_matches_replaces_highlights_and_preserves_selection_on_cl
     _run(app)
     _check(app.checkbox(key="screen-custom-cutoff").uncheck().run())
     _run(app)
+    assert app.button(key="screen-manual-market").disabled
+    _select_rows(app, "screen-manual", 1, 0)
     _check(app.button(key="screen-manual-market").click().run())
     assert app.sidebar.radio(key="dashboard-page").value == "Market data"
     assert app.radio(key="browse-layer").value == "raw"
     assert app.selectbox(key="browse-provider").value == "yahoo"
-    assert app.session_state["screen-market-tickers"] == ("ABC", "XYZ")
-    assert app.selectbox(key="browse-symbol").options == ["ABC", "XYZ"]
+    assert app.session_state["screen-market-tickers"] == ("XYZ", "ABC")
+    assert app.selectbox(key="browse-symbol").options == ["XYZ", "ABC"]
+    assert app.selectbox(key="browse-symbol").value == "XYZ"
 
     page(app, "Screening")
+    _select_rows(app, "screen-manual", 0)
     _check(app.selectbox(key="screen-manual-change-daily").set_value("still_matched").run())
+    assert app.button(key="screen-manual-market").disabled
+    _select_rows(app, "screen-manual", 0)
     _check(app.button(key="screen-manual-market").click().run())
     assert app.session_state["screen-market-tickers"] == ("XYZ",)
     assert app.selectbox(key="browse-symbol").options == ["XYZ", "ABC"]
@@ -220,6 +237,7 @@ def test_active_set_follows_committed_clock_and_explains_changes(definition):
     _check(app.selectbox(key="screen-active-inspect").set_value("longer").run())
     assert app.button(key="screen-active-market").disabled
     _check(app.selectbox(key="screen-active-inspect").set_value("daily").run())
+    _select_rows(app, "screen-active", 0)
     _check(app.button(key="screen-active-market").click().run())
     assert app.selectbox(key="browse-symbol").options == ["ABC"]
     assert app.button(key="browse-clear-highlights")

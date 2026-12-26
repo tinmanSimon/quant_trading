@@ -1,0 +1,235 @@
+{
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "security_id": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+  "feeds": {
+    "1d": {
+      "engine": "native",
+      "pipeline": "2e801677a15243bfe7a1fe9842a3530f9d2e764c03a3f969c0a06973878bc203",
+      "trades": [
+        {
+          "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+          "ticker": "AACI",
+          "decision_timestamp": "2025-10-24 20:00:00+00:00",
+          "timestamp": "2025-10-27 13:30:00+00:00",
+          "price": 10.31
+        }
+      ],
+      "positions": [
+        {
+          "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+          "quantity": 969,
+          "entry_price": 10.31,
+          "last_price": 10.26,
+          "market_value": 9941.94
+        }
+      ],
+      "periods": {
+        "SID_A15592AF673F4B2090C177D3ACBDABE1": [
+          {
+            "ticker": "AACI",
+            "market": "stocks",
+            "start": "2025-10-27",
+            "end": "2025-10-29"
+          },
+          {
+            "ticker": "XRPN",
+            "market": "stocks",
+            "start": "2025-10-30",
+            "end": "2025-11-05"
+          }
+        ]
+      }
+    },
+    "15m": {
+      "engine": "native",
+      "pipeline": "ab3255419d51985f8d627f504868cbd180e4ac471bdb67a53118ee8b84c07fd7",
+      "trades": [
+        {
+          "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+          "ticker": "AACI",
+          "decision_timestamp": "2025-10-27 13:45:00+00:00",
+          "timestamp": "2025-10-27 13:45:00+00:00",
+          "price": 10.27
+        }
+      ],
+      "positions": [
+        {
+          "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+          "quantity": 973,
+          "entry_price": 10.27,
+          "last_price": 10.26,
+          "market_value": 9982.98
+        }
+      ],
+      "periods": {
+        "SID_A15592AF673F4B2090C177D3ACBDABE1": [
+          {
+            "ticker": "AACI",
+            "market": "stocks",
+            "start": "2025-10-27",
+            "end": "2025-10-29"
+          },
+          {
+            "ticker": "XRPN",
+            "market": "stocks",
+            "start": "2025-10-30",
+            "end": "2025-11-05"
+          }
+        ]
+      }
+    },
+    "1h": {
+      "engine": "native",
+      "pipeline": "551c7af7f4bf6994eeb7a6c1717593efb41b4653c04f486f0968611aad860f82",
+      "trades": [
+        {
+          "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+          "ticker": "AACI",
+          "decision_timestamp": "2025-10-27 14:30:00+00:00",
+          "timestamp": "2025-10-27 14:30:00+00:00",
+          "price": 10.3
+        }
+      ],
+      "positions": [
+        {
+          "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+          "quantity": 970,
+          "entry_price": 10.3,
+          "last_price": 10.26,
+          "market_value": 9952.2
+        }
+      ],
+      "periods": {
+        "SID_A15592AF673F4B2090C177D3ACBDABE1": [
+          {
+            "ticker": "AACI",
+            "market": "stocks",
+            "start": "2025-10-27",
+            "end": "2025-10-29"
+          },
+          {
+            "ticker": "XRPN",
+            "market": "stocks",
+            "start": "2025-10-30",
+            "end": "2025-11-05"
+          }
+        ]
+      }
+    },
+    "4h": {
+      "engine": "native",
+      "pipeline": "71eb686bae5aabeaf80d4d131f09ddc8bc437cd24e58310df723ef251676e70d",
+      "trades": [
+        {
+          "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+          "ticker": "AACI",
+          "decision_timestamp": "2025-10-27 17:30:00+00:00",
+          "timestamp": "2025-10-27 17:30:00+00:00",
+          "price": 10.2956
+        }
+      ],
+      "positions": [
+        {
+          "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+          "quantity": 971,
+          "entry_price": 10.2956,
+          "last_price": 10.26,
+          "market_value": 9962.46
+        }
+      ],
+      "periods": {
+        "SID_A15592AF673F4B2090C177D3ACBDABE1": [
+          {
+            "ticker": "AACI",
+            "market": "stocks",
+            "start": "2025-10-27",
+            "end": "2025-10-29"
+          },
+          {
+            "ticker": "XRPN",
+            "market": "stocks",
+            "start": "2025-10-30",
+            "end": "2025-11-05"
+          }
+        ]
+      }
+    }
+  },
+  "daily_python_equals_native": true,
+  "separate_issues": {
+    "engine": "native",
+    "pipeline": "2e801677a15243bfe7a1fe9842a3530f9d2e764c03a3f969c0a06973878bc203",
+    "trades": [
+      {
+        "symbol": "SID_19BCF8E8785E40F5AE2E980BC6E8F5ED",
+        "ticker": "AACI",
+        "decision_timestamp": "2026-03-27 20:00:00+00:00",
+        "timestamp": "2026-03-30 13:30:00+00:00",
+        "price": 9.83
+      },
+      {
+        "symbol": "SID_74A3AD744EA64485BA0D0809BB4EDB2B",
+        "ticker": "RZLV",
+        "decision_timestamp": "2026-03-27 20:00:00+00:00",
+        "timestamp": "2026-03-30 13:30:00+00:00",
+        "price": 2.86
+      },
+      {
+        "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+        "ticker": "XRPN",
+        "decision_timestamp": "2026-03-27 20:00:00+00:00",
+        "timestamp": "2026-03-30 13:30:00+00:00",
+        "price": 10.3
+      }
+    ],
+    "positions": [
+      {
+        "symbol": "SID_19BCF8E8785E40F5AE2E980BC6E8F5ED",
+        "quantity": 339,
+        "entry_price": 9.83,
+        "last_price": 9.86,
+        "market_value": 3342.54
+      },
+      {
+        "symbol": "SID_74A3AD744EA64485BA0D0809BB4EDB2B",
+        "quantity": 1165,
+        "entry_price": 2.86,
+        "last_price": 3.11,
+        "market_value": 3623.15
+      },
+      {
+        "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+        "quantity": 323,
+        "entry_price": 10.3,
+        "last_price": 10.3,
+        "market_value": 3326.9
+      }
+    ],
+    "periods": {
+      "SID_74A3AD744EA64485BA0D0809BB4EDB2B": [
+        {
+          "ticker": "RZLV",
+          "market": "stocks",
+          "start": "2026-03-30",
+          "end": "2026-04-02"
+        }
+      ],
+      "SID_A15592AF673F4B2090C177D3ACBDABE1": [
+        {
+          "ticker": "XRPN",
+          "market": "stocks",
+          "start": "2026-03-30",
+          "end": "2026-04-02"
+        }
+      ],
+      "SID_19BCF8E8785E40F5AE2E980BC6E8F5ED": [
+        {
+          "ticker": "AACI",
+          "market": "stocks",
+          "start": "2026-03-30",
+          "end": "2026-04-02"
+        }
+      ]
+    }
+  }
+}

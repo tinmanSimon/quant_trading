@@ -7,11 +7,16 @@ from tempfile import TemporaryDirectory
 import streamlit as st
 
 from data_pipeline import DataQuery
+from data_pipeline.exceptions import DataPipelineError
+from dashboard.components.security_histories import (
+    catalog_labels, master_labels, raw_universe, selected_master, ticker_label, ticker_text,
+)
 from dashboard.batch_analysis.state import BatchJob, analysis_memory, job_key
 from dashboard.components.analysis_selection import select_analyses
 from dashboard.components.source_controls import _date_fields, _provider_choice, _tickers
 from dashboard.pages.processing import pipeline_label
 from dashboard.state.simulation import refresh_if_changed
+from research.errors import ResearchError
 from research.analysis.batch import BatchRequest, BatchRunner, BatchStore
 from research.analysis.batch.models import default_strict_validation
 from research.analysis.scripting.discovery import load_registry
@@ -49,19 +54,38 @@ def _source_selection(research, memory):
                                     options=sorted({item.pipeline_id for item in items}), key="batch-pipeline",
                                     format_func=lambda value: pipeline_label(research, value, items))
         items = [item for item in items if item.pipeline_id == pipeline_id]
-    symbols = sorted({item.request.symbol for item in items})
+    if not simulation and layer == "raw" and provider == "massive":
+        items = raw_universe(memory, items, key="batch-permanent-ids")
+    symbols = {item.request.symbol for item in items}
+    try:
+        master = selected_master(research, items) if not simulation and provider == "massive" else None
+        labels = master_labels(master, symbols, dated=True) if master else catalog_labels(research, items)
+    except (DataPipelineError, ResearchError) as error:
+        st.error(ticker_text(error))
+        return None
+
+    def display(symbol):
+        return ticker_label(symbol, labels)
+
+    symbols = sorted(symbols, key=display)
     all_symbols = memory.widget(st.checkbox, "Select all available tickers", key="batch-all-tickers")
     selected = memory.widget(st.multiselect, "Tickers", options=symbols, key="batch-tickers",
-                             disabled=all_symbols)
+                             format_func=display, disabled=all_symbols)
     pasted = "" if simulation else memory.widget(
         st.text_area, "Additional tickers", key="batch-extra-tickers",
         placeholder="AAPL, MSFT, NVDA", help="Separate symbols with commas, spaces, or newlines.")
     tickers = list(dict.fromkeys((symbols if all_symbols else selected) + _tickers(pasted, provider)))
-    st.caption(f"{len(tickers):,} tickers selected. Missing local data is reported per ticker.")
     first = min(item.first_timestamp for item in items).date()
     last = None if simulation else (max(item.last_timestamp for item in items) + timedelta(days=1)).date()
     start, end = _date_fields("batch", first=first, last=last, memory=memory,
                               cutoff=simulation.now if simulation else None)
+    if master and tickers and start < end:
+        try:
+            tickers = list(master.resolve(tickers, start=start.date(), end=(end - timedelta(microseconds=1)).date()))
+        except DataPipelineError as error:
+            st.error(ticker_text(str(error), labels))
+            return None
+    st.caption(f"{len(tickers):,} tickers selected. Missing local data is reported per ticker.")
     workers = memory.widget(st.number_input, "Concurrent tickers", min_value=1, max_value=8,
                             value=1, step=1, key="batch-workers",
                             help="Each worker loads one ticker. Start with one; more workers use more memory.")
@@ -92,7 +116,7 @@ def _source_selection(research, memory):
                 as_of=simulation.now if simulation else None)
 
 
-def _saved_results(store, memory, job):
+def _saved_results(store, memory, job, pipeline):
     from dashboard.batch_analysis.results import render_run_results
 
     refresh_if_changed()
@@ -101,7 +125,7 @@ def _saved_results(store, memory, job):
         # End polling and re-enable Run after a background worker completes.
         st.rerun()
     if job and job.error:
-        st.error(f"The batch worker stopped: {job.error}. Completed ticker results remain available in this session.")
+        st.error(f"The batch worker stopped: {ticker_text(job.error)}. Completed ticker results remain available in this session.")
     if job and job.running:
         st.caption("The batch is running in the background. You can inspect completed results below.")
         if st.button("Stop after current tickers", key="batch-stop", disabled=job.cancel.is_set()):
@@ -129,7 +153,7 @@ def _saved_results(store, memory, job):
                 memory.save()
                 st.rerun()
         render_run_results(job.runner.store, job.runner.store.load_manifest(job.run_id), memory,
-                           active=job.running)
+                           active=job.running, pipeline=pipeline)
     # Do not render a second, potentially large historical run on every poll.
     if job and job.running:
         return
@@ -166,7 +190,7 @@ def _saved_results(store, memory, job):
             memory.save()
             st.rerun()
     render_run_results(store, lookup[run_id], memory,
-                       active=bool(job and job.running and job.run_id == run_id))
+                       active=bool(job and job.running and job.run_id == run_id), pipeline=pipeline)
 
 
 @st.fragment
@@ -214,7 +238,7 @@ def _analysis_page(research):
     _new_analysis_run(research, memory)
     job = st.session_state.get(job_key(memory))
     try:
-        st.fragment(run_every=1 if job and job.running else None)(_saved_results)(store, memory, job)
+        st.fragment(run_every=1 if job and job.running else None)(_saved_results)(store, memory, job, research.pipeline)
     finally:
         memory.save()
         if memory.warning:

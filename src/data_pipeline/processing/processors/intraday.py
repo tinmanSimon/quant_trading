@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from functools import cached_property
 from typing import ClassVar
 import warnings
 
@@ -94,13 +95,18 @@ class ResampleIntraday(BaseProcessor):
                 yield start, end
                 start = end
 
-    def _schedule(self):
+    @cached_property
+    def _schedule_table(self):
+        # A batch uses the same immutable session boundaries for each symbol.
         intervals = tuple(self._intervals())
         return pl.DataFrame({
             "_start": [start for start, _ in intervals],
             "_end": [end for _, end in intervals],
             "expected_minutes": [int((end - start) / timedelta(minutes=1)) for start, end in intervals],
         }).with_columns(pl.col("_start", "_end").cast(pl.Datetime("ms", "UTC")))
+
+    def _schedule(self):
+        return self._schedule_table.clone()
 
     def _assigned(self, frame):
         schedule = self._schedule()

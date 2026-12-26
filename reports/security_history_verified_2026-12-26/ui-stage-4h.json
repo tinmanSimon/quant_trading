@@ -1,0 +1,14 @@
+{
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "permanent_ids": true,
+  "source": "15m",
+  "tf": "4h",
+  "pipeline": "71eb686bae5aabeaf80d4d131f09ddc8bc437cd24e58310df723ef251676e70d",
+  "options": [
+    "15m \u2192 15m \u00b7 ab3255419d51",
+    "15m \u2192 1h \u00b7 551c7af7f4bf",
+    "15m \u2192 4h \u00b7 71eb686bae5a"
+  ],
+  "preview": true,
+  "bulk": "2,843 securities from 2,940 unique names \u00b7 2,843 active raw batches \u00b7 massive \u00b7 15m"
+}

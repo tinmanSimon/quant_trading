@@ -9,13 +9,17 @@ in hover text. Session-date labels never undergo timezone conversion.
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from html import escape
 from zoneinfo import ZoneInfo
 
 import polars as pl
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+
+from data_pipeline.security_history import session_start
+from data_pipeline.security_master import is_security_id
+from dashboard.components.security_histories import ticker_text
 
 from .overlays import overlay_panels, overlay_traces, window_overlays
 
@@ -49,6 +53,23 @@ def display_timestamps(
         labels.append(label)
         previous = (instant, label)
     return labels
+
+
+def dated_bar_symbols(frame: pl.DataFrame, *, timeframe: str, periods=()) -> pl.DataFrame:
+    """Label one security's displayed or exported bars by their original trading session."""
+    if frame.is_empty() or "symbol" not in frame.columns or not is_security_id(frame["symbol"][0]):
+        return frame
+    # Derived intervals use the same session boundaries as the source histories.
+    # This includes the overnight open, independent of the display timezone.
+    source = "1d" if timeframe.endswith(("d", "wk", "mo")) else "15m"
+    stamp = pl.col("timestamp")
+    label = pl.lit("Unknown ticker")
+    for start, end, ticker in periods:
+        inside = stamp >= session_start(start, source)
+        if end < date.max:
+            inside &= stamp < session_start(end + timedelta(days=1), source)
+        label = pl.when(inside).then(pl.lit(ticker)).otherwise(label)
+    return frame.with_columns(label.alias("symbol"))
 
 
 def bar_table(frame: pl.DataFrame, *, timeframe: str, timezone: str) -> pl.DataFrame:
@@ -117,7 +138,7 @@ def price_chart(
         )
     date_labels = timeframe.endswith(("d", "wk", "mo"))
     figure.update_layout(
-        title=title, height=650, margin={"l": 85, "r": 25, "t": 70, "b": 20},
+        title=ticker_text(title), height=650, margin={"l": 85, "r": 25, "t": 70, "b": 20},
         dragmode="zoom", hovermode="closest", showlegend=False,
         xaxis_rangeslider_visible=False,
         meta={"bar_labels": labels},

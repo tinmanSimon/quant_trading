@@ -13,7 +13,7 @@ import numpy as np
 from data_pipeline import DataQuery
 from data_pipeline.storage.recipes import recipe_session
 
-from ..datasets import NoUsableHistory, normalize_tickers, prepare_snapshot
+from ..datasets import NoUsableHistory, normalize_tickers, prepare_snapshot, resolve_histories
 from ..errors import PreflightError, ResearchError
 from ..factors.registry import WindowWork
 from ..instruments import Instrument, expected_bars
@@ -161,11 +161,17 @@ def market_request(research, required, *, tickers, provider, layer, pipeline_ids
                                 end=as_of, timeframe=next(iter(required)))
     if simulation:
         pipeline.check_selection(layer, provider, symbols)
-    if any(s in research.instruments and research.instruments[s].calendar != "XNYS" for s in symbols):
-        raise ResearchError("Screens require the XNYS regular session calendar.")
     selections = _feed_pipelines(layer, required, None, pipeline_ids)
     if layer == "processed" and pipeline_ids is None:
         raise ResearchError("Choose a processed pipeline in pipeline_ids for each required timeframe.")
+    instruments = research.instruments
+    if not simulation and layer == "processed":
+        symbols, instruments = resolve_histories(
+            pipeline, symbols, provider=provider, pipeline_id=next(iter(selections.values())),
+            start=as_of, end=as_of + timedelta(microseconds=1), instruments=instruments,
+        )
+    if any(s in instruments and instruments[s].calendar != "XNYS" for s in symbols):
+        raise ResearchError("Screens require the XNYS regular session calendar.")
     data = Observations(tuple(sorted(symbols)), as_of, simulation.run_id if simulation else None)
     source = dict(provider=provider, layer=layer, research_mode=research_mode)
     return data, selections, source, latest_local

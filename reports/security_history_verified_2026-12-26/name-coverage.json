@@ -1,0 +1,48 @@
+{
+  "1d": {
+    "distinct_holdings": 2844,
+    "full_history_bars": 1901767,
+    "named_links": 3086,
+    "names_with_bars": 2940,
+    "bars_under_input_name": 1526620,
+    "missing": [],
+    "recovered_local": 171,
+    "recovered_daily_only": 83
+  },
+  "15m": {
+    "distinct_holdings": 2843,
+    "full_history_bars": 42202632,
+    "named_links": 3085,
+    "names_with_bars": 2939,
+    "bars_under_input_name": 33570691,
+    "missing": [
+      "AEBIV"
+    ],
+    "recovered_local": 171,
+    "recovered_daily_only": 82
+  },
+  "1h": {
+    "distinct_holdings": 2843,
+    "full_history_bars": 11002254,
+    "named_links": 3085,
+    "names_with_bars": 2939,
+    "bars_under_input_name": 8852712,
+    "missing": [
+      "AEBIV"
+    ],
+    "recovered_local": 171,
+    "recovered_daily_only": 82
+  },
+  "4h": {
+    "distinct_holdings": 2843,
+    "full_history_bars": 3556106,
+    "named_links": 3085,
+    "names_with_bars": 2939,
+    "bars_under_input_name": 2863090,
+    "missing": [
+      "AEBIV"
+    ],
+    "recovered_local": 171,
+    "recovered_daily_only": 82
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "combined_15m": {
+    "bars": 134267899,
+    "exact": 134267898,
+    "exceptions": 1,
+    "files": 8113
+  },
+  "combined_1d": {
+    "bars": 5900102,
+    "exact": 5900101,
+    "exceptions": 1,
+    "files": 8534
+  },
+  "downloaded_15m": {
+    "bars": 32199040,
+    "exact": 32199040,
+    "exceptions": 0,
+    "files": 2857
+  },
+  "downloaded_1d": {
+    "bars": 1524529,
+    "exact": 1524529,
+    "exceptions": 0,
+    "files": 2940
+  }
+}

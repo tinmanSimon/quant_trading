@@ -1,0 +1,40 @@
+{
+  "api": "https://api.finra.org/data/group/otcMarket/name/otcDailyList",
+  "basis": {
+    "FINRA ex-date": 428,
+    "Inferred from record date": 5,
+    "Primary exchange": 5,
+    "Vendor date consistent with record date": 6
+  },
+  "before_first_trade": 60,
+  "blocks": 83,
+  "days": 1316,
+  "distinct": 55276,
+  "excluded_candidates": 124,
+  "from_date": "2021-10-01",
+  "integrated_windows": 19,
+  "limitations": "This is an independent secondary check. Not every non-US payout or settlement is quoted ex in the US market. Capital actions outside a continuing quote history are identified separately. Rights, restricted noncash benefits and terminal payoffs require separate portfolio assumptions.",
+  "matched_moves": 840,
+  "matched_notices": 444,
+  "method": "Each listed calendar day in the period was read. Counts agree with the reported total for every request. Keep the last version of each dividend and identify cancellations. Match dates and security histories before comparing shares, combined same-date legs, currencies and gross cash.",
+  "nonmatching_terms": 0,
+  "published": 69879,
+  "reviewed_notices": 494,
+  "rules": {
+    "MMVVF": "298020 corrects 298015. January 9, 2025 was a US market holiday. https://www.nasdaqtrader.com/TraderNews.aspx?id=ECA2024-632",
+    "WLGSF": "Addition 311674 on August 26, 2025. No FINRA reverse split found through the final date. The previously announced 1 for 250 has not been applied to the OTC data.",
+    "otc_transfer": "Matched by symbol with eligibility after the final exchange trade and at or before the first OTC trade.",
+    "record_date": "https://www.finra.org/sites/default/files/2023-11/SR-FINRA-2023-017.pdf#page=51"
+  },
+  "separate_dates": 443,
+  "source": "https://otce.finra.org/otce/dailyList",
+  "to_date": "2026-12-24",
+  "types": {
+    "DA": 25174,
+    "DC": 14415,
+    "DD": 645,
+    "SA": 10625,
+    "SC": 9499,
+    "SD": 9521
+  }
+}

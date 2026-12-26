@@ -11,7 +11,7 @@ import polars as pl
 from ..regular_hours import _regular_sessions
 from ..resampling import TradingSession
 from .factors import FactorSchedule
-from .validation import EXCHANGE_ZONE
+from .validation import EXCHANGE_ZONE, action_date
 
 
 # A large overnight move can be real. Only warn when the no-split gap is
@@ -109,7 +109,7 @@ def split_continuity(frame: pl.DataFrame, schedule: FactorSchedule,
                 share_ratio *= volume
         if share_ratio == 1.:
             continue
-        day = boundary.astimezone(UTC if duration is None else EXCHANGE_ZONE).date()
+        day = action_date(boundary, "session_date" if duration is None else "bar_start", overnight=True)
         indices = _boundary_bars(stamps, day, duration)
         if indices is not None:
             i, j = indices

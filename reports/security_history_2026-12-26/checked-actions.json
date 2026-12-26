@@ -1,0 +1,119 @@
+{
+  "snapshot": "0268ccda81e56e799e05c32dea334412bbe66f390643b8e1c07f7f44e0d764c1",
+  "records": {
+    "adjust": 48626,
+    "outside": 277,
+    "grouped": 453,
+    "duplicate": 5,
+    "disclose": 70,
+    "boundary": 26
+  },
+  "totals": {
+    "cash_entitlements": 45974,
+    "share_changes": 2651,
+    "ex_dates_before_next_quote": 482,
+    "multiple_ex_dates_between_quotes": 3,
+    "securities_with_adjustments": 4126,
+    "simultaneous": 23
+  },
+  "fx": {
+    "CAD": 121,
+    "EUR": 17,
+    "CHF": 5
+  },
+  "mismatches": 0,
+  "simultaneous": [
+    [
+      "AVTE",
+      "2025-04-29"
+    ],
+    [
+      "CBSH",
+      "2022-12-01"
+    ],
+    [
+      "CBSH",
+      "2023-12-01"
+    ],
+    [
+      "CBSH",
+      "2024-12-03"
+    ],
+    [
+      "CBSH",
+      "2025-12-02"
+    ],
+    [
+      "CBSH",
+      "2026-12-01"
+    ],
+    [
+      "CRESY",
+      "2023-12-06"
+    ],
+    [
+      "CRESY",
+      "2025-11-28"
+    ],
+    [
+      "CZFS",
+      "2022-06-09"
+    ],
+    [
+      "CZFS",
+      "2023-06-08"
+    ],
+    [
+      "CZFS",
+      "2024-06-14"
+    ],
+    [
+      "CZFS",
+      "2025-06-13"
+    ],
+    [
+      "EFSH",
+      "2022-08-03"
+    ],
+    [
+      "FULC",
+      "2026-12-15"
+    ],
+    [
+      "GRPH",
+      "2024-03-22"
+    ],
+    [
+      "HWBK",
+      "2022-06-14"
+    ],
+    [
+      "HWBK",
+      "2023-06-14"
+    ],
+    [
+      "SESN",
+      "2023-03-08"
+    ],
+    [
+      "TALS",
+      "2023-10-20"
+    ],
+    [
+      "TRI",
+      "2023-06-23"
+    ],
+    [
+      "TRI",
+      "2026-05-04"
+    ],
+    [
+      "YMTX",
+      "2022-12-19"
+    ],
+    [
+      "ZYXI",
+      "2022-01-05"
+    ]
+  ]
+}

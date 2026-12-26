@@ -1,0 +1,61 @@
+{
+  "snapshot": "a34c6a5d0ea46c9b67f9b95f230cea60155528cffee1c3c8bb6507a299202c85",
+  "security_master": "9e763b0c4cd8541ba9addfca5d07898219a8ae10c0a8043d8e56ce86b337481e",
+  "security_id": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+  "hold": {
+    "trades": [
+      {
+        "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+        "ticker": "AACI",
+        "timestamp": "2025-10-27 13:30:00+00:00",
+        "price": 10.31
+      }
+    ],
+    "positions": [
+      {
+        "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+        "quantity": 969,
+        "entry_price": 10.31,
+        "last_price": 10.26,
+        "market_value": 9941.94
+      }
+    ],
+    "price_date": "2025-11-05",
+    "stale": false,
+    "history": [
+      {
+        "ticker": "AACI",
+        "market": "stocks",
+        "start": "2025-10-27",
+        "end": "2025-10-29"
+      },
+      {
+        "ticker": "XRPN",
+        "market": "stocks",
+        "start": "2025-10-30",
+        "end": "2025-11-05"
+      }
+    ]
+  },
+  "sell": {
+    "trades": [
+      {
+        "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+        "ticker": "AACI",
+        "decision_timestamp": "2025-10-27 20:00:00+00:00",
+        "timestamp": "2025-10-28 13:30:00+00:00",
+        "price": 10.35
+      },
+      {
+        "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+        "ticker": "XRPN",
+        "decision_timestamp": "2025-10-30 20:00:00+00:00",
+        "timestamp": "2025-10-31 13:30:00+00:00",
+        "price": 10.31
+      }
+    ],
+    "signal": "Two-day SMA below 10.291",
+    "last_aaci_close": 10.29,
+    "first_xrpn_close": 10.29
+  }
+}

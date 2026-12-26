@@ -1,0 +1,13 @@
+{
+  "sessions": 6464312,
+  "source": "https://massive.com/docs/rest/stocks/aggregates/daily-market-summary",
+  "differing": 380,
+  "open_differences": 3,
+  "close_differences": 1,
+  "high_differences": 182,
+  "low_differences": 197,
+  "volume_differences": 1,
+  "price_over_00005": 12,
+  "price_over_one_cent": 1,
+  "volume_over_one": 1
+}

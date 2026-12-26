@@ -29,6 +29,7 @@ class ScreenSettings:
     options: dict
     all_tickers: bool
     record_history: bool = False
+    security_master: str | None = None
 
     def market_key(self, plan=None):
         # A forward cutoff or a newly discovered ticker preserves comparable decisions.

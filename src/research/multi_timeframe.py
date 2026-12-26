@@ -11,7 +11,7 @@ from data_pipeline import DataQuery, InvalidDataRequestError
 from data_pipeline.storage.recipes import recipe_session
 
 from .availability import entry_windows, execution_readiness, gap_record
-from .datasets import DatasetSnapshot, PreflightReport, normalize_tickers, prepare_snapshot
+from .datasets import DatasetSnapshot, PreflightReport, normalize_tickers, prepare_snapshot, resolve_histories
 from .errors import PreflightError, ResearchError
 from .instruments import Instrument, expected_bars
 from .processed import AdjustmentValidation
@@ -343,13 +343,17 @@ def prepare_multi_snapshot(pipeline, *, tickers, strategy, timeframe, start, end
     if query.timeframe != execution:
         raise ResearchError(f"Choose {execution} as the execution timeframe for this strategy.")
     symbols = normalize_tickers(tickers, provider=provider, timeframe=execution, start=start, end=end)
+    lookbacks = strategy.lookbacks
+    selections = _feed_pipelines(layer, lookbacks, pipeline_id, pipeline_ids)
+    symbols, instruments = resolve_histories(
+        pipeline, symbols, provider=query.provider, pipeline_id=selections[execution],
+        start=query.start, end=query.end, instruments=instruments,
+    )
     instrument = Instrument(symbols[0], calendar)
     instruments = instruments or {}
     if ((trading_period != "regular" and len(strategy.lookbacks) > 1) or calendar != "XNYS"
             or any(instruments[s].calendar != calendar for s in symbols if s in instruments)):
         raise ResearchError("All tickers need a common XNYS calendar. Multiple feeds require regular sessions.")
-    lookbacks = strategy.lookbacks
-    selections = _feed_pipelines(layer, lookbacks, pipeline_id, pipeline_ids)
     as_of = datetime.now(UTC) if as_of is None else as_of
     feeds, skipped = {}, {}
     notes, warnings, issues = [], [], []

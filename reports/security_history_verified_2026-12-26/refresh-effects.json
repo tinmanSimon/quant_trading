@@ -1,0 +1,18 @@
+{
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "unchanged_intraday_files": {
+    "15m": 8084,
+    "1h": 8084,
+    "4h": 8084
+  },
+  "unchanged_daily": 7758,
+  "updated_daily": 329,
+  "corrected_fields": {
+    "volume": 329,
+    "low": 3,
+    "high": 1
+  },
+  "changed_other_sessions": 0,
+  "changed_dates": 0,
+  "adjustment_discrepancies": 0
+}

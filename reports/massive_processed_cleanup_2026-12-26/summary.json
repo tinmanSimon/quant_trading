@@ -1,0 +1,86 @@
+{
+  "all_retained_bars": 212475547,
+  "feed_index_sha256": {
+    "15m": "bf62452d97064341edee66bb9232cc9e22521801eb86a435c3815f1427da8750",
+    "1d": "7f3f7187dac9c8432ec5415a3ea7cc316693db6e7fbf705ad7432f5664fb5bd4",
+    "1h": "f21c7c1ef45fb81058fbd4b0227d2b63c4f5489911930080831ebe9ebffe5903",
+    "4h": "89e8b7f556e1f25f6a87e94eead722132f16a3b2a0940f731ad1d6097d285d73"
+  },
+  "feeds": {
+    "15m": {
+      "not_saved": 0,
+      "pipeline_id": "ab3255419d51985f8d627f504868cbd180e4ac471bdb67a53118ee8b84c07fd7",
+      "rows": 154541741,
+      "tickers": 8084
+    },
+    "1d": {
+      "not_saved": 0,
+      "pipeline_id": "2e801677a15243bfe7a1fe9842a3530f9d2e764c03a3f969c0a06973878bc203",
+      "rows": 6464312,
+      "tickers": 8087
+    },
+    "1h": {
+      "not_saved": 0,
+      "pipeline_id": "551c7af7f4bf6994eeb7a6c1717593efb41b4653c04f486f0968611aad860f82",
+      "rows": 39193515,
+      "tickers": 8084
+    },
+    "4h": {
+      "not_saved": 0,
+      "pipeline_id": "71eb686bae5aabeaf80d4d131f09ddc8bc437cd24e58310df723ef251676e70d",
+      "rows": 12275979,
+      "tickers": 8084
+    }
+  },
+  "older_corporate_action_archives_preserved": true,
+  "passed": true,
+  "price_validation": true,
+  "process_data_only_selected_snapshot": true,
+  "removed_bytes": 20573622923,
+  "removed_files": 147481,
+  "rename_backtest_unchanged": true,
+  "retained_files": 32339,
+  "security_master": "d671700f172e3a0fa12f4c7b4663db2e80adc25603ec283c2fcc179e131f2b94",
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "staged_catalogs_only_retained_pipelines": true,
+  "stores": {
+    "live": {
+      "disk_matches_catalog": true,
+      "operation_id": "e561619fcda14b3a8b63cea3acf9c9de",
+      "other_processed_unchanged": true,
+      "pending_deletions": 0,
+      "processed_replacements": 0,
+      "raw_files": {
+        "databento-xnas.itch": 50,
+        "massive": 50974,
+        "yahoo": 5442
+      },
+      "raw_unchanged": true,
+      "removed_by_snapshot": {
+        "0268ccda81e56e799e05c32dea334412bbe66f390643b8e1c07f7f44e0d764c1": 40523,
+        "1a4d37c91528710311e7d85257f0fe9568d0e784543238c8f93dbfa4438824ed": 16933,
+        "9179bec7f445f37a84221d40612faf7b6bdde5549d3477370f7151ee4f1a6d6b": 21552,
+        "d708fcbe2e34ee1cb32223e5f1070d9de3cb0fa6c14ec42c344fd1ddd08183b7": 36122
+      },
+      "removed_bytes": 16297247770,
+      "removed_files": 115130
+    },
+    "trial": {
+      "disk_matches_catalog": true,
+      "operation_id": "674b8d49d50b4d05a065ea0bf0b3ea1c",
+      "other_processed_unchanged": true,
+      "pending_deletions": 0,
+      "processed_replacements": 0,
+      "raw_files": {
+        "massive": 33620
+      },
+      "raw_unchanged": true,
+      "removed_by_snapshot": {
+        "a34c6a5d0ea46c9b67f9b95f230cea60155528cffee1c3c8bb6507a299202c85": 32351
+      },
+      "removed_bytes": 4276375153,
+      "removed_files": 32351
+    }
+  },
+  "verified_utc": "2026-12-26T08:27:36.701774+00:00"
+}

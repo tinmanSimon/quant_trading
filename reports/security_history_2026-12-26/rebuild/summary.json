@@ -1,0 +1,54 @@
+{
+  "snapshot": "0268ccda81e56e799e05c32dea334412bbe66f390643b8e1c07f7f44e0d764c1",
+  "reference_date": "2026-12-24",
+  "feeds": {
+    "1d": {
+      "pipeline_id": "007dfcfb65c03512c69bd96f0a2058cfcc1e05751bba2b27a43681368238280d",
+      "requested": 8107,
+      "report_path": "/home/simon/Documents/projects/quant_trading/data/processing_reports/af5486aa357f4988b87cd087f4da7f91.json",
+      "saved": 8107,
+      "reused": 0,
+      "warned": 52,
+      "verified": 8107,
+      "failed": 0,
+      "invalid": 0,
+      "rows": 6456349
+    },
+    "15m": {
+      "pipeline_id": "007dfcfb65c03512c69bd96f0a2058cfcc1e05751bba2b27a43681368238280d",
+      "requested": 8104,
+      "report_path": "/home/simon/Documents/projects/quant_trading/data/processing_reports/e10bdf660b184b37adc09af765a2ba08.json",
+      "saved": 8104,
+      "reused": 0,
+      "warned": 52,
+      "verified": 8104,
+      "failed": 0,
+      "invalid": 0,
+      "rows": 154479833
+    },
+    "1h": {
+      "pipeline_id": "2439098959dfc45310d5538916fde79a608a62d688151af815bee6e6210182d5",
+      "requested": 8104,
+      "report_path": "/home/simon/Documents/projects/quant_trading/data/processing_reports/86daeb6fb00e4f19a545822294046904.json",
+      "saved": 8104,
+      "reused": 0,
+      "warned": 8104,
+      "verified": 8104,
+      "failed": 0,
+      "invalid": 0,
+      "rows": 39166223
+    },
+    "4h": {
+      "pipeline_id": "7c336724812e84aa2f9440e49e809aa26a8da5851a08feee24be449f71a1268d",
+      "requested": 8104,
+      "report_path": "/home/simon/Documents/projects/quant_trading/data/processing_reports/28e6872ff758476aabca81a053a65557.json",
+      "saved": 8104,
+      "reused": 0,
+      "warned": 8104,
+      "verified": 8104,
+      "failed": 0,
+      "invalid": 0,
+      "rows": 12263329
+    }
+  }
+}

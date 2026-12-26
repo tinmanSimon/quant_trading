@@ -1,0 +1,25 @@
+{
+  "counts": {
+    "15m": 8084,
+    "1d": 8087
+  },
+  "events": 48804,
+  "evidence": "1c491efd90c78e12434d2c5c79fb9f6b08cad5312bff679c132b382a1ea43139",
+  "inputs_sha256": "c9ac98c479c66bc8d9bac9c65846ce240e723fd73b06cfd81ef9322e81d10b92",
+  "master": "d671700f172e3a0fa12f4c7b4663db2e80adc25603ec283c2fcc179e131f2b94",
+  "sha256": {
+    "allocation.json": "a898851e9b97603dc23d2ace05101cfc4087a350062b4ffbba7f0aa49d7dd38e",
+    "listing-status.csv": "3c808372169570b2fdf5ddd92acb9c60badd364dd0e95abde45e7dc08f03f6dd",
+    "plan.csv": "e43a888396455f0755b3f7ffd7b157c0eef1849f69cff8ca06c83cfc912aa4cc",
+    "security-master.csv": "2a33aa45e662df9be9b458a5223cd88088a3608528872033c01e31ed6f98dcd7",
+    "source-windows.csv": "86bd83e5c96186222c34df48d05719702d39034f6bda3ffb42937e24fe279f61"
+  },
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "totals": {
+    "bars": 154541742,
+    "daily_days": 6464312,
+    "identical_overlaps": 1326,
+    "invalid_minutes": 17395,
+    "invalid_without_history": 8
+  }
+}

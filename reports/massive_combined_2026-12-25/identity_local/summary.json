@@ -1,0 +1,162 @@
+{
+  "downloaded": 2940,
+  "after_latest": 493,
+  "multiple_common": 15,
+  "other_instrument_types": 6,
+  "investigated": 505,
+  "raw_checksums_verified": 928,
+  "bars_verified": 5971832,
+  "raw_identifier_metadata": 0,
+  "multiple_common_in_493": 5,
+  "other_types_in_493": 4,
+  "earliest_post_delisting_bar_only": [
+    "ALPX",
+    "COR",
+    "JUNS",
+    "WYTC"
+  ],
+  "archive_latest_presence": {
+    "2022-12-31": 6,
+    "2023-12-31": 10,
+    "2024-12-31": 41,
+    "2025-12-31": 74,
+    "2026-12-25": 362
+  },
+  "other_local_series": {
+    "None": 419,
+    "massive 1h|massive 5m": 1,
+    "yahoo 1d": 72,
+    "yahoo 1h": 1
+  },
+  "daily": {
+    "relations": {
+      "after only": 4,
+      "before and after": 489
+    },
+    "gap_missing_sessions": {
+      "0": 319,
+      "1": 22,
+      "2-5": 14,
+      "20+": 123,
+      "6-19": 11
+    },
+    "bars_after": 119263,
+    "has_bar_on_event_day": 347,
+    "absolute_boundary_move_at_least_50pct": 163
+  },
+  "all_15m": {
+    "relations": {
+      "after only": 4,
+      "before and after": 407,
+      "no bars": 82
+    },
+    "gap_missing_sessions": {
+      "0": 243,
+      "1": 18,
+      "2-5": 14,
+      "20+": 121,
+      "6-19": 11
+    },
+    "bars_after": 990219,
+    "has_bar_on_event_day": 270,
+    "absolute_boundary_move_at_least_50pct": 116
+  },
+  "regular_15m": {
+    "relations": {
+      "after only": 4,
+      "before and after": 407,
+      "no bars": 82
+    },
+    "gap_missing_sessions": {
+      "0": 243,
+      "1": 18,
+      "2-5": 14,
+      "20+": 121,
+      "6-19": 11
+    },
+    "bars_after": 836926,
+    "has_bar_on_event_day": 270,
+    "absolute_boundary_move_at_least_50pct": 139
+  },
+  "verified_active_symbols": 505,
+  "gaps_20_or_more": {
+    "count": 394,
+    "tickers": 216,
+    "before": 17,
+    "crossing": 123,
+    "after": 91
+  },
+  "yahoo_daily": {
+    "count": 72,
+    "starts_after": 51,
+    "starts_at_segment_start_after_delisting": 40,
+    "starts_at_first_after": 38
+  },
+  "regular_15m_session_completeness": {
+    "previous XNYS": {
+      "absent": 58,
+      "complete": 157,
+      "partial": 196
+    },
+    "delisting": {
+      "absent": 141,
+      "complete": 131,
+      "partial": 139
+    },
+    "next XNYS": {
+      "absent": 149,
+      "complete": 83,
+      "partial": 179
+    },
+    "last before": {
+      "complete": 180,
+      "partial": 227
+    },
+    "first after": {
+      "complete": 106,
+      "partial": 305
+    }
+  },
+  "additional_identifiers_in_other_raw_sources": 0,
+  "additional_instrument_types": [
+    "ACH",
+    "ALTS",
+    "CLIM",
+    "IIVI",
+    "IMRA",
+    "SMAP"
+  ],
+  "multiple_CIKs": [
+    "AACI",
+    "BBBY",
+    "CLBR",
+    "FGMC",
+    "IPOD",
+    "LOGC",
+    "MLAC",
+    "NHIC",
+    "NXU",
+    "RDUS"
+  ],
+  "multiple_share_class_figis": [
+    "BBBY",
+    "FGMC",
+    "GEw",
+    "LOGC",
+    "MDUw",
+    "RDUS"
+  ],
+  "identifiers_disagree_across_same_event_archives": [],
+  "combination": {
+    "0 | 0": 243,
+    "0 | 1": 1,
+    "0 | no bars": 75,
+    "1 | 1": 17,
+    "1 | no bars": 5,
+    "2-5 | 2-5": 14,
+    "20+ | 20+": 121,
+    "20+ | no bars": 2,
+    "6-19 | 6-19": 11,
+    "after only | after only": 4
+  }
+}

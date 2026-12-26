@@ -1,0 +1,124 @@
+{
+  "snapshot": "0268ccda81e56e799e05c32dea334412bbe66f390643b8e1c07f7f44e0d764c1",
+  "security_master": "3b5b4f95bba46562c4b46847945be556f410a6488e1b0314dd881e409eccffee",
+  "security_id": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+  "hold": {
+    "trades": [
+      {
+        "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+        "ticker": "AACI",
+        "timestamp": "2025-10-27 13:30:00+00:00",
+        "price": 10.31
+      }
+    ],
+    "positions": [
+      {
+        "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+        "quantity": 969,
+        "entry_price": 10.31,
+        "last_price": 10.26,
+        "market_value": 9941.94
+      }
+    ],
+    "price_date": "2025-11-05",
+    "stale": false,
+    "history": [
+      {
+        "ticker": "AACI",
+        "market": "stocks",
+        "start": "2025-10-27",
+        "end": "2025-10-29"
+      },
+      {
+        "ticker": "XRPN",
+        "market": "stocks",
+        "start": "2025-10-30",
+        "end": "2025-11-05"
+      }
+    ]
+  },
+  "sell": {
+    "trades": [
+      {
+        "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+        "ticker": "AACI",
+        "decision_timestamp": "2025-10-27 20:00:00+00:00",
+        "timestamp": "2025-10-28 13:30:00+00:00",
+        "price": 10.35
+      },
+      {
+        "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+        "ticker": "XRPN",
+        "decision_timestamp": "2025-10-30 20:00:00+00:00",
+        "timestamp": "2025-10-31 13:30:00+00:00",
+        "price": 10.31
+      }
+    ],
+    "signal": "Two-day SMA below 10.291",
+    "last_aaci_close": 10.29,
+    "first_xrpn_close": 10.29
+  },
+  "overnight_order": {
+    "symbol": "SID_A15592AF673F4B2090C177D3ACBDABE1",
+    "decision_timestamp": "2025-10-29 20:00:00+00:00",
+    "timestamp": "2025-10-30 13:30:00+00:00",
+    "price": 10.29,
+    "decision_ticker": "AACI",
+    "fill_ticker": "XRPN"
+  },
+  "joint": {
+    "trades": [
+      {
+        "symbol": "SID_1E9C34A43A3A49A6974D24EF5B2CDA9C",
+        "ticker": "DFS",
+        "timestamp": "2024-06-04 17:30:00+00:00",
+        "price": 118.98056072236115
+      },
+      {
+        "symbol": "SID_D57862E8B5954D799B66BF939A8887E0",
+        "ticker": "AAPL",
+        "timestamp": "2024-06-04 17:30:00+00:00",
+        "price": 192.82402300919367
+      }
+    ],
+    "feeds": {
+      "15m": "007dfcfb65c03512c69bd96f0a2058cfcc1e05751bba2b27a43681368238280d",
+      "1h": "2439098959dfc45310d5538916fde79a608a62d688151af815bee6e6210182d5",
+      "4h": "7c336724812e84aa2f9440e49e809aa26a8da5851a08feee24be449f71a1268d",
+      "1d": "007dfcfb65c03512c69bd96f0a2058cfcc1e05751bba2b27a43681368238280d"
+    }
+  },
+  "four_feed_rename": {
+    "trade": {
+      "symbol": "SID_CD4A53AAB14742D1A26A4B3890FAD4C9",
+      "ticker": "FB",
+      "timestamp": "2022-06-07 17:30:00+00:00",
+      "price": 192.2602253762735
+    },
+    "position": {
+      "symbol": "SID_CD4A53AAB14742D1A26A4B3890FAD4C9",
+      "quantity": 52,
+      "last_price": 173.77157152799143
+    },
+    "history": [
+      {
+        "ticker": "FB",
+        "market": "stocks",
+        "start": "2022-06-07",
+        "end": "2022-06-08"
+      },
+      {
+        "ticker": "META",
+        "market": "stocks",
+        "start": "2022-06-09",
+        "end": "2022-06-10"
+      }
+    ],
+    "feeds": {
+      "15m": "007dfcfb65c03512c69bd96f0a2058cfcc1e05751bba2b27a43681368238280d",
+      "1h": "2439098959dfc45310d5538916fde79a608a62d688151af815bee6e6210182d5",
+      "4h": "7c336724812e84aa2f9440e49e809aa26a8da5851a08feee24be449f71a1268d",
+      "1d": "007dfcfb65c03512c69bd96f0a2058cfcc1e05751bba2b27a43681368238280d"
+    }
+  }
+}

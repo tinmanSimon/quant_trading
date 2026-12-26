@@ -91,7 +91,8 @@ def main():
     if st.session_state.get("store-identity") != identity:
         for key in ("fetch-report", "backtest-run", "backtest-catalog-cache", "backtest-source-identity",
                     "backtest-file-catalog", "backtest-source-fingerprints", "backtest-batch-catalogs",
-                    "market-chart-cache", "_batch_source_catalog", "open-saved-run",
+                    "market-chart-cache", "market-chart-viewport", "market-ticker-catalog", "market-series-menu",
+                    "_batch_source_catalog", "open-saved-run",
                     "screen-file-catalog", "screen-result", "screen-cache", "screen-monitor", "screen-stale",
                     "screen-forget-warning", "screen-backtest-request", "backtest-screen-catalog",
                     "screen-market-request", "screen-market-tickers",

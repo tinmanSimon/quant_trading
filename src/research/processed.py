@@ -16,7 +16,9 @@ from data_pipeline.processing import (
 )
 from data_pipeline.processing.processors.price_adjustment import AdjustCorporateActions
 from data_pipeline.processing.processors.price_adjustment.processor import AdjustmentTiming
+from data_pipeline.processing.processors.suspensions import ExcludeTradingSuspensions
 from data_pipeline.storage.models import StoredDataset
+from data_pipeline.security_master import adjustment_master_id, raw_master_id
 
 from .errors import ResearchError
 from .instruments import ExpectedBar
@@ -96,6 +98,9 @@ def _load_processors(item, registry, cache):
                   if type(configured) is Pipeline and configured.canonical_json == item.processors_json else ())
     if tuple(map(type, processors)) not in (
         (AdjustCorporateActions,), (ResampleRegularHours1h,), (ResampleRegularHours4h,),
+        (AdjustCorporateActions, ExcludeTradingSuspensions),
+        (AdjustCorporateActions, ExcludeTradingSuspensions, ResampleRegularHours1h),
+        (AdjustCorporateActions, ExcludeTradingSuspensions, ResampleRegularHours4h),
         (AdjustCorporateActions, ResampleRegularHours1h),
         (AdjustCorporateActions, ResampleRegularHours4h),
         (ResampleRegularHours1h, AdjustCorporateActions),
@@ -166,6 +171,10 @@ def validate_processed_source(
     dataset, provider, symbol, contract = next(iter(identities))
     if (dataset, provider, symbol) != (item.request.dataset, item.request.provider, item.request.symbol):
         raise ResearchError("Processed output instrument does not match its raw source lineage.")
+    if checked.adjustment_json and provider == "massive":
+        master_id = adjustment_master_id(checked.adjustment_json)
+        if any(raw_master_id(parent) != master_id for parent in parents):
+            raise ResearchError("Processed adjustment and raw prices use different security histories.")
 
     price_basis = "vendor_unadjusted"
     adjustment_json = None
@@ -212,10 +221,13 @@ def validate_processed_source(
         contract = next_contract
     if contract != checked.contract:
         raise ResearchError("Processed output timeframe/contract does not match its processor pipeline.")
-    # Only these built-ins preserve the correspondence between raw 15m
-    # labels and output buckets. An intermediate filter or custom processor
-    # could remove inputs even when the pinned parent is complete.
-    steps = [p for p in processors if type(p) not in (AdjustCorporateActions, AdjustmentTiming)]
+    # Reconstruct the exact input slots of the built-in suspension filter.
+    # A print inside an order cannot make a trading interval complete, and
+    # the excluded time must never qualify for an isolated synthetic fill.
+    suspensions = tuple(order for p in processors if type(p) is ExcludeTradingSuspensions
+                        for order in p.orders if order.security_id == symbol)
+    steps = [p for p in processors
+             if type(p) not in (AdjustCorporateActions, AdjustmentTiming, ExcludeTradingSuspensions)]
     resampled = (trade_valid_stretches and len(steps) == 1
                  and type(steps[0]) in (ResampleRegularHours1h, ResampleRegularHours4h)
                  and steps[0].incomplete in ("aggregate_available", "drop"))
@@ -223,6 +235,7 @@ def validate_processed_source(
         coverage = _resampled_coverage(
             parents, parent_cache, item, bars, unavailable_timestamps,
             drop=steps[0].incomplete == "drop", signal_feed=signal_feed, cache=adjustment_cache,
+            suspensions=suspensions,
         )
     else:
         coverage = SourceCoverage(fillable=_validate_parent_coverage(
@@ -230,6 +243,7 @@ def validate_processed_source(
             cache=adjustment_cache if selected_bars is bars else None,
             fillable_timestamps=fillable_timestamps,
             unavailable_timestamps=unavailable_timestamps if native else frozenset(),
+            suspensions=suspensions,
         ))
     if not native and not resampled and unavailable_timestamps:
         # A late start does not create valuation rows. Any later missing
@@ -267,11 +281,17 @@ def timestamp_set(series):
     return set(series.to_list())
 
 
-def _source_timestamps(parents, parent_cache, first, last):
+def _during_suspension(stamp, suspensions):
+    return any(order.start <= stamp < order.end for order in suspensions)
+
+
+def _source_timestamps(parents, parent_cache, first, last, suspensions=()):
     actual = set()
     for parent in parents:
         timestamps = parent_cache[parent.dataset_id][1]
         actual.update(timestamp_set(timestamps.filter((timestamps >= first) & (timestamps < last))))
+    if suspensions:
+        actual = {t for t in actual if not _during_suspension(t, suspensions)}
     return actual
 
 
@@ -293,14 +313,15 @@ def _quarter_slots(bars, step, cache):
     return slots
 
 
-def _resampled_coverage(parents, parent_cache, item, bars, absent, *, drop, signal_feed, cache=None):
+def _resampled_coverage(parents, parent_cache, item, bars, absent, *, drop, signal_feed, cache=None,
+                        suspensions=()):
     """Check each regular-session interval against its actual 15m slots.
 
     Check absent labels even beyond the output's endpoints: a shortened
     output cannot hide an observed parent interval. Empty intervals always
     break history. No synthetic source observations enter a resampled bar.
     """
-    actual = _source_timestamps(parents, parent_cache, bars[0].open, bars[-1].close)
+    actual = _source_timestamps(parents, parent_cache, bars[0].open, bars[-1].close, suspensions)
     omitted = {b.timestamp for p in parents for b in p.quality.omitted_bars} - actual
     partial, stale = set(), set()
     step = timedelta(minutes=15)
@@ -353,7 +374,7 @@ def _expected_source_times(bars, duration, cache):
     return expected
 
 
-def _validate_parent_coverage(parents, bars, output_contract, parent_cache, *, cache=None,
+def _validate_parent_coverage(parents, bars, output_contract, parent_cache, *, cache=None, suspensions=(),
                               fillable_timestamps: frozenset[datetime] = frozenset(),
                               unavailable_timestamps: frozenset[datetime] = frozenset()) -> frozenset[datetime]:
     """A complete output grid must not conceal gaps in its actual raw inputs.
@@ -381,7 +402,7 @@ def _validate_parent_coverage(parents, bars, output_contract, parent_cache, *, c
         upper = max(unavailable_timestamps) + (duration or timedelta(days=1))
         first = min(first, lower) if bars else lower
         last = max(last, upper) if bars else upper
-    actual = _source_timestamps(parents, parent_cache, first, last)
+    actual = _source_timestamps(parents, parent_cache, first, last, suspensions)
     missing = set(_expected_source_times(bars, duration, cache).difference(actual))
     if not missing and not unavailable_timestamps:
         return frozenset()
@@ -399,7 +420,8 @@ def _validate_parent_coverage(parents, bars, output_contract, parent_cache, *, c
         actual.intersection_update(bar.open for bar in bars)
         eligible = frozenset(
             stamp for stamp in missing.intersection(fillable_timestamps)
-            if stamp not in omissions and stamp - duration in actual and stamp + duration in actual
+            if stamp not in omissions and not _during_suspension(stamp, suspensions)
+            and stamp - duration in actual and stamp + duration in actual
         )
         missing.difference_update(eligible)
     if unavailable_timestamps:

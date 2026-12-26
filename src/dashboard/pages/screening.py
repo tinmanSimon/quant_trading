@@ -1,14 +1,20 @@
 """Screen a local universe at an explicit cutoff or the active simulation clock."""
 
 from datetime import UTC, date, datetime
+from functools import partial
 from time import monotonic
 
 import streamlit as st
 
+from data_pipeline.exceptions import DataPipelineError
 from dashboard.backtest_tables import _stamp, local_datasets
 from dashboard.components.research_mode import RESEARCH_MODE_LABELS, research_mode_control
 from dashboard.components.screen_cache import activate, cache_controls, resume_controls
-from dashboard.components.screen_history import backtest_button, history_page, market_button, study_controls
+from dashboard.components.screen_history import backtest_button, history_page, selectable_report, study_controls
+from dashboard.components.screen_tickers import named_frame, screen_tickers
+from dashboard.components.security_histories import (
+    history_key, master_labels, raw_universe, selected_master, ticker_label, ticker_text,
+)
 from dashboard.components.simulation_results import count_label
 from dashboard.components.source_controls import _provider_choice
 from dashboard.components.strategy_controls import _pick
@@ -90,7 +96,9 @@ def _selection(research, memory, simulation, saved):
     plans = _definition(memory, saved)
     if not plans:
         return None
-    pipeline_ids, symbols, revisions = {}, set(), []
+    if provider == "massive" and not simulation and layer == "raw":
+        items = raw_universe(memory, [i for i in items if i.request.provider == provider], key="screen-permanent-ids")
+    pipeline_ids, symbols, revisions, selected_items = {}, set(), [], []
     for tf in dict.fromkeys(tf for plan in plans for tf in plan.lookbacks):
         feed = [i for i in items if i.request.provider == provider and i.request.timeframe == tf]
         if not feed:
@@ -105,15 +113,26 @@ def _selection(research, memory, simulation, saved):
             feed = [i for i in feed if i.pipeline_id == pipeline_ids[tf]]
         symbols.update(i.request.symbol for i in feed)
         revisions.extend(i.dataset_id for i in feed)
+        selected_items.extend(feed)
 
     mode = "strict"
     if layer == "processed":
         mode = research_mode_control(memory, key="screen-research-mode", simulation=bool(simulation))
     picker, bulk = st.columns([3, 1], vertical_alignment="bottom")
     all_symbols = memory.widget(bulk.checkbox, "All tickers", value=True, key="screen-all")
-    available = sorted(symbols)
+    try:
+        master = selected_master(research, selected_items) if provider == "massive" and not simulation else None
+    except DataPipelineError as error:
+        st.error(str(error))
+        return None
+    master_id = history_key(selected_items[0]) if master else None
+    names = master_labels(master, symbols) if master else {}
+    if simulation and provider == "massive":
+        names = screen_tickers(research, dict(provider=provider, tickers=symbols)).labels(symbols, simulation.now)
+    display = partial(ticker_label, labels=names)
+    available = sorted(symbols, key=display)
     selected = memory.widget(picker.multiselect, "Tickers", options=available, key="screen-tickers",
-                             disabled=all_symbols, placeholder="Search by symbol")
+                             format_func=display, disabled=all_symbols, placeholder="Search by symbol")
     tickers = available if all_symbols else selected
     st.caption(f"{len(tickers):,} of {count_label(len(available), 'ticker')} selected.")
     as_of = None
@@ -142,7 +161,7 @@ def _selection(research, memory, simulation, saved):
                                 "History stays available after clearing the cache.")
     first = plans[0]
     return ScreenSettings(first.alpha_file, first.screen_file, tuple(p.id for p in plans), first.fingerprints,
-                          tuple(revisions), args, all_symbols, record)
+                          tuple(revisions), args, all_symbols, record, security_master=master_id)
 
 
 def _run(research, settings, previous, pending):
@@ -239,7 +258,7 @@ def _details(snapshot, ticker):
             rows.append({"Decision": when, "Rule": rule["rule"], "Status": rule["status"],
                          "Condition": rule["condition"], "Inputs": " · ".join(values), "Comparisons": outcomes,
                          "Rank": rule["rank"], "Cutoff": rule["cutoff"], "Eligible": rule["eligible"],
-                         "Reason": rule["reason"], "Requires": required, "Timeframe": rule["timeframe"],
+                         "Reason": ticker_text(rule["reason"]), "Requires": required, "Timeframe": rule["timeframe"],
                          "Closed": _stamp_label(rule["closed_at"])})
     if rows:
         st.caption("Input history runs from oldest to newest. Python filters show their declared inputs and decision.")
@@ -254,7 +273,7 @@ def _result_picker(label, options, *, key, **kwargs):
     return st.selectbox(label, options, key=key, **kwargs)
 
 
-def _results(batch, *, active=False):
+def _results(research, batch, *, active=False):
     prefix = "active" if active else "manual"
     if len(batch.names) > 1:
         key = _result_picker("Inspect screen", list(batch.names),
@@ -283,6 +302,7 @@ def _results(batch, *, active=False):
         st.caption("Baseline · Changes appear after the next completed decision.")
     frame = result.frame
     changes = snapshot.changes["change"]
+    selected = "all"
     if snapshot.previous:
         options = ["all", "entered", "exited", "still_matched", "still_unmatched", "newly_evaluable",
                    "unavailable", "baseline"]
@@ -298,16 +318,22 @@ def _results(batch, *, active=False):
     groups = [("Matches", matched.fill_null(False)), ("Nonmatches", (~matched).fill_null(False)),
               ("Unknown", matched.is_null())]
     tabs = st.tabs([f"{label} · {mask.sum():,}" for label, mask in groups])
-    with tabs[0]:
-        market_button(frame, args, f"screen-{prefix}")
-    for tab, (_, mask) in zip(tabs, groups):
+    symbols = frame["ticker"].to_list()
+    names = screen_tickers(research, args, master_id=getattr(batch.settings, "security_master", None))
+    labels = names.labels(symbols, result.closed_at or result.as_of)
+    display = named_frame(frame, labels)
+    decision = (result.simulation_id, key, result.closed_at, result.definition, selected,
+                args["layer"], args["provider"], args["pipeline_ids"])
+    for tab, (group, mask) in zip(tabs, groups):
         with tab:
-            if mask.any():
-                st.dataframe(frame.filter(mask), hide_index=True, width="stretch")
+            if mask.any() or group == "Matches":
+                group_key = f"screen-{prefix}" if group == "Matches" else f"screen-{prefix}-{group.lower()}"
+                selectable_report(display.filter(mask), frame["ticker"].filter(mask).to_list(), args, group_key,
+                                  decision)
             else:
                 st.caption("No tickers in this group.")
     if frame.height:
-        ticker = _result_picker("Explain ticker", frame["ticker"].to_list(), index=None,
+        ticker = _result_picker("Explain ticker", symbols, index=None, format_func=labels.get if labels else str,
                                 key=f"screen-{prefix}-explain-{key}", placeholder="Inspect condition results")
         if ticker:
             _details(snapshot, ticker)
@@ -371,7 +397,7 @@ def active_screens(research=None, *, compact=False):
     if monitor.batch:
         _summary(monitor.batch)
         if not compact:
-            _results(monitor.batch, active=True)
+            _results(research, monitor.batch, active=True)
 
 
 def screening_page(research):
@@ -450,4 +476,4 @@ def screening_page(research):
             st.warning("The selection, files or local data changed. These results belong to the previous screen.")
         if len(previous.names) > 1:
             _summary(previous)
-        _results(previous)
+        _results(research, previous)

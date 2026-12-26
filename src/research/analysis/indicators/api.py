@@ -11,6 +11,7 @@ import polars as pl
 import talib
 
 from .models import ALGORITHM_VERSION, BACKEND_VERSION, IndicatorResult
+from .windows import WINDOW_POLICY, repair_average, repair_bands
 
 
 def _period(value: int, name: str, *, minimum: int = 2) -> int:
@@ -99,6 +100,8 @@ def _result(
         "backend_version": BACKEND_VERSION,
         "backend_core_version": talib.__ta_version__.decode("ascii").split()[0],
         "algorithm_version": ALGORITHM_VERSION,
+        **({"window_policy": WINDOW_POLICY} if indicator == "bollinger_bands" or
+           (indicator == "moving_average" and parameters["kind"] in {"sma", "wma"}) else {}),
     })
 
 
@@ -114,6 +117,7 @@ def _sma_stretches(frame, period, stretches):
     for start, end in stretches:
         if end - start >= period:
             result = talib.SMA(close[start:end], timeperiod=period)
+            repair_average(close[start:end], period, result)
             _check_output("moving_average", "value", result, period - 1)
             values[start:end] = result
     return values
@@ -128,6 +132,8 @@ def moving_average(frame: pl.DataFrame, *, kind: str = "sma", period: int = 20, 
     columns = (price_col,)
     inputs = _inputs(frame, columns, unstable=("EMA",) if kind == "ema" else ())
     values = getattr(talib, kind.upper())(inputs[price_col], timeperiod=period)
+    if kind in {"sma", "wma"}:
+        repair_average(inputs[price_col], period, values, weighted=kind == "wma")
     return _result(frame, "moving_average", {"kind": kind, "period": period, "price_col": price_col},
                    {"value": values}, columns, {"value": "price"}, {"value": period - 1},
                    "EMA starts with the first period-bar simple average; SMA/WMA use complete trailing periods.")
@@ -198,6 +204,7 @@ def bollinger_bands(
     columns = (price_col,)
     inputs = _inputs(frame, columns)
     upper, middle, lower = talib.BBANDS(inputs[price_col], timeperiod=period, nbdevup=upper_deviation, nbdevdn=lower_deviation, matype=0)
+    repair_bands(inputs[price_col], period, upper, middle, lower, upper_deviation, lower_deviation)
     values = {"middle": middle, "upper": upper, "lower": lower}
     return _result(frame, "bollinger_bands", {"period": period, "upper_deviation": upper_deviation,
                    "lower_deviation": lower_deviation, "price_col": price_col}, values, columns,

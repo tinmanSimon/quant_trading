@@ -1,6 +1,7 @@
 """Portfolio and execution ledgers shared by live and completed simulations."""
 
 from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 import plotly.graph_objects as go
 import polars as pl
@@ -8,8 +9,10 @@ import streamlit as st
 
 from dashboard.backtest_tables import paged_table
 from dashboard.charts import CHART_CONFIG
+from dashboard.components.security_histories import period_labels, ticker_label
 from dashboard.state.market_time import display_zone, local_stamp
 from dashboard.state.simulation import scoped_download
+from data_pipeline.exceptions import DataPipelineError
 from research import ResearchError
 from research.analysis.batch import BatchStore
 
@@ -113,8 +116,30 @@ def _table(run, name, rows, *, empty):
                        file_name=f"{name}-{run.run_id[:8]}.csv", mime="text/csv", on_click="ignore")
 
 
-def ledgers(run):
+def simulation_tickers(research, run):
+    """Stay within the pinned simulation clock, including for a finished run."""
+    if run.provider != "massive":
+        return {}, {}
+    try:
+        periods = research.pipeline.ticker_periods(run.by_symbol)
+    except (DataPipelineError, ResearchError, OSError):
+        periods = {}
+        st.warning("Ticker history could not be verified for this simulation.")
+    return period_labels(run.by_symbol, periods), periods
+
+
+def ledgers(run, labels, periods):
     zone = display_zone()
+    exchange = ZoneInfo("America/New_York")
+
+    def name(symbol, when):
+        if symbol in periods:
+            day = when.astimezone(exchange).date()
+            for start, end, ticker in periods[symbol]:
+                if start <= day <= end:
+                    return ticker
+        return ticker_label(symbol, labels)
+
     st.caption(f"Times and CSV exports use {zone.key}. Realized P&L uses the average cost of the shares sold.")
     positions, trades, orders, account = st.tabs([
         f"Positions ({len(run.positions)})", f"Trades ({len(run.trades)})",
@@ -122,20 +147,21 @@ def ledgers(run):
     ])
     with positions:
         _table(run, "positions", [{
-            "Ticker": s, "Shares": p.quantity, "Available": run.available_shares(s),
+            "Ticker": name(s, run.now), "Shares": p.quantity, "Available": run.available_shares(s),
             "Average cost": float(p.average_cost), "Last price": float(p.mark),
             "Value": float(p.value), "Unrealized P&L": float(p.value - p.cost),
             "Price time": local_stamp(p.marked_at, zone),
         } for s, p in sorted(run.positions.items())], empty="No open positions.")
     with trades:
         _table(run, "trades", [{
-            "Fill": o.fill_number, "Filled": local_stamp(o.filled_at, zone), "Ticker": o.symbol, "Order": o.number,
+            "Fill": o.fill_number, "Filled": local_stamp(o.filled_at, zone), "Ticker": name(o.symbol, o.filled_at),
+            "Order": o.number,
             "Type": _order_name(o), "Shares": o.quantity, "Price": float(o.price), "Value": float(o.price * o.quantity),
             "Realized P&L": _number(o.realized), "Cash": float(o.cash_after),
         } for o in run.trades], empty="No orders have filled.")
     with orders:
         _table(run, "orders", [{
-            "Order": o.number, "Ticker": o.symbol, "Type": _order_name(o), "Status": o.status,
+            "Order": o.number, "Ticker": name(o.symbol, o.submitted_at), "Type": _order_name(o), "Status": o.status,
             "Shares": o.quantity, "Filled shares": o.filled_quantity, "Unfilled shares": o.remaining,
             "Average fill price": _number(o.price), "Limit": float(o.limit), "Stop": _number(o.stop),
             "Submitted": local_stamp(o.submitted_at, zone), "Placed": local_stamp(o.placed_at, zone),
@@ -184,7 +210,7 @@ def _saved_research(research):
         from dashboard.batch_analysis.results import render_run_results
         from dashboard.batch_analysis.state import analysis_memory
 
-        render_run_results(store, analyses[selected], analysis_memory(research))
+        render_run_results(store, analyses[selected], analysis_memory(research), pipeline=research.pipeline)
     elif selected:
         from dashboard.pages.backtest import _show_result
 
@@ -212,12 +238,13 @@ def history(simulator):
               for r in results}
     chosen = st.selectbox("Inspect simulation", list(labels), format_func=labels.get, key="simulation-result")
     run = simulator.result(chosen)
+    research = simulator.research(run)
+    labels, periods = simulation_tickers(research, run)
     with st.expander(f"Selected tickers ({len(run.by_symbol):,})"):
-        st.text(", ".join(run.by_symbol))
+        st.text(", ".join(ticker_label(s, labels) for s in run.by_symbol))
     metrics(run)
     growth(run)
-    ledgers(run)
-    research = simulator.research(run)
+    ledgers(run, labels, periods)
     _saved_research(research)
     try:
         histories = research.list_screen_histories()

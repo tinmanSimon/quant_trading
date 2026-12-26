@@ -1,0 +1,90 @@
+{
+  "snapshot": "d708fcbe2e34ee1cb32223e5f1070d9de3cb0fa6c14ec42c344fd1ddd08183b7",
+  "initial_review": {
+    "separated": 126,
+    "same identity with OTC": 359,
+    "later issuer only": 3,
+    "same identity with OTC by name": 4,
+    "same identity": 1
+  },
+  "separated": {
+    "2": 171,
+    "3": 8
+  },
+  "delisting_dates": 3131,
+  "otc_observed": 380,
+  "otc_daily_saved": 379,
+  "otc_all_four": 295,
+  "all_four": 8257,
+  "prior_coverage": {
+    "15m": {
+      "prior_active_tickers": 5228,
+      "prior_tickers_missing": [],
+      "original_build_tickers": 5304,
+      "original_build_missing": [],
+      "original_tickers_saved": 8075,
+      "new_original_tickers": 2847
+    },
+    "1h": {
+      "prior_active_tickers": 5228,
+      "prior_tickers_missing": [],
+      "original_build_tickers": 5304,
+      "original_build_missing": [],
+      "original_tickers_saved": 8075,
+      "new_original_tickers": 2847
+    },
+    "4h": {
+      "prior_active_tickers": 5228,
+      "prior_tickers_missing": [],
+      "original_build_tickers": 5304,
+      "original_build_missing": [],
+      "original_tickers_saved": 8075,
+      "new_original_tickers": 2847
+    },
+    "1d": {
+      "prior_active_tickers": 5567,
+      "prior_tickers_missing": [],
+      "original_build_tickers": 5640,
+      "original_build_missing": [],
+      "original_tickers_saved": 8492,
+      "new_original_tickers": 2925
+    }
+  },
+  "warning_messages": {
+    "15m": {
+      "other": 33,
+      "split": 1
+    },
+    "1h": {
+      "incomplete_schedule": 8257,
+      "outside_sessions": 8144,
+      "other": 33,
+      "split": 1
+    },
+    "4h": {
+      "incomplete_schedule": 8257,
+      "outside_sessions": 8144,
+      "other": 33,
+      "split": 1
+    },
+    "1d": {
+      "other": 33,
+      "split": 1
+    }
+  },
+  "resampling": {
+    "1h": {
+      "tickers_with_partial_bars": 7407,
+      "partial_bars": 9860374,
+      "full_bars": 24361874
+    },
+    "4h": {
+      "tickers_with_partial_bars": 7421,
+      "partial_bars": 4859192,
+      "full_bars": 5857925
+    }
+  },
+  "split_warning_tickers": [
+    "MCVT_2025"
+  ]
+}

@@ -1,0 +1,16 @@
+[
+  {
+    "checksum": "9179bec7f445f37a84221d40612faf7b6bdde5549d3477370f7151ee4f1a6d6b",
+    "coverage": 5640,
+    "events": 38745,
+    "reference_date": "2026-12-22",
+    "file_sha256": "e3992ab8ca21dcfc435a5392f5cb2e30de14b63bad8970bd02facc99affd88f1"
+  },
+  {
+    "checksum": "d708fcbe2e34ee1cb32223e5f1070d9de3cb0fa6c14ec42c344fd1ddd08183b7",
+    "coverage": 8676,
+    "events": 43578,
+    "reference_date": "2026-12-24",
+    "file_sha256": "8de8334fdfb5c5361a88acf79772b23b5c790248cb7ef118b1c299dbe8991ed0"
+  }
+]

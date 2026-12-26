@@ -6,7 +6,7 @@ from streamlit.testing.v1 import AppTest
 
 from research.simulation import Simulator
 from test_dashboard_historic_simulation import _APP, _check, page, start, workspace
-from test_dashboard_screening import _choose, _run, _settle, definition
+from test_dashboard_screening import _choose, _run, _select_rows, _settle, definition
 from test_dashboard_simulation_page_refresh import _advance
 
 
@@ -57,6 +57,7 @@ def test_send_saved_matches_uses_inspected_close_without_rerunning_screen(defini
     definition.write_text("raise Exception('history should not execute the files')")
     close = next(box for box in app.selectbox if box.label == "Completed close")
     _check(close.set_value(datetime(2024, 1, 4, 21, tzinfo=UTC)).run())
+    _select_rows(app, "screen-history", 1)
     _check(app.button(key="screen-history-market").click().run())
     assert app.selectbox(key="browse-symbol").options == ["XYZ", "ABC"]
 

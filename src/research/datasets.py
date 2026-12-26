@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from contextlib import contextmanager, ExitStack
 from hashlib import sha256
 from pathlib import Path
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 import json
 from typing import Mapping
@@ -16,6 +16,8 @@ import polars as pl
 from research.progress import report_progress
 
 from data_pipeline import DataPipeline, DataQuery, DataRequest, validate_ohlcv
+from data_pipeline.exceptions import DataPipelineError
+from data_pipeline.security_master import is_security_id
 from data_pipeline.storage.recipes import compact_metadata
 from data_pipeline.storage.validation_cache import source_fingerprint
 
@@ -65,6 +67,37 @@ class DatasetSnapshot:
     availability: Mapping[str, np.ndarray] = field(default_factory=dict)
     observed: Mapping[str, np.ndarray] = field(default_factory=dict)
     entry_readiness: Mapping[str, np.ndarray] = field(default_factory=dict)
+
+
+def resolve_histories(pipeline, symbols, *, provider, pipeline_id, start, end, instruments=None):
+    """Translate aliases once, on the execution window and before any warm-up.
+
+    The feed, positions, queued orders, indicators and cache keys then all
+    use the same permanent ID. The replay facade never exposes a future
+    security master. A pipeline without an identity contract is unchanged.
+    """
+    lookup = getattr(pipeline, "security_master", None)
+    if not pipeline_id or provider != "massive" or lookup is None:
+        return symbols, instruments
+    try:
+        master = lookup(pipeline_id)
+        if master is None:
+            return symbols, instruments
+        begin = start.astimezone(UTC).date()
+        last = (end.astimezone(UTC) - timedelta(microseconds=1)).date()
+        selected = master.resolve(symbols, start=begin, end=last)
+        if instruments:
+            instruments = dict(instruments)
+            for name in symbols:
+                if name in instruments and not is_security_id(name):
+                    sid, = master.resolve([name], start=begin, end=last)
+                    original = instruments[name]
+                    mapped = Instrument(sid, original.calendar, original.currency)
+                    if original.symbol != name or instruments.setdefault(sid, mapped) != mapped:
+                        raise ResearchError(f"Conflicting instrument definitions for {name} and {sid}.")
+        return selected, instruments
+    except DataPipelineError as exc:
+        raise ResearchError(str(exc)) from exc
 
 
 def normalize_tickers(tickers, *, provider: str, start: datetime, end: datetime,
@@ -207,6 +240,11 @@ def prepare_snapshot(pipeline: DataPipeline, *, tickers, start: datetime, end: d
                       layer=layer, pipeline_id=pipeline_id)
     pipeline_id = query.pipeline_id
     start, end, timeframe, provider = query.start, query.end, query.timeframe, query.provider
+    if pipeline_id and not all(is_security_id(s) for s in symbols):
+        symbols, instruments = resolve_histories(
+            pipeline, symbols, provider=provider, pipeline_id=pipeline_id,
+            start=start, end=end, instruments=instruments,
+        )
     fill_gaps = fill_isolated_intraday_bars and timeframe != "1d"
     synthetic_bars = {}
     availability, observed, unavailable_bars = {}, {}, {}

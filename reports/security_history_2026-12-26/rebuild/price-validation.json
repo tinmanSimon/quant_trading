@@ -1,0 +1,34 @@
+{
+  "snapshot": "0268ccda81e56e799e05c32dea334412bbe66f390643b8e1c07f7f44e0d764c1",
+  "reference_date": "2026-12-24",
+  "sessions": 1251,
+  "feeds": {
+    "1d": {
+      "pipeline_id": "007dfcfb65c03512c69bd96f0a2058cfcc1e05751bba2b27a43681368238280d",
+      "tickers": 8107,
+      "rows": 6456349,
+      "not_saved": 0
+    },
+    "15m": {
+      "pipeline_id": "007dfcfb65c03512c69bd96f0a2058cfcc1e05751bba2b27a43681368238280d",
+      "tickers": 8104,
+      "rows": 154479833,
+      "not_saved": 0
+    },
+    "1h": {
+      "pipeline_id": "2439098959dfc45310d5538916fde79a608a62d688151af815bee6e6210182d5",
+      "tickers": 8104,
+      "rows": 39166223,
+      "not_saved": 0
+    },
+    "4h": {
+      "pipeline_id": "7c336724812e84aa2f9440e49e809aa26a8da5851a08feee24be449f71a1268d",
+      "tickers": 8104,
+      "rows": 12263329,
+      "not_saved": 0
+    }
+  },
+  "failures": {},
+  "seconds": 52.03,
+  "passed": true
+}

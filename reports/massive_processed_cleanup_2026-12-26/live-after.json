@@ -1,0 +1,38 @@
+{
+  "allocated_bytes": {
+    "other_processed": 36417536,
+    "raw": 8527437824,
+    "verified": 4344152064
+  },
+  "file_bytes": {
+    "other_processed": 36211628,
+    "raw": 8412298840,
+    "verified": 4278227643
+  },
+  "groups": {
+    "other_processed": {
+      "active": 98,
+      "catalog_and_content_hash": "41a754bbbc463d9809dc9dfc52d46fdafcc2cc482880c4b6d8fa8ba7c28015ff",
+      "files": 98,
+      "pipelines": 2,
+      "rows": 1329980
+    },
+    "raw": {
+      "active": 39865,
+      "catalog_and_content_hash": "d018c6d84e899af18b122a62a7515d931155fbe76fdd33b173db6dc464603e07",
+      "files": 56466,
+      "pipelines": 0,
+      "rows": 537970537
+    },
+    "verified": {
+      "active": 32339,
+      "catalog_and_content_hash": "a668fc057e2b6a2164769af7c56d5bc26e66b41738efdca9f38c29707e96cc92",
+      "files": 32339,
+      "pipelines": 4,
+      "rows": 212475547
+    }
+  },
+  "keep_hash": "492e76facb188efe695aee6d9e915e8b64492d352a769eb1e77aa2bdb9c6a8b6",
+  "linked_entries": {},
+  "sha256_catalog": "492e76facb188efe695aee6d9e915e8b64492d352a769eb1e77aa2bdb9c6a8b6"
+}

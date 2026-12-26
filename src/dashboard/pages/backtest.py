@@ -1,6 +1,8 @@
 """Configure local backtests and present their results."""
 
 from collections import Counter, defaultdict
+from dataclasses import replace
+from datetime import timedelta
 from hashlib import sha256
 import json
 
@@ -10,6 +12,12 @@ import streamlit as st
 from dashboard.backtest_tables import local_datasets, paged_table
 from dashboard.charts import CHART_CONFIG, line_chart
 from dashboard.components.decision_audit import order_evidence, rebalance_evidence
+from dashboard.components.listing_status import listing_dates
+from dashboard.components.security_histories import (
+    catalog_labels, dated_names, master_labels, period_labels, raw_universe, selected_master, show_periods,
+    ticker_label, ticker_text,
+)
+from data_pipeline.exceptions import DataPipelineError
 from dashboard.components.order_rejections import rejection_columns, show_rejections
 from dashboard.components.research_mode import research_mode_control, show_research_mode
 from dashboard.components.run_archive import run_downloads
@@ -83,11 +91,11 @@ def _gap_count(stamps):
     return stamps["count"] if isinstance(stamps, dict) else len(stamps)
 
 
-def _show_entry_windows(manifest, key, ui):
+def _show_entry_windows(manifest, key, ui, labels=None):
     windows = manifest["entry_windows"]
     feeds = {manifest["timeframe"]: manifest, **manifest.get("additional_feeds", {})}
     symbols = sorted(windows, key=lambda s: (windows[s], s))
-    columns = {"ticker": symbols, "Potential opens": [windows[s] for s in symbols]}
+    columns = {"ticker": [ticker_label(s, labels) for s in symbols], "Potential opens": [windows[s] for s in symbols]}
     for tf, feed in feeds.items():
         for field, title in (("unavailable_bars", "Missing"), ("synthetic_bars", "Filled"),
                              ("partial_bars", "Partial"), ("stale_closes", "Missing final 15m")):
@@ -215,6 +223,15 @@ def _show_strategy_ranking(run, ui):
     return ui.selectbox("Inspect result", indices, format_func=labels.__getitem__, key=f"result-{run.run_id}")
 
 
+def _named_columns(frame, labels):
+    """Translate display rows after portfolio grouping and pagination."""
+    if not labels:
+        return frame
+    fields = {"ticker", "symbol", "message", "reason", "signal_evidence"}
+    return frame.with_columns(pl.Series(name, [ticker_text(value, labels) for value in frame[name]], dtype=pl.String)
+                              for name in fields.intersection(frame.columns) if frame.schema[name] == pl.String)
+
+
 def _show_result(run, *, ui=st):
     st = ui
     st.subheader(f"Run {run.run_id}")
@@ -223,6 +240,20 @@ def _show_result(run, *, ui=st):
         run_downloads(run, st)
     show_research_mode(run.manifest, ui=st)
     manifest = run.manifest
+    histories = manifest.get("security_history", {})
+    labels = period_labels(set(manifest.get("requested_tickers", manifest.get("tickers", ()))) | set(histories), {
+        sid: [(p["start"], p["end"], p["ticker"]) for p in path] for sid, path in histories.items()
+    })
+
+    def label_trades(page):
+        return _named_columns(dated_names(page, manifest), labels)
+
+    if histories:
+        with st.expander("Ticker history during this run"):
+            st.dataframe([{"Security": ticker_label(sid, labels), "Ticker": p["ticker"], "From": p["start"],
+                           "Through": p["end"], "Market": p["market"]}
+                          for sid, periods in histories.items() for p in periods],
+                         hide_index=True)
     batch = "rank" in run.comparison.columns and "result_index" in run.comparison.columns
     detail_key = run.run_id
     if batch:
@@ -274,7 +305,7 @@ def _show_result(run, *, ui=st):
     if stale := manifest.get("stale_positions"):
         st.warning(f"Open positions with stale prices at the end of the run · {len(stale):,}. "
                    "Final equity uses the last observed close for each of these positions.")
-        values = pl.DataFrame([{"ticker": ticker, **mark} for ticker, mark in stale.items()]).sort(
+        values = pl.DataFrame([{"ticker": ticker_label(ticker, labels), **mark} for ticker, mark in stale.items()]).sort(
             "age_bars", descending=True,
         )
         paged_table(st, values, key=f"stale-positions-{detail_key}", label="Stale positions",
@@ -288,14 +319,15 @@ def _show_result(run, *, ui=st):
         else:
             st.warning("Review the backtest warnings and research assumptions below.")
         with st.expander("Backtest warnings", expanded=True):
-            st.dataframe(pl.DataFrame(warnings, infer_schema_length=None), hide_index=True)
+            st.dataframe(_named_columns(pl.DataFrame(warnings, infer_schema_length=None), labels), hide_index=True)
     ticker_errors = manifest.get("ticker_errors", [])
     if ticker_errors:
         if not show_coverage:
             count = len({issue["ticker"] for issue in ticker_errors})
             st.warning(f"Skipped {count} problematic ticker(s). Results and capital allocation include only tickers that passed validation.")
         st.subheader("Skipped ticker errors")
-        st.dataframe(pl.DataFrame(ticker_errors).select("ticker", "code", "message"), hide_index=True)
+        st.dataframe(_named_columns(pl.DataFrame(ticker_errors).select("ticker", "code", "message"), labels),
+                     hide_index=True)
     if (manifest.get("research_mode", "strict") != "adjusted_price"
             and manifest.get("price_basis") == "processed_transformed_prices"):
         st.info("This run executes at transformed prices. Cash, trade sizes, and account values use those transformed price units.")
@@ -307,7 +339,7 @@ def _show_result(run, *, ui=st):
         st.caption(_short_account_caption())
     st.caption("The strategy uses one shared cash account across all selected tickers. " + return_caption)
     if not batch:
-        st.dataframe(summary_returns(run.comparison), hide_index=True, column_config={
+        st.dataframe(_named_columns(summary_returns(run.comparison), labels), hide_index=True, column_config={
             "total_return_pct": st.column_config.NumberColumn("Total return (%)", format="%.2f%%"),
             **rejection_columns(st),
         })
@@ -318,6 +350,7 @@ def _show_result(run, *, ui=st):
         if batch:
             ticker_summary = ticker_summary.drop("strategy")
         paged_table(st, ticker_summary, key=f"ticker-summary-page-{detail_key}", label="Ticker summary",
+                    transform=label_trades,
                     column_config={
                         "completed_trades": st.column_config.NumberColumn("Completed trades", format="%d"),
                         "profit": st.column_config.NumberColumn("Profit ($)", format="$%.2f"),
@@ -335,7 +368,7 @@ def _show_result(run, *, ui=st):
         if delayed or skipped or manifest.get("entry_windows"):
             with st.expander("Data availability"):
                 if manifest.get("entry_windows"):
-                    _show_entry_windows(manifest, detail_key, st)
+                    _show_entry_windows(manifest, detail_key, st, labels)
                 if delayed:
                     if manifest.get("trade_valid_stretches"):
                         st.write("These tickers start late. Gaps can delay or prevent entries even after the initial warm-up.")
@@ -343,17 +376,21 @@ def _show_result(run, *, ui=st):
                     else:
                         st.write("These tickers begin trading after their available history provides enough warm-up bars.")
                         label = "trading_start"
-                    st.dataframe(pl.DataFrame({"ticker": list(delayed), label: list(delayed.values())}), hide_index=True)
+                    st.dataframe(pl.DataFrame({"ticker": [ticker_label(s, labels) for s in delayed],
+                                               label: list(delayed.values())}), hide_index=True)
                 if skipped:
                     st.write("These tickers were excluded from the run and its capital allocation.")
-                    st.dataframe(pl.DataFrame({"ticker": list(skipped), "reason": list(skipped.values())}),
-                                 hide_index=True)
+                    exclusions = pl.DataFrame({"ticker": list(skipped), "reason": list(skipped.values())})
+                    st.dataframe(_named_columns(exclusions, labels), hide_index=True)
     if not run.results:
         return
     if not batch:
+        def result_label(index):
+            item = run.results[index]
+            return f"{ticker_label(item.symbol, labels)} · {strategy_name(item.strategy_spec)}"
+
         selected = st.selectbox("Inspect result", list(range(len(run.results))),
-                                format_func=lambda index: f"{run.results[index].symbol} · {strategy_name(run.results[index].strategy_spec)}",
-                                key=f"result-{run.run_id}")
+                                format_func=result_label, key=f"result-{run.run_id}")
     result = run.results[selected]
     if result.strategy_spec.get("name") == "file_strategy":
         source = result.strategy_spec["config"]
@@ -408,20 +445,23 @@ def _show_result(run, *, ui=st):
         if "order_number" in schema:
             orders = orders.rename({"order_number": "source_order_number"})
         orders = orders.with_row_index("order_number", offset=1)
+    audit_orders = (orders.with_columns(pl.col("symbol").replace(labels))
+                    if labels and "symbol" in schema else orders)
     if "status" in schema:
-        show_rejections(st, result, orders, key=f"{run.run_id}-{selected}")
+        show_rejections(st, result, audit_orders, key=f"{run.run_id}-{selected}")
     if result.scan_table("rebalances").collect_schema() or manifest.get("mode") == "portfolio":
-        rebalance_evidence(st, result, detail_key)
+        rebalance_evidence(st, result, detail_key, transform=label_trades)
         with st.expander("All factor values, targets and holdings"):
             for name in ("factor_values", "targets", "positions"):
                 title = name.replace("_", " ").title()
                 st.write(title)
-                paged_table(st, result.scan_table(name), key=f"{name}-{run.run_id}-{selected}", label=title)
+                paged_table(st, result.scan_table(name), key=f"{name}-{run.run_id}-{selected}", label=title,
+                            transform=label_trades)
     with st.expander("Trades and orders"):
         completed = result.scan_table("completed_trades")
         if completed.collect_schema():
             st.write("Completed trades")
-            paged_table(st, completed, transform=completed_trade_returns,
+            paged_table(st, completed, transform=lambda page: label_trades(completed_trade_returns(page)),
                         key=f"completed-page-{run.run_id}-{selected}", label="Completed trades", column_config={
                 "net_return_pct": st.column_config.NumberColumn("Net return (%)", format="%.2f%%"),
             })
@@ -432,13 +472,15 @@ def _show_result(run, *, ui=st):
         positions = result.scan_table("open_positions")
         if positions.collect_schema():
             st.write("Open positions")
-            paged_table(st, positions, key=f"positions-page-{run.run_id}-{selected}", label="Open positions")
+            paged_table(st, positions, key=f"positions-page-{run.run_id}-{selected}", label="Open positions",
+                        transform=label_trades)
         st.write("Executed trades")
-        paged_table(st, result.scan_table("trades"), key=f"trades-page-{run.run_id}-{selected}", label="Executed trades")
+        paged_table(st, result.scan_table("trades"), key=f"trades-page-{run.run_id}-{selected}", label="Executed trades",
+                    transform=label_trades)
         st.write("Orders" if reporting != "research" else "Orders excluding rejections")
-        paged_table(st, orders, key=f"orders-page-{run.run_id}-{selected}", label="Orders")
+        paged_table(st, orders, key=f"orders-page-{run.run_id}-{selected}", label="Orders", transform=label_trades)
         if "signal_evidence" in schema and reporting != "research":
-            order_evidence(st, orders, key=f"order-evidence-{run.run_id}-{selected}")
+            order_evidence(st, orders, key=f"order-evidence-{run.run_id}-{selected}", transform=label_trades)
     with st.expander("Account values and metrics"):
         initial_cash = float(result.settings.initial_cash)
         if curve.height:
@@ -459,7 +501,11 @@ def _show_result(run, *, ui=st):
                 st.caption("This manifest is too large to render in the browser. Open the saved file locally.")
                 st.code(str(path))
             else:
-                st.json(run.manifest)
+                if labels:
+                    st.caption("This preview uses ticker names. The saved manifest retains the original keys.")
+                    st.json(ticker_text(json.dumps(run.manifest, default=str), labels))
+                else:
+                    st.json(run.manifest)
 
 
 def _backtest_page(research: Research):
@@ -472,13 +518,17 @@ def _backtest_page(research: Research):
             st.warning(memory.warning)
 
 
-def common_tickers(memory, local, required):
+def common_tickers(memory, local, required, *, master=None, labels=None):
     """Only bulk-select the intersection. Preflight still validates every selected range."""
     present = {tf: set() for tf in required}
     for item in local:
         if item.request.timeframe in present:
             present[item.request.timeframe].add(item.request.symbol)
-    common = sorted(set.intersection(*present.values()))
+
+    def display(symbol):
+        return ticker_label(symbol, labels)
+
+    common = sorted(set.intersection(*present.values()), key=display)
     missing = len(set.union(*present.values())) - len(common)
     st.caption("Local coverage · " + " · ".join(
         f"{tf} {len(present[tf]):,}" for tf in sorted(required)) +
@@ -488,7 +538,12 @@ def common_tickers(memory, local, required):
         return []
     if memory.widget(st.checkbox, "Select all matching tickers", key="backtest-all"):
         return common
-    return memory.widget(st.multiselect, "Local tickers", options=common, default=common[:1], key="backtest-tickers")
+    if master and memory.widget(st.checkbox, "Paste a ticker list", key="backtest-paste-tickers"):
+        names = memory.widget(st.text_area, "Tickers or dated names",
+                              key="backtest-ticker-list", placeholder="AACI_2025, AAPL, MSFT")
+        return _tickers(names, "massive")
+    return memory.widget(st.multiselect, "Local tickers", options=common, default=common[:1],
+                         format_func=display, key="backtest-security-tickers" if master else "backtest-tickers")
 
 
 def _timeframe_pipelines(research, memory, provider, local, required):
@@ -620,6 +675,8 @@ def _render_backtest_page(research: Research, memory):
     if provider is None:
         return
     local = [item for item in local if item.request.provider == provider]
+    if not simulation and layer == "raw" and provider == "massive":
+        local = raw_universe(memory, local, key="backtest-permanent-ids")
     pipeline_id = None
     separate_pipelines = False
     research_mode = "strict"
@@ -707,14 +764,60 @@ def _render_backtest_page(research: Research, memory):
             if snapshot_conflict:
                 st.error(snapshot_conflict)
     st.subheader("Trading universe")
-    tickers = common_tickers(memory, local, required)
+    master = None
+    labels = {}
+    if provider == "massive":
+        try:
+            feeds = [i for i in local if i.request.timeframe in required]
+            master = selected_master(research, feeds)
+            labels = (master_labels(master, (i.request.symbol for i in feeds), dated=True) if master
+                      else catalog_labels(research, feeds))
+        except (DataPipelineError, ResearchError) as error:
+            st.error(ticker_text(error))
+            st.session_state.pop("backtest-run", None)
+            return
+    if master:
+        st.caption("Search by an old or new ticker. Open orders, positions and indicator history "
+                   "stay with the same security across symbol changes. "
+                   "Names and dates shown here are retrospective.")
+        if layer == "raw":
+            st.warning("These histories are unadjusted. For split and dividend adjustments, "
+                       "choose the matching processed pipelines and Adjusted-price research.")
+        elif research_mode == "adjusted_price":
+            st.caption("The adjusted series includes priced distributions. Some use the ex-date open "
+                       "or the closing value of a remaining stake. Those values become available during "
+                       "the session. The backtest does not issue extra securities or settle mergers for cash.")
+    tickers = common_tickers(memory, local, required, master=master, labels=labels)
     extra = "" if simulation else memory.widget(
         st.text_input, "Additional required tickers", key="backtest-extra",
         help="Missing tickers abort preflight unless skipping problematic tickers or allowing missing history at start is enabled.")
+    chosen = list(dict.fromkeys(tickers + _tickers(extra, provider)))
     clocks = {timeframe} if timeframe else {item.execution_timeframe for item in strategies}
     intraday = bool(clocks.intersection(INTRADAY_DURATIONS))
     cutoff = completed_end(simulation.now, clocks, trading_period=trading_period) if simulation else None
     start, end = _date_fields("backtest", intraday="1d" not in clocks, memory=memory, cutoff=cutoff)
+    invalid_name = False
+    if master and chosen and start < end:
+        try:
+            names = len(chosen)
+            chosen = list(master.resolve(chosen, start=start.date(), end=(end - timedelta(microseconds=1)).date()))
+            if names != len(chosen):
+                noun = "holding" if len(chosen) == 1 else "holdings"
+                st.caption(f"{names:,} names resolved to {len(chosen):,} distinct {noun}.")
+        except DataPipelineError as error:
+            st.error(ticker_text(error, labels))
+            chosen = []
+            invalid_name = True
+    chosen_set = set(chosen)
+    selected_items = [item for item in local
+                      if item.request.timeframe in required and item.request.symbol in chosen_set]
+    if master:
+        show_periods(research, master, chosen)
+    elif dates := listing_dates(research, selected_items):
+        with st.expander(f"Delisting and OTC dates · {len(dates):,} selected"):
+            st.caption("These dates are retrospective. They do not change eligibility or trade execution.")
+            st.dataframe([{"Ticker": symbol, "Delisted on": delisted, "First known OTC date": otc}
+                          for symbol, (delisted, otc) in sorted(dates.items())], hide_index=True)
     if len(clocks) > 1:
         st.caption("Each strategy trades on its own interval within the same date range. "
                    "All accounts use the tickers that pass the combined data checks.")
@@ -759,13 +862,10 @@ def _render_backtest_page(research: Research, memory):
         st.caption("Every interval uses this pipeline. Preflight checks raw parents, bar coverage and warm-up.")
     if len(required) > 1:
         st.caption("Regular sessions only. Preflight excludes bars outside trading hours and checks the session grid.")
-    chosen = list(dict.fromkeys(tickers + _tickers(extra, provider)))
-    chosen_set = set(chosen)
     pipeline_selection = pipeline_id if pipeline_ids is None else tuple(sorted(pipeline_ids.items()))
     source_identity = (layer, provider, pipeline_selection, research_mode, timeframe, tuple(chosen), start, end,
                        skip_initial_missing_bars, skip_problematic_tickers, trading_period,
-                       tuple(sorted(item.dataset_id for item in local
-                                    if item.request.timeframe in required and item.request.symbol in chosen_set)))
+                       tuple(sorted(item.dataset_id for item in selected_items)))
     st.session_state["backtest-source-identity"] = source_identity
     options = _execution(memory, mode)
     reports, engines, snapshots, timings = st.columns(4, vertical_alignment="bottom")
@@ -800,7 +900,7 @@ def _render_backtest_page(research: Research, memory):
     signature = sha256(json.dumps([source_identity, spec, {
         **options, "settings": options["settings"].to_dict(),
     }], sort_keys=True, default=str).encode()).hexdigest()
-    blocked = bool(required - available or snapshot_conflict)
+    blocked = bool(required - available or snapshot_conflict or invalid_name)
     submitted = st.button("Validate all data and run", type="primary", key="backtest-submit", disabled=blocked)
     if signature != memory.values.get("last_run_signature") or submitted:
         st.session_state.pop("backtest-run", None)
@@ -830,6 +930,10 @@ def _render_backtest_page(research: Research, memory):
         st.session_state.pop("backtest-batch-catalogs", None)
         st.session_state.pop("backtest-screen-catalog", None)
         progress_display = BacktestProgressDisplay(st)
+
+        def display_progress(event):
+            progress_display(replace(event, symbol=ticker_label(event.symbol, labels)) if event.symbol else event)
+
         try:
             with st.spinner("Checking local data and running the backtest…"):
                 run = research.backtest(chosen, strategies=strategies, start=start, end=end,
@@ -837,7 +941,7 @@ def _render_backtest_page(research: Research, memory):
                                         layer=layer, pipeline_id=pipeline_id, research_mode=research_mode,
                                         skip_initial_missing_bars=skip_initial_missing_bars,
                                         skip_problematic_tickers=skip_problematic_tickers, trading_period=trading_period,
-                                        progress=progress_display, **options)
+                                        progress=display_progress, **options)
             st.session_state["backtest-run"] = run
             memory.values.update(last_run_id=run.run_id, last_run_signature=signature)
         except PreflightError as error:
@@ -846,16 +950,16 @@ def _render_backtest_page(research: Research, memory):
             st.error("Backtest aborted: the required data did not pass preflight.")
             report = getattr(error, "report", None)
             if report is not None:
-                st.dataframe(report.to_frame(), hide_index=True)
+                st.dataframe(_named_columns(report.to_frame(), labels), hide_index=True)
                 if report.warnings:
                     st.warning("Preflight warnings")
-                    st.dataframe(pl.DataFrame(report.warnings), hide_index=True)
+                    st.dataframe(_named_columns(pl.DataFrame(report.warnings), labels), hide_index=True)
             else:
-                st.error(str(error))
+                st.error(ticker_text(error, labels))
         except (ResearchError, ValueError, TypeError) as error:
             progress_display.stop()
             st.session_state.pop("backtest-run", None)
-            st.error(f"Backtest aborted: {error}")
+            st.error(f"Backtest aborted: {ticker_text(error, labels)}")
     run_id = memory.values.get("last_run_id")
     if run_id:
         run = st.session_state.get("backtest-run")

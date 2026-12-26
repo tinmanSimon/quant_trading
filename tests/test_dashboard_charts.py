@@ -1,12 +1,50 @@
 """Chart construction must faithfully represent stored bars and their labels."""
 
 from datetime import UTC, date, datetime, timedelta
+import json
 
 import polars as pl
 import pytest
 from polars.testing import assert_frame_equal
 
-from dashboard.charts import CHART_CONFIG, bar_table, display_timestamps, price_chart
+from dashboard.charts import CHART_CONFIG, bar_table, dated_bar_symbols, display_timestamps, price_chart
+from dashboard.charts.component import window_payload
+from dashboard.charts.series import ChartSeries
+
+
+def test_chart_names_do_not_publish_the_series_security_id(sample_ohlcv_frame):
+    sid = "SID_" + "A" * 32
+    frame = sample_ohlcv_frame.with_columns(symbol=pl.lit(sid))
+    series = ChartSeries(frame, timeframe="1h")
+    payload = window_payload(series, chart_id="snapshot", timeframe="1h", timezone="UTC", title="NEW · 1h")
+    assert payload["figure"]["layout"]["title"]["text"] == "NEW · 1h"
+    assert sid not in json.dumps(payload)
+    assert sid not in price_chart(frame, timeframe="1h", title=f"{sid} · 1h").to_json()
+    assert_frame_equal(series.frame, frame)
+
+
+@pytest.mark.parametrize(("timeframe", "transition"), [
+    ("1d", datetime(2026, 12, 7, tzinfo=UTC)),  # Session labels remain UTC dates.
+    ("1h", datetime(2024, 1, 5, 5, tzinfo=UTC)),  # Midnight in New York.
+    ("15m", datetime(2026, 12, 7, 2, tzinfo=UTC)),  # New overnight session at 21:00 ET.
+])
+def test_bar_table_and_export_use_the_traded_ticker_across_renames(sample_ohlcv_frame, timeframe, transition):
+    sid = "SID_" + "1" * 32
+    day = transition.date()
+    stamps = [transition - timedelta(days=2), transition - timedelta(days=1), transition]
+    if timeframe != "1d":
+        stamps[1] = transition - timedelta(minutes=15)
+    frame = sample_ohlcv_frame.with_columns(symbol=pl.lit(sid), timestamp=pl.Series(stamps))
+    previous = day - timedelta(days=1)
+    periods = ((previous, previous, "OLD"), (day, day, "NEW"))
+    export = dated_bar_symbols(frame, timeframe=timeframe, periods=periods)
+    assert export["symbol"].to_list() == ["Unknown ticker", "OLD", "NEW"]
+    assert sid not in export.write_csv()
+    assert_frame_equal(export.drop("symbol"), frame.drop("symbol"))
+    table = bar_table(export, timeframe=timeframe, timezone="Asia/Shanghai")
+    assert table["symbol"].to_list() == export["symbol"].to_list()
+    assert frame["symbol"].to_list() == [sid] * 3
+    assert_frame_equal(dated_bar_symbols(sample_ohlcv_frame, timeframe=timeframe), sample_ohlcv_frame)
 
 
 def test_chart_preserves_every_numeric_value_and_does_not_mutate(sample_ohlcv_frame):

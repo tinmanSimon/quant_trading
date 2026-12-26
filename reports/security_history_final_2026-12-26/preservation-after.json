@@ -1,0 +1,15 @@
+{
+  "files": 98789,
+  "layers": {
+    "processed": 74705,
+    "raw": 24084
+  },
+  "total_bytes": 12488736236,
+  "catalog_changes": 0,
+  "file_changes": 0,
+  "examples": {
+    "catalog": [],
+    "files": []
+  },
+  "baseline_sha256": "534855011d7678e967e311b3e9047bc11b3cab894fe268b5b3f795d9ad257c0f"
+}

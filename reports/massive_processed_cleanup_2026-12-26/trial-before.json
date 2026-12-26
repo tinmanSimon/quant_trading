@@ -1,0 +1,30 @@
+{
+  "allocated_bytes": {
+    "old_massive": 4342308864,
+    "raw": 4871745536
+  },
+  "deletion_index_sha256": "8b6a66d73910d20afcbafa74d177928d9e35aa2033aaf16f0097354b61fb628f",
+  "file_bytes": {
+    "old_massive": 4276375153,
+    "raw": 4803115475
+  },
+  "groups": {
+    "old_massive": {
+      "active": 32351,
+      "catalog_and_content_hash": "aed97547c2e80b862bfc1320d20b45666c2713ef88dcdbcd3f01f073a5f806ec",
+      "files": 32351,
+      "pipelines": 4,
+      "rows": 212437592
+    },
+    "raw": {
+      "active": 33620,
+      "catalog_and_content_hash": "c7d41f477c00cb7d87fce9b15e1d477c86bcc85a0148cec15ff61270328f2722",
+      "files": 33620,
+      "pipelines": 0,
+      "rows": 303125402
+    }
+  },
+  "keep_hash": "c7d41f477c00cb7d87fce9b15e1d477c86bcc85a0148cec15ff61270328f2722",
+  "linked_entries": {},
+  "sha256_catalog": "5caddb8abdbf3f757505a6107205d494eecf445964750be6ef317a89e3c9a230"
+}

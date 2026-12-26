@@ -1,0 +1,447 @@
+{
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "reference_date": "2026-12-24",
+  "feeds": {
+    "1d": {
+      "pipeline_id": "2e801677a15243bfe7a1fe9842a3530f9d2e764c03a3f969c0a06973878bc203",
+      "requested": 8087,
+      "report_path": "/home/simon/Documents/projects/quant_trading/.local/security-history-verified-2026-12-26/corrected/processing_reports/86799411079744228c816cf915fd6324.json",
+      "saved": 8087,
+      "reused": 0,
+      "warned": 52,
+      "verified": 8087,
+      "failed": 0,
+      "invalid": 0,
+      "rows": 6464312
+    },
+    "15m": {
+      "pipeline_id": "ab3255419d51985f8d627f504868cbd180e4ac471bdb67a53118ee8b84c07fd7",
+      "requested": 8084,
+      "report_path": "/home/simon/Documents/projects/quant_trading/.local/security-history-verified-2026-12-26/corrected/processing_reports/b2ac1a8ce5a444c9a01f3c5447b78967.json",
+      "saved": 8084,
+      "reused": 0,
+      "warned": 52,
+      "suspension_filter": {
+        "security_master": "d671700f172e3a0fa12f4c7b4663db2e80adc25603ec283c2fcc179e131f2b94",
+        "orders": [
+          {
+            "security_id": "SID_1CB51714758345C1983AEFF89A1B5FC3",
+            "start": "2024-10-08T08:00:00+00:00",
+            "end": "2024-10-22T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2024/34-101272.pdf"
+          },
+          {
+            "security_id": "SID_1DC2AC7FDFF8469888B7081BBA9F8014",
+            "start": "2025-11-12T09:00:00+00:00",
+            "end": "2025-11-26T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104176.pdf"
+          },
+          {
+            "security_id": "SID_317CB10A0C824386BA052D79B5801639",
+            "start": "2023-11-14T09:00:00+00:00",
+            "end": "2023-11-29T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2023/34-98920.pdf"
+          },
+          {
+            "security_id": "SID_3559AAECB6294DAC83B138A5EA65A4FC",
+            "start": "2025-10-06T08:00:00+00:00",
+            "end": "2025-10-18T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104165.pdf"
+          },
+          {
+            "security_id": "SID_3DD2D2C56D3A4FAA860453AD7990E9CB",
+            "start": "2023-05-12T13:30:00+00:00",
+            "end": "2023-05-26T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2023/34-97493.pdf"
+          },
+          {
+            "security_id": "SID_4B78231FA87E43878E3BA484513E2DE3",
+            "start": "2025-12-05T09:00:00+00:00",
+            "end": "2025-12-19T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104317.pdf"
+          },
+          {
+            "security_id": "SID_4F5A61A1C3E242EA806BE58D74E1698C",
+            "start": "2026-12-15T01:00:00+00:00",
+            "end": "2026-12-29T01:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-107167.pdf"
+          },
+          {
+            "security_id": "SID_56923324D1C841E8B855802339DC3062",
+            "start": "2026-02-02T09:00:00+00:00",
+            "end": "2026-02-03T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-104763.pdf"
+          },
+          {
+            "security_id": "SID_5EDF052B5D094026BD17D210F3A37697",
+            "start": "2025-09-29T08:00:00+00:00",
+            "end": "2025-10-11T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104113.pdf"
+          },
+          {
+            "security_id": "SID_6225D925124243B6BCD189BD5A464044",
+            "start": "2025-10-06T08:00:00+00:00",
+            "end": "2025-10-18T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104163.pdf"
+          },
+          {
+            "security_id": "SID_63D5518CAE8B4AE58CC029528BCCAF1B",
+            "start": "2024-09-06T13:30:00+00:00",
+            "end": "2024-09-20T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2024/34-100956.pdf"
+          },
+          {
+            "security_id": "SID_6E5265CA36A94B46BF0B3F98BE647ABA",
+            "start": "2025-11-17T09:00:00+00:00",
+            "end": "2025-12-02T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104180.pdf"
+          },
+          {
+            "security_id": "SID_751AD6D09A4048C7A16367BA18CF64A7",
+            "start": "2026-10-15T08:00:00+00:00",
+            "end": "2026-10-29T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-106668.pdf"
+          },
+          {
+            "security_id": "SID_764BED6D79714DFBABE876E0D58B97A4",
+            "start": "2026-06-12T08:00:00+00:00",
+            "end": "2026-06-27T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-105675.pdf"
+          },
+          {
+            "security_id": "SID_85C84A16BE6044979A94643ECD7C2119",
+            "start": "2025-10-09T08:00:00+00:00",
+            "end": "2025-10-23T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104166.pdf"
+          },
+          {
+            "security_id": "SID_8C8E5C04AA6A424CAF645D012110577F",
+            "start": "2025-10-06T08:00:00+00:00",
+            "end": "2025-10-18T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104164.pdf"
+          },
+          {
+            "security_id": "SID_AF6CDF1C012D4354AD73A7035B79584F",
+            "start": "2025-09-29T08:00:00+00:00",
+            "end": "2025-10-11T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104112.pdf"
+          },
+          {
+            "security_id": "SID_D614B202E5A5404BB66EE222E5F71D66",
+            "start": "2026-01-15T09:00:00+00:00",
+            "end": "2026-01-30T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-104613.pdf"
+          },
+          {
+            "security_id": "SID_DFA5B02617EE41A69184B95D62BC4665",
+            "start": "2025-10-23T08:00:00+00:00",
+            "end": "2025-11-06T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104169.pdf"
+          },
+          {
+            "security_id": "SID_EE83FB245EB14B79983B7DB389889BAE",
+            "start": "2025-10-09T08:00:00+00:00",
+            "end": "2025-10-23T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104167.pdf"
+          },
+          {
+            "security_id": "SID_FF8B5B2CCEAE4AC8AE876663F92C90C3",
+            "start": "2025-10-17T08:00:00+00:00",
+            "end": "2025-10-31T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104168.pdf"
+          }
+        ]
+      },
+      "verified": 8084,
+      "failed": 0,
+      "invalid": 0,
+      "rows": 154541741
+    },
+    "1h": {
+      "pipeline_id": "551c7af7f4bf6994eeb7a6c1717593efb41b4653c04f486f0968611aad860f82",
+      "requested": 8084,
+      "report_path": "/home/simon/Documents/projects/quant_trading/.local/security-history-verified-2026-12-26/corrected/processing_reports/b755a53809014f158b4f65ca9d68c448.json",
+      "saved": 8084,
+      "reused": 0,
+      "warned": 8084,
+      "suspension_filter": {
+        "security_master": "d671700f172e3a0fa12f4c7b4663db2e80adc25603ec283c2fcc179e131f2b94",
+        "orders": [
+          {
+            "security_id": "SID_1CB51714758345C1983AEFF89A1B5FC3",
+            "start": "2024-10-08T08:00:00+00:00",
+            "end": "2024-10-22T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2024/34-101272.pdf"
+          },
+          {
+            "security_id": "SID_1DC2AC7FDFF8469888B7081BBA9F8014",
+            "start": "2025-11-12T09:00:00+00:00",
+            "end": "2025-11-26T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104176.pdf"
+          },
+          {
+            "security_id": "SID_317CB10A0C824386BA052D79B5801639",
+            "start": "2023-11-14T09:00:00+00:00",
+            "end": "2023-11-29T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2023/34-98920.pdf"
+          },
+          {
+            "security_id": "SID_3559AAECB6294DAC83B138A5EA65A4FC",
+            "start": "2025-10-06T08:00:00+00:00",
+            "end": "2025-10-18T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104165.pdf"
+          },
+          {
+            "security_id": "SID_3DD2D2C56D3A4FAA860453AD7990E9CB",
+            "start": "2023-05-12T13:30:00+00:00",
+            "end": "2023-05-26T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2023/34-97493.pdf"
+          },
+          {
+            "security_id": "SID_4B78231FA87E43878E3BA484513E2DE3",
+            "start": "2025-12-05T09:00:00+00:00",
+            "end": "2025-12-19T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104317.pdf"
+          },
+          {
+            "security_id": "SID_4F5A61A1C3E242EA806BE58D74E1698C",
+            "start": "2026-12-15T01:00:00+00:00",
+            "end": "2026-12-29T01:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-107167.pdf"
+          },
+          {
+            "security_id": "SID_56923324D1C841E8B855802339DC3062",
+            "start": "2026-02-02T09:00:00+00:00",
+            "end": "2026-02-03T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-104763.pdf"
+          },
+          {
+            "security_id": "SID_5EDF052B5D094026BD17D210F3A37697",
+            "start": "2025-09-29T08:00:00+00:00",
+            "end": "2025-10-11T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104113.pdf"
+          },
+          {
+            "security_id": "SID_6225D925124243B6BCD189BD5A464044",
+            "start": "2025-10-06T08:00:00+00:00",
+            "end": "2025-10-18T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104163.pdf"
+          },
+          {
+            "security_id": "SID_63D5518CAE8B4AE58CC029528BCCAF1B",
+            "start": "2024-09-06T13:30:00+00:00",
+            "end": "2024-09-20T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2024/34-100956.pdf"
+          },
+          {
+            "security_id": "SID_6E5265CA36A94B46BF0B3F98BE647ABA",
+            "start": "2025-11-17T09:00:00+00:00",
+            "end": "2025-12-02T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104180.pdf"
+          },
+          {
+            "security_id": "SID_751AD6D09A4048C7A16367BA18CF64A7",
+            "start": "2026-10-15T08:00:00+00:00",
+            "end": "2026-10-29T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-106668.pdf"
+          },
+          {
+            "security_id": "SID_764BED6D79714DFBABE876E0D58B97A4",
+            "start": "2026-06-12T08:00:00+00:00",
+            "end": "2026-06-27T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-105675.pdf"
+          },
+          {
+            "security_id": "SID_85C84A16BE6044979A94643ECD7C2119",
+            "start": "2025-10-09T08:00:00+00:00",
+            "end": "2025-10-23T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104166.pdf"
+          },
+          {
+            "security_id": "SID_8C8E5C04AA6A424CAF645D012110577F",
+            "start": "2025-10-06T08:00:00+00:00",
+            "end": "2025-10-18T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104164.pdf"
+          },
+          {
+            "security_id": "SID_AF6CDF1C012D4354AD73A7035B79584F",
+            "start": "2025-09-29T08:00:00+00:00",
+            "end": "2025-10-11T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104112.pdf"
+          },
+          {
+            "security_id": "SID_D614B202E5A5404BB66EE222E5F71D66",
+            "start": "2026-01-15T09:00:00+00:00",
+            "end": "2026-01-30T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-104613.pdf"
+          },
+          {
+            "security_id": "SID_DFA5B02617EE41A69184B95D62BC4665",
+            "start": "2025-10-23T08:00:00+00:00",
+            "end": "2025-11-06T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104169.pdf"
+          },
+          {
+            "security_id": "SID_EE83FB245EB14B79983B7DB389889BAE",
+            "start": "2025-10-09T08:00:00+00:00",
+            "end": "2025-10-23T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104167.pdf"
+          },
+          {
+            "security_id": "SID_FF8B5B2CCEAE4AC8AE876663F92C90C3",
+            "start": "2025-10-17T08:00:00+00:00",
+            "end": "2025-10-31T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104168.pdf"
+          }
+        ]
+      },
+      "verified": 8084,
+      "failed": 0,
+      "invalid": 0,
+      "rows": 39193515
+    },
+    "4h": {
+      "pipeline_id": "71eb686bae5aabeaf80d4d131f09ddc8bc437cd24e58310df723ef251676e70d",
+      "requested": 8084,
+      "report_path": "/home/simon/Documents/projects/quant_trading/.local/security-history-verified-2026-12-26/corrected/processing_reports/a61819332fee4526a36020897840188e.json",
+      "saved": 8084,
+      "reused": 0,
+      "warned": 8084,
+      "suspension_filter": {
+        "security_master": "d671700f172e3a0fa12f4c7b4663db2e80adc25603ec283c2fcc179e131f2b94",
+        "orders": [
+          {
+            "security_id": "SID_1CB51714758345C1983AEFF89A1B5FC3",
+            "start": "2024-10-08T08:00:00+00:00",
+            "end": "2024-10-22T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2024/34-101272.pdf"
+          },
+          {
+            "security_id": "SID_1DC2AC7FDFF8469888B7081BBA9F8014",
+            "start": "2025-11-12T09:00:00+00:00",
+            "end": "2025-11-26T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104176.pdf"
+          },
+          {
+            "security_id": "SID_317CB10A0C824386BA052D79B5801639",
+            "start": "2023-11-14T09:00:00+00:00",
+            "end": "2023-11-29T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2023/34-98920.pdf"
+          },
+          {
+            "security_id": "SID_3559AAECB6294DAC83B138A5EA65A4FC",
+            "start": "2025-10-06T08:00:00+00:00",
+            "end": "2025-10-18T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104165.pdf"
+          },
+          {
+            "security_id": "SID_3DD2D2C56D3A4FAA860453AD7990E9CB",
+            "start": "2023-05-12T13:30:00+00:00",
+            "end": "2023-05-26T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2023/34-97493.pdf"
+          },
+          {
+            "security_id": "SID_4B78231FA87E43878E3BA484513E2DE3",
+            "start": "2025-12-05T09:00:00+00:00",
+            "end": "2025-12-19T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104317.pdf"
+          },
+          {
+            "security_id": "SID_4F5A61A1C3E242EA806BE58D74E1698C",
+            "start": "2026-12-15T01:00:00+00:00",
+            "end": "2026-12-29T01:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-107167.pdf"
+          },
+          {
+            "security_id": "SID_56923324D1C841E8B855802339DC3062",
+            "start": "2026-02-02T09:00:00+00:00",
+            "end": "2026-02-03T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-104763.pdf"
+          },
+          {
+            "security_id": "SID_5EDF052B5D094026BD17D210F3A37697",
+            "start": "2025-09-29T08:00:00+00:00",
+            "end": "2025-10-11T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104113.pdf"
+          },
+          {
+            "security_id": "SID_6225D925124243B6BCD189BD5A464044",
+            "start": "2025-10-06T08:00:00+00:00",
+            "end": "2025-10-18T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104163.pdf"
+          },
+          {
+            "security_id": "SID_63D5518CAE8B4AE58CC029528BCCAF1B",
+            "start": "2024-09-06T13:30:00+00:00",
+            "end": "2024-09-20T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2024/34-100956.pdf"
+          },
+          {
+            "security_id": "SID_6E5265CA36A94B46BF0B3F98BE647ABA",
+            "start": "2025-11-17T09:00:00+00:00",
+            "end": "2025-12-02T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104180.pdf"
+          },
+          {
+            "security_id": "SID_751AD6D09A4048C7A16367BA18CF64A7",
+            "start": "2026-10-15T08:00:00+00:00",
+            "end": "2026-10-29T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-106668.pdf"
+          },
+          {
+            "security_id": "SID_764BED6D79714DFBABE876E0D58B97A4",
+            "start": "2026-06-12T08:00:00+00:00",
+            "end": "2026-06-27T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-105675.pdf"
+          },
+          {
+            "security_id": "SID_85C84A16BE6044979A94643ECD7C2119",
+            "start": "2025-10-09T08:00:00+00:00",
+            "end": "2025-10-23T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104166.pdf"
+          },
+          {
+            "security_id": "SID_8C8E5C04AA6A424CAF645D012110577F",
+            "start": "2025-10-06T08:00:00+00:00",
+            "end": "2025-10-18T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104164.pdf"
+          },
+          {
+            "security_id": "SID_AF6CDF1C012D4354AD73A7035B79584F",
+            "start": "2025-09-29T08:00:00+00:00",
+            "end": "2025-10-11T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104112.pdf"
+          },
+          {
+            "security_id": "SID_D614B202E5A5404BB66EE222E5F71D66",
+            "start": "2026-01-15T09:00:00+00:00",
+            "end": "2026-01-30T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2026/34-104613.pdf"
+          },
+          {
+            "security_id": "SID_DFA5B02617EE41A69184B95D62BC4665",
+            "start": "2025-10-23T08:00:00+00:00",
+            "end": "2025-11-06T05:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104169.pdf"
+          },
+          {
+            "security_id": "SID_EE83FB245EB14B79983B7DB389889BAE",
+            "start": "2025-10-09T08:00:00+00:00",
+            "end": "2025-10-23T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104167.pdf"
+          },
+          {
+            "security_id": "SID_FF8B5B2CCEAE4AC8AE876663F92C90C3",
+            "start": "2025-10-17T08:00:00+00:00",
+            "end": "2025-10-31T04:00:00+00:00",
+            "source": "https://www.sec.gov/files/litigation/suspensions/2025/34-104168.pdf"
+          }
+        ]
+      },
+      "verified": 8084,
+      "failed": 0,
+      "invalid": 0,
+      "rows": 12275979
+    }
+  }
+}

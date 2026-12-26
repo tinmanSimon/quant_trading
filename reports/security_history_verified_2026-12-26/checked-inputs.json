@@ -1,0 +1,30 @@
+{
+  "1d": {
+    "rows": 6464312,
+    "distinct_sessions": 6464312,
+    "securities": 8087,
+    "discrepancies": 0,
+    "rounded_volume_totals": 0,
+    "max_abs_rounding": 0.0,
+    "max_relative_rounding": 0.0
+  },
+  "15m": {
+    "rows": 154541742,
+    "distinct_sessions": 6395986,
+    "securities": 8084,
+    "discrepancies": 0,
+    "rounded_volume_totals": 78,
+    "max_abs_rounding": 7.450580596923828e-09,
+    "max_relative_rounding": 4.228042100664537e-16
+  },
+  "regular_hours": {
+    "bars": 124450397,
+    "out_of_session": 30091345,
+    "1h": 39193515,
+    "4h": 12275979,
+    "traded": 6389841,
+    "complete_sessions": 3213869,
+    "duplicate_slots": 0,
+    "no_regular_bars": 0
+  }
+}

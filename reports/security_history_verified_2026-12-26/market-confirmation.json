@@ -1,0 +1,11 @@
+{
+  "sessions": 1251,
+  "comparisons": {
+    "volume": 325,
+    "ohl": 384,
+    "equal": 5899392,
+    "close": 1
+  },
+  "additional_bars_inside_dates": 673,
+  "duplicate_observations": 2
+}

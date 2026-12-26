@@ -1,0 +1,20 @@
+{
+  "allocated_bytes": {
+    "raw": 4871745536
+  },
+  "file_bytes": {
+    "raw": 4803115475
+  },
+  "groups": {
+    "raw": {
+      "active": 33620,
+      "catalog_and_content_hash": "c7d41f477c00cb7d87fce9b15e1d477c86bcc85a0148cec15ff61270328f2722",
+      "files": 33620,
+      "pipelines": 0,
+      "rows": 303125402
+    }
+  },
+  "keep_hash": "c7d41f477c00cb7d87fce9b15e1d477c86bcc85a0148cec15ff61270328f2722",
+  "linked_entries": {},
+  "sha256_catalog": "c7d41f477c00cb7d87fce9b15e1d477c86bcc85a0148cec15ff61270328f2722"
+}

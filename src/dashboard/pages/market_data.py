@@ -1,5 +1,7 @@
 """Browse verified local bars and apply research analyses."""
 
+from collections import defaultdict
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -10,11 +12,18 @@ import polars as pl
 import streamlit as st
 
 from data_pipeline import DataQuery
-from dashboard.charts import bar_table
+from data_pipeline.security_master import is_security_id
+from data_pipeline.storage.recipes import compact_metadata, recipe_session
+from dashboard.backtest_tables import catalog_revision
+from dashboard.charts import bar_table, dated_bar_symbols
 from dashboard.charts.cache import BoundedChartCache
 from dashboard.charts.component import render_series_chart
+from dashboard.components.listing_status import listing_dates
+from dashboard.components.security_histories import (
+    catalog_labels, master_for_items, master_periods, period_labels, selected_master, show_periods, ticker_label,
+)
 from dashboard.components.source_controls import _date_fields, _provider_choice
-from dashboard.pages.processing import pipeline_label
+from dashboard.pages.processing import pipeline_label, processing_memory
 from dashboard.market_data.analysis_controls import render_logic_controls
 from dashboard.market_data.display_controls import render_logic_display_controls
 from dashboard.market_data.results import render_logic_results
@@ -27,9 +36,14 @@ from research.analysis import LogicContext
 from research.analysis.core.omissions import omission_metadata
 from research import Research
 
-def _metadata_rows(items):
+
+# A running tab can retain menus from before ticker labels replaced security IDs.
+_MENU_VERSION = 2
+
+
+def _metadata_rows(items, label):
     return [{
-        "symbol": item.request.symbol, "provider": item.request.provider,
+        "symbol": label, "provider": item.request.provider,
         "timeframe": item.request.timeframe, "layer": item.layer,
         "first_bar_utc": item.first_timestamp.isoformat(),
         "last_bar_utc": item.last_timestamp.isoformat(), "rows": item.row_count,
@@ -106,6 +120,14 @@ def _chart_csv(pipeline, query, dataset_id=None):
         frame = frame.filter(timestamp >= pl.lit(query.start, dtype=pl.Datetime("us", "UTC")))
     if query.end is not None:
         frame = frame.filter(timestamp < pl.lit(query.end, dtype=pl.Datetime("us", "UTC")))
+    if not frame.is_empty() and is_security_id(query.symbol):
+        if hasattr(pipeline, "ticker_periods"):
+            periods = pipeline.ticker_periods([query.symbol])
+        else:
+            items = [pipeline.get_metadata(dataset_id)] if dataset_id else pipeline.list_datasets(query)
+            master = master_for_items(pipeline, items)
+            periods = master_periods(master, [query.symbol]) if master else {}
+        frame = dated_bar_symbols(frame, timeframe=query.timeframe, periods=periods.get(query.symbol, ()))
     return frame.write_csv()
 
 
@@ -115,17 +137,24 @@ def _data_page(research: Research, **render_options):
         scope += f":simulation:{simulation.run_id}"
     memory = market_memory(scope)
     try:
-        _render_data_page(research, memory, **render_options)
+        # Share verified recipe bytes between menu discovery and the chart read
+        # for this rerun only. Each lookup still checks the file signature.
+        with recipe_session():
+            _render_data_page(research, memory, **render_options)
     finally:
         memory.save()
         if memory.warning:
             st.warning(memory.warning)
 
 
-def _ticker_picker(field, memory, symbols, *, select_first):
+def _ticker_picker(field, memory, symbols, *, select_first, labels=None):
     received = st.session_state.get("screen-market-tickers", ())
     pinned = list(dict.fromkeys(ticker for ticker in received if ticker in symbols))
-    options = pinned + sorted(symbols.difference(pinned))
+
+    def display(symbol):
+        return ticker_label(symbol, labels)
+
+    options = pinned + sorted(symbols.difference(pinned), key=display)
     if select_first and pinned:
         # The dropdown opens scrolled to the current option, even on a new list.
         memory.values["widgets"]["browse-symbol"] = pinned[0]
@@ -165,8 +194,65 @@ def _ticker_picker(field, memory, symbols, *, select_first):
             st.button("Remove ticker highlight", key="browse-clear-highlights",
                       on_click=st.session_state.pop, args=("screen-market-tickers", None))
     return memory.widget(field.selectbox, "Ticker", options=options, key="browse-symbol",
+                         format_func=display,
                          label_visibility="collapsed" if received else "visible",
                          help=None if received else help_text)
+
+
+def _ticker_catalog(research, query, revision):
+    """Keep only the picker options, never the entire layer's processing recipes."""
+    key = (_MENU_VERSION, revision, query)
+    if revision is None:
+        items = research.pipeline.choices()
+    else:
+        cached = st.session_state.get("market-ticker-catalog")
+        if cached and cached[0] == key:
+            return cached[1]
+        items = research.pipeline.list_datasets(query)
+
+    providers = defaultdict(list)
+    for item in items:
+        providers[item.request.provider].append(item)
+    catalog = {provider: ({item.request.symbol for item in group}, catalog_labels(research, group))
+               for provider, group in providers.items()}
+    if revision is not None and catalog:
+        st.session_state["market-ticker-catalog"] = (key, catalog)
+    return catalog
+
+
+def _series_picker(field, research, memory, query, revision):
+    """Keep the last processed ticker's menu without retaining its recipes."""
+    key = None
+    if query.layer == "processed" and revision is not None:
+        # A saved recipe can be renamed without publishing any new data.
+        recipes = processing_memory(research).values.get("recipes", {})
+        key = (_MENU_VERSION, revision, query, {pid: recipe.get("name") for pid, recipe in recipes.items()})
+    cached = st.session_state.get("market-series-menu")
+    if key and cached and cached[0] == key:
+        labels = cached[1]
+        items = None
+    else:
+        items = research.pipeline.list_datasets(query)
+        identities = sorted({(item.request.provider, item.request.timeframe, item.pipeline_id) for item in items})
+        labels = {}
+        for source, timeframe, recipe in identities:
+            suffix = f" · {pipeline_label(research, recipe, items)}" if recipe else ""
+            labels[source, timeframe, recipe] = f"{source} · {timeframe}{suffix}"
+        if key and labels:
+            st.session_state["market-series-menu"] = (key, labels)
+
+    if not labels:
+        return None, []
+    identity = memory.widget(field.selectbox, "Data series", options=list(labels), key="browse-series",
+                             format_func=labels.get,
+                             help="Choose a timeframe and processing pipeline. Intraday candles show their "
+                                  "opening time. The last bar of a session can be shorter than the interval.")
+    if items is None:
+        # Only load the selected recipe. A ticker can have large, independent
+        # adjustment snapshots for each of its other timeframes.
+        items = research.pipeline.list_datasets(replace(query, timeframe=identity[1], pipeline_id=identity[2]))
+    return identity, [item for item in items
+                      if (item.request.provider, item.request.timeframe, item.pipeline_id) == identity]
 
 
 def _market_controls(research, memory, simulation):
@@ -189,37 +275,27 @@ def _market_controls(research, memory, simulation):
     layer = memory.widget(layer_field.radio, "Layer", options=[simulation.layer] if simulation else ["raw", "processed"],
                           horizontal=True, key="browse-layer",
                           help="Raw bars come from the provider. Processed bars use a saved pipeline.")
-    if simulation:
-        items = research.pipeline.choices()
-    else:
-        include_history = memory.widget(sources.checkbox, "Include historical revisions", key="browse-history")
-        items = research.pipeline.list_datasets(DataQuery(layer=layer, include_history=include_history))
-    if not items:
+    # Simulation visibility follows the clock, independent of catalog writes.
+    revision = None if simulation else catalog_revision(research)
+    include_history = not simulation and memory.widget(
+        sources.checkbox, "Include historical revisions", key="browse-history")
+    selection = DataQuery(layer=layer, include_history=include_history)
+    catalog = _ticker_catalog(research, selection, revision)
+    if not catalog:
         st.info("No bars have closed yet. Advance time in the sidebar." if simulation else
                 "No matching local datasets. Open Fetch to download your first batch.")
         return
     with sources:
-        provider = _provider_choice((item.request.provider for item in items), key="browse-provider", memory=memory)
+        provider = _provider_choice(catalog, key="browse-provider", memory=memory)
     if request and provider != screen_provider:
         st.warning(f"The screening provider {screen_provider} is unavailable. Showing {provider} data instead.")
-    items = [item for item in items if item.request.provider == provider]
-    symbol = _ticker_picker(ticker_field, memory, {item.request.symbol for item in items},
-                            select_first=bool(request))
-    symbol_items = (research.pipeline.list_datasets(DataQuery(layer=layer, provider=provider, symbol=symbol))
-                    if simulation else [item for item in items if item.request.symbol == symbol])
-    identities = sorted({(item.request.provider, item.request.timeframe, item.pipeline_id) for item in symbol_items})
-
-    def series_label(value):
-        source, timeframe, recipe = value
-        suffix = f" · {pipeline_label(research, recipe, symbol_items)}" if recipe else ""
-        return f"{source} · {timeframe}{suffix}"
-
-    identity = memory.widget(series_field.selectbox, "Data series", options=identities, key="browse-series",
-                             format_func=series_label,
-                             help="Choose a timeframe and processing pipeline. Intraday candles show their "
-                                  "opening time. The last bar of a session can be shorter than the interval.")
-    matching = [item for item in symbol_items
-                if (item.request.provider, item.request.timeframe, item.pipeline_id) == identity]
+    symbols, labels = catalog[provider]
+    symbol = _ticker_picker(ticker_field, memory, symbols, select_first=bool(request), labels=labels)
+    identity, matching = _series_picker(series_field, research, memory,
+                                        replace(selection, provider=provider, symbol=symbol), revision)
+    if not matching:
+        st.info("This ticker is no longer available. Choose another ticker.")
+        return
     mode = memory.widget(sources.radio, "Read", options=["Active batches together", "One exact revision"],
                          key="browse-read")
     dataset_id = None
@@ -248,7 +324,19 @@ def _market_controls(research, memory, simulation):
         return
     query = DataQuery(layer=layer, provider=identity[0], symbol=symbol, timeframe=identity[1],
                       pipeline_id=identity[2] or None, start=start, end=end)
-    return query, selected, dataset_id, window_key, timezone
+    periods = {}
+    if master := selected_master(research, selected):
+        periods = master_periods(master, [symbol])
+        show_periods(research, master, [symbol])
+    elif simulation and is_security_id(symbol):
+        periods = research.pipeline.ticker_periods([symbol])
+    elif dates := listing_dates(research, selected).get(symbol):
+        delisted, otc = dates
+        st.caption(" · ".join(label for label in (
+            f"Delisted on {delisted}" if delisted else "", f"First known OTC date {otc}" if otc else ""
+        ) if label))
+    label = ticker_label(symbol, period_labels([symbol], periods))
+    return query, selected, dataset_id, window_key, timezone, label, periods.get(symbol, ())
 
 
 def _render_data_page(research: Research, memory, *, render_chart=render_series_chart,
@@ -267,13 +355,16 @@ def _render_data_page(research: Research, memory, *, render_chart=render_series_
         controls = _market_controls(research, memory, simulation)
     if not controls:
         return
-    query, selected, dataset_id, window_key, timezone = controls
-    symbol, timeframe, start, end = query.symbol, query.timeframe, query.start, query.end
+    query, selected, dataset_id, window_key, timezone, label, periods = controls
+    timeframe, start, end = query.timeframe, query.start, query.end
     upper = max(item.last_timestamp for item in selected)
     # Controls below the plot still supply the overlays for this same render.
     plot = st.container(key="market-plot", gap=None)
-    quality_metadata = omission_metadata([json.loads(item.to_json()) for item in selected],
-                                         pipeline=research.pipeline)
+    # A verified pipeline fingerprint covers the whole recipe, which may contain
+    # tens of MB of corporate actions. Keep the simulation's projected metadata.
+    revisions = sorted(selected, key=lambda item: item.dataset_id)
+    metadata_json = tuple(item.to_json() if simulation else compact_metadata(item) for item in revisions)
+    quality_metadata = omission_metadata([json.loads(value) for value in metadata_json], pipeline=research.pipeline)
     omitted = [bar.timestamp for item in selected if item.quality is not None and item.layer == "raw"
                for bar in item.quality.omitted_bars if start <= bar.timestamp < end]
     cache = st.session_state.get("market-chart-cache")
@@ -285,7 +376,7 @@ def _render_data_page(research: Research, memory, *, render_chart=render_series_
                         session_timezone=session_timezone, omitted_timestamps=omitted, include_support=True)
     metadata = memory.widget(st.expander, "Dataset metadata", key="browse-metadata-open")
     with metadata:
-        st.dataframe(pl.DataFrame(_metadata_rows(selected)), hide_index=True)
+        st.dataframe(pl.DataFrame(_metadata_rows(selected, label)), hide_index=True)
     has_omissions = bool(omitted) or any(item.layer == "processed" and item.quality and item.quality.omitted_bars
                                          for item in selected)
     details = has_omissions and memory.widget(
@@ -298,8 +389,7 @@ def _render_data_page(research: Research, memory, *, render_chart=render_series_
     if series is None:
         plot.info("No saved bars fall inside this window.")
         return
-    source = (str(research.pipeline.store.data_dir), query, dataset_id,
-              tuple(item.to_json() for item in sorted(selected, key=lambda item: item.dataset_id)))
+    source = (str(research.pipeline.store.data_dir), query, dataset_id, metadata_json)
     logic_identity = chart_source = source
     logic_options = {}
     following_clock = simulation is not None and (end == simulation.now or end.date() > upper.date())
@@ -315,6 +405,9 @@ def _render_data_page(research: Research, memory, *, render_chart=render_series_
             # One view across successive completed bars, isolated from other
             # tickers, manually shortened date windows and simulation runs.
             follow_id = sha256(repr((logic_identity, start, timezone)).encode()).hexdigest()
+    elif query.layer == "processed":
+        # Expand recipes only for a one-time check of a pre-fingerprint snapshot.
+        logic_options["previous_source"] = lambda: (*source[:3], tuple(item.to_json() for item in revisions))
     chart_id = sha256(repr((*chart_source, timezone, session_timezone)).encode()).hexdigest()
     rebased = simulation and any(item.adjustment_json for item in selected)
     bar_kind = "simulation" if rebased else "original"
@@ -347,7 +440,7 @@ def _render_data_page(research: Research, memory, *, render_chart=render_series_
     with plot:
         render_chart_view(series, applied=applied, event_data=analysis_events(applied, series),
                           chart_id=chart_id, timeframe=timeframe, timezone=timezone,
-                          title=f"{symbol} · {timeframe}", overlays=overlays, memory=memory,
+                          title=f"{label} · {timeframe}", overlays=overlays, memory=memory,
                           overlay_revision=st.session_state.get("chart-logic-overlay-revision", 0),
                           render_chart=render_chart, follow_id=follow_id)
     render_logic_results(displayed, memory=memory)
@@ -359,11 +452,12 @@ def _render_data_page(research: Research, memory, *, render_chart=render_series_
                                step=1, key=f"browse-original-page-{chart_id}")
         first_row = (page - 1) * 500
         frame = series.frame.slice(first_row, 500)
+        frame = dated_bar_symbols(frame, timeframe=timeframe, periods=periods)
         st.caption(f"{bar_kind.title()} rows {first_row + 1:,}–{first_row + frame.height:,} of {series.total_count:,}.")
         st.dataframe(table_factory(frame, timeframe=timeframe, timezone=timezone), hide_index=True,
                      column_config={column: st.column_config.NumberColumn(format="plain")
                                     for column in ("open", "high", "low", "close", "volume")})
     st.download_button(f"Download {bar_kind} bars in selected date range as CSV",
                        data=scoped_download(partial(csv_export, research.pipeline, query, dataset_id)),
-                       file_name=f"{symbol}-{timeframe}.csv", mime="text/csv",
+                       file_name=f"{label.replace(' → ', '-')}-{timeframe}.csv", mime="text/csv",
                        key=f"browse-csv-{chart_id}", on_click="ignore")

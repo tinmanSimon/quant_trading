@@ -1,0 +1,18 @@
+{
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "reference_date": "2026-12-24",
+  "feeds": {
+    "1d": {
+      "pipeline_id": "2e801677a15243bfe7a1fe9842a3530f9d2e764c03a3f969c0a06973878bc203",
+      "requested": 8087,
+      "report_path": "/home/simon/Documents/projects/quant_trading/.local/security-history-verified-2026-12-26/corrected/processing_reports/86799411079744228c816cf915fd6324.json",
+      "saved": 8087,
+      "reused": 0,
+      "warned": 52,
+      "verified": 8087,
+      "failed": 0,
+      "invalid": 0,
+      "rows": 6464312
+    }
+  }
+}

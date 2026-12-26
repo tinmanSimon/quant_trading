@@ -12,6 +12,7 @@ import polars as pl
 from ....corporate_actions.models import ActionSnapshot, CorporateAction, SUPPORTED_TYPES
 from ....exceptions import ProcessingError
 from ....schemas import CANONICAL_OHLCV_COLUMNS
+from ....security_master import HISTORY_METHOD
 from ...contracts import DataContract
 from ..base import BaseProcessor
 from .continuity import split_continuity
@@ -68,7 +69,7 @@ class AdjustCorporateActions(BaseProcessor):
     label: ClassVar[str] = "Adjust prices: splits and cash dividends"
     description: ClassVar[str] = (
         "Backward-adjust raw US-equity intraday or daily prices and split share volumes using a saved "
-        "corporate-action snapshot. Other events are reported, not adjusted."
+        "corporate-action snapshot. Security histories may also include priced distributions and conversions."
     )
     causal: ClassVar[bool] = False
     price_basis: ClassVar[str] = "transformed"
@@ -80,8 +81,8 @@ class AdjustCorporateActions(BaseProcessor):
     def __post_init__(self):
         if not isinstance(self.snapshot, ActionSnapshot):
             raise ProcessingError("AdjustCorporateActions requires a validated ActionSnapshot.")
-        if self.snapshot.methodology_version != "1":
-            raise ProcessingError("Unsupported corporate-action methodology version; expected '1'.")
+        if self.snapshot.methodology_version not in ("1", HISTORY_METHOD):
+            raise ProcessingError("Unsupported corporate-action methodology version.")
 
     @classmethod
     def from_config(cls, config):
@@ -106,6 +107,8 @@ class AdjustCorporateActions(BaseProcessor):
             "methodology": self.snapshot.methodology_version,
             "unsupported_events": "reported_not_adjusted",
         }
+        if self.snapshot.security_master:
+            metadata["security_master"] = self.snapshot.security_master
         return AdjustmentTiming(json.dumps(metadata, sort_keys=True, separators=(",", ":")))
 
     def output_contract(self, input_contract: DataContract) -> DataContract:
@@ -132,7 +135,7 @@ class AdjustCorporateActions(BaseProcessor):
         cached = self._schedules.get(key)
         if cached is not None and cached[0] == events:
             return cached[1]
-        schedule = build_schedule(events, convention)
+        schedule = build_schedule(events, convention, overnight=bool(self.snapshot.security_master))
         self._schedules[key] = (events, schedule)
         return schedule
 

@@ -1,0 +1,23 @@
+{
+  "holdings": 8087,
+  "downloaded_inputs": 2940,
+  "links": 3086,
+  "resolved": {
+    "1d": 2844,
+    "15m": 2843
+  },
+  "dates": 440,
+  "issues": {
+    "Estimated OTC ex-date": 5,
+    "Opening valuation": 11,
+    "Estimated date and restricted shares": 1,
+    "Closing valuation": 9,
+    "Disclosure only": 72,
+    "Suspended print": 1,
+    "Cross-source difference": 4,
+    "Vendor revision": 329,
+    "Large move at verified ratio": 5,
+    "Daily only": 3
+  },
+  "histories_with_notes": 410
+}

@@ -19,11 +19,16 @@ current bar or insufficient history. A missing input cannot become a match
 through negation. An unknown ticker cannot take a slot in a ranking that
 requires its missing input.
 
-In **Matches**, choose **Send to Market data** to open the first available
-match on the screen's provider and layer. The **Ticker** dropdown lists the
-matches first, each marked **from screening**. The list respects **Inspect
-screen** and **Filter changes**. You can also send matches from the decision
-you inspect in **History**.
+In any result tab or a decision you inspect in **History**, click a column
+heading to sort. Click it again to reverse the order. Sorting clears any
+previous row selection. Tick individual rows, Shift-click a second checkbox
+to select a range, or use the header checkbox to select all rows in that
+table. **Inspect screen** and **Filter changes** determine which rows appear.
+
+Choose **Send to Market data** to open the first available selected ticker
+on the screen's provider and layer. The **Ticker** dropdown lists the selected
+tickers first in the order shown in the table, each marked **from screening**.
+An arrow between tickers indicates a name change for the same security.
 
 The list stays fixed in this tab as active screens refresh. Sending another
 list replaces it. Choose **Remove ticker highlight** beside **Ticker** to

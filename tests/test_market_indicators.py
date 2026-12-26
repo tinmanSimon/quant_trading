@@ -39,6 +39,53 @@ def assert_values(actual, expected):
     np.testing.assert_allclose(actual.to_numpy(), expected, rtol=1e-11, atol=1e-10, equal_nan=True)
 
 
+@pytest.mark.parametrize("period", [2, 5, 20])
+def test_averages_after_extreme_adjustments_across_ticker_change(period):
+    """Prices from before many reverse splits must leave the average permanently."""
+    from research.analysis.indicators.api import _sma_stretches
+    from research.screening.stream import _sma
+
+    prices = np.r_[np.arange(12, 39) * 1e17, 10001., 30., 5., np.linspace(2.5, 5.2, 31)]
+    series = bars(prices).with_columns(pl.lit("SID_" + "1" * 32).alias("symbol"))
+    sma = indicators.moving_average(series, period=period)
+    wma = indicators.moving_average(series, kind="wma", period=period)
+    bands = indicators.bollinger_bands(series, period=period, upper_deviation=2.5, lower_deviation=1.)
+    expected = rolling_mean(prices, period)
+    windows = np.lib.stride_tricks.sliding_window_view(prices, period)
+    deviation = np.r_[np.full(period - 1, np.nan), windows.std(axis=1)]
+    weighted = np.r_[np.full(period - 1, np.nan), np.average(
+        windows, axis=1, weights=np.arange(1., period + 1))]
+    assert_values(sma.frame["value"], expected)
+    assert_values(wma.frame["value"], weighted)
+    assert_values(bands.frame["middle"], expected)
+    assert_values(bands.frame["upper"], expected + 2.5 * deviation)
+    assert_values(bands.frame["lower"], expected - deviation)
+    batch = sma.frame["value"].to_numpy()
+    np.testing.assert_array_equal(_sma_stretches(series, period, [(0, len(prices))]), batch)
+    # Each prefix must make the same decision even before the drop is observed.
+    for stop in (5, 24, 27, 28, 29, 42):
+        prefix = indicators.moving_average(series.head(stop), period=period)
+        np.testing.assert_array_equal(prefix.frame["value"].to_numpy(), batch[:stop])
+    for points in ([1, 2, 27, 28, 39], [24, 35, 40], range(1, len(prices))):
+        state, parts = None, []
+        for chunk in np.split(prices, points):
+            part, state = _sma(chunk, period, state)
+            parts.append(part)
+        np.testing.assert_array_equal(np.concatenate(parts), batch)
+
+
+def test_extreme_price_during_warmup_and_fresh_stretches():
+    from research.analysis.indicators.api import _sma_stretches
+    from research.screening.stream import _sma
+
+    prices = np.array([1e20, 1., 2., 3., 4., 5., 6., 7., 8., 9.])
+    _, checkpoint = _sma(prices[:2], 4, None)
+    output, _ = _sma(prices[2:], 4, checkpoint)
+    np.testing.assert_array_equal(output, rolling_mean(prices, 4)[2:])
+    values = _sma_stretches(bars(prices), 4, [(0, 5), (6, 10)])
+    assert values[4] == 2.5 and np.isnan(values[5:9]).all() and values[9] == 7.5
+
+
 ALL_FUNCTIONS = [indicators.moving_average, indicators.rsi, indicators.macd, indicators.atr,
                  indicators.bollinger_bands, indicators.adx, indicators.stochastic, indicators.obv]
 

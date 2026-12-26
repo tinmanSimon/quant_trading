@@ -1,0 +1,77 @@
+{
+  "status": "passed",
+  "catalog_checked": true,
+  "baseline_sha256": "54eed2c8cae9458e247dc232898bcb9042ca4397c6d4f474339e2ec28a72d885",
+  "mapping_sha256": "2addb94407e8f7f5bcbdf090c373186757016c7a348208e1059677dfed74394e",
+  "aliases_sha256": "c113d7f511a63e2a5a7cf1f99284d55a42c74538f206645a8767b1c170b1dd45",
+  "baseline": {
+    "files": 44938,
+    "bytes": 6135306821,
+    "by_layer": {
+      "raw": 23288,
+      "processed": 21650
+    },
+    "by_status": {
+      "active": 44247,
+      "inactive": 691
+    },
+    "catalog_fields": [
+      "dataset_id",
+      "active",
+      "layer",
+      "provider",
+      "symbol",
+      "timeframe",
+      "pipeline_id",
+      "relative_path",
+      "sha256"
+    ]
+  },
+  "aliases": {
+    "vendor_tickers": 214,
+    "by_timeframe": {
+      "15m": {
+        "source_files": 212,
+        "source_rows": 1873817,
+        "published_files": 396,
+        "published_rows": 1873816,
+        "held_out_rows": 1
+      },
+      "1d": {
+        "source_files": 214,
+        "source_rows": 98929,
+        "published_files": 400,
+        "published_rows": 98928,
+        "held_out_rows": 1
+      }
+    },
+    "held_out": [
+      {
+        "ticker": "IPXX",
+        "local_symbol": "IPXX_2026",
+        "timeframe": "15m",
+        "source_id": "167c07fa02bc450d871d421786d78464",
+        "source_sha256": "e74d2ab025a390c0883c29d32a5813bade8c39bed2d7a4ba29661cf2199f6f0a",
+        "alias_id": "",
+        "alias_sha256": "",
+        "first_utc": "2026-12-24T17:45:00+00:00",
+        "last_utc": "2026-12-24T17:45:00+00:00",
+        "rows": "1",
+        "status": "excluded"
+      },
+      {
+        "ticker": "IPXX",
+        "local_symbol": "IPXX_2026",
+        "timeframe": "1d",
+        "source_id": "84c86d9a5db244d08d7d6e76a6893aec",
+        "source_sha256": "25277d5bfbc58c4d8a0cbb98d66393c5a0113169cce930899cdce1fc4ac17fae",
+        "alias_id": "",
+        "alias_sha256": "",
+        "first_utc": "2026-12-24T00:00:00+00:00",
+        "last_utc": "2026-12-24T00:00:00+00:00",
+        "rows": "1",
+        "status": "excluded"
+      }
+    ]
+  }
+}

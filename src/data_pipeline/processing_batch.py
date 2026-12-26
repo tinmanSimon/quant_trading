@@ -17,6 +17,8 @@ from .corporate_actions.cache import MassiveActionCache
 from .corporate_actions.reference_closes import massive_reference_closes
 from .corporate_actions.providers.massive import DEFAULT_ACTION_WORKERS
 from .exceptions import DataAlreadyExistsError, DataPipelineError, DatasetNotFoundError, ProcessingError
+from .massive_identities import require_vendor_tickers, verify_security_inputs
+from .security_master import load_master, raw_master_id
 from .storage.recipes import recipe_session
 from .processing.processors.price_adjustment import AdjustCorporateActions
 from .processing.processors.price_adjustment.validation import action_date
@@ -33,6 +35,10 @@ def pin_actions(data_dir, specs, *, provider=None):
         raise ProcessingError("Yahoo raw prices may already contain split adjustments. "
                               "Use a source with verified unadjusted OHLCV.")
     snapshot = ActionSnapshot.from_dict(steps[0]["config"]["snapshot"])
+    if snapshot.security_master:
+        master = load_master(data_dir, snapshot.security_master)
+        if any(c.security_id not in master.by_id for c in snapshot.coverage):
+            raise ProcessingError("The snapshot includes an ID absent from its pinned security master.")
     SnapshotStore(data_dir / "corporate_actions").save(snapshot)
     return snapshot
 
@@ -42,9 +48,9 @@ def action_bounds_for_inputs(parents):
     starts = {}
     for item in parents:
         symbol = item.request.symbol
-        first = action_date(item.first_timestamp, item.timestamp_convention)
+        first = action_date(item.first_timestamp, item.timestamp_convention, overnight=bool(raw_master_id(item)))
         starts[symbol] = min(first, starts.get(symbol, first))
-    reference = max((action_date(item.last_timestamp, item.timestamp_convention)
+    reference = max((action_date(item.last_timestamp, item.timestamp_convention, overnight=bool(raw_master_id(item)))
                      for item in parents), default=None)
     return starts, reference
 
@@ -61,6 +67,7 @@ def with_massive_actions(app, parents, pipeline, *, action_workers=DEFAULT_ACTIO
         return pipeline
     if len(providers) != 1:
         raise ProcessingError("Process Massive inputs separately to apply automatic corporate actions.")
+    require_vendor_tickers(parents)
     if any(item.adjustment_json or item.source_basis == "vendor_adjusted" for item in parents):
         raise ProcessingError("Automatic adjustment requires unadjusted Massive inputs.")
     starts, reference = action_bounds_for_inputs(parents)
@@ -98,19 +105,21 @@ def _sample(frame):
     return pl.DataFrame(frame.head(100).rows(), schema=frame.schema, orient="row")
 
 
-def _process_ticker(app, pipeline, symbol, raw_ids, *, preview, resume, has_actions):
+def _process_ticker(app, pipeline, symbol, raw_ids, *, preview, resume, snapshot):
     if not raw_ids:
         raise ProcessingError("No raw batches selected for this ticker.")
     previous = app.store._verified_output(symbol, raw_ids, pipeline.fingerprint) if resume else None
     if previous:
         pipeline.verify_identities()
         parents, output = previous
+        verify_security_inputs(parents, snapshot)
         status = "Already processed"
     else:
         parents, source = app.store.read_raw_inputs(raw_ids)
         if any(parent.request.symbol != symbol for parent in parents):
             raise ProcessingError("Selected raw batches do not match the requested ticker.")
-        if has_actions and parents[0].request.provider == "yahoo":
+        verify_security_inputs(parents, snapshot)
+        if snapshot and parents[0].request.provider == "yahoo":
             raise ProcessingError(
                 "Yahoo raw prices may already contain split adjustments. "
                 "Use a source with verified unadjusted OHLCV for corporate-action processing."
@@ -208,7 +217,7 @@ def process_many(app, inputs, *, processors=(), preview=False, adjust_corporate_
                                 if not specs:
                                     raise ProcessingError("Select at least one processor for these inputs.")
                                 row.update(_process_ticker(app, pipeline, symbol, raw_ids, preview=preview,
-                                                           resume=symbol in candidates, has_actions=bool(snapshot)))
+                                                           resume=symbol in candidates, snapshot=snapshot))
                             except Exception as error:
                                 row["error"] = str(error)
                                 if raw_ids and all(isinstance(uid, str) for uid in raw_ids):

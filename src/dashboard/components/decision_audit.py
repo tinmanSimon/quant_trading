@@ -7,13 +7,13 @@ import polars as pl
 from dashboard.backtest_tables import paged_table, table_height, table_slice
 
 
-def rebalance_evidence(ui, result, run_id):
+def rebalance_evidence(ui, result, run_id, *, transform=None):
     ui.subheader("Rebalance decisions")
     rebalances = result.scan_table("rebalances")
     if not table_height(rebalances):
         ui.caption("No rebalances occurred during this interval.")
         return
-    paged_table(ui, rebalances, key=f"rebalance-page-{run_id}", label="Rebalances")
+    paged_table(ui, rebalances, key=f"rebalance-page-{run_id}", label="Rebalances", transform=transform)
     if "rebalance_id" not in rebalances.collect_schema():
         # A strategy hook may supply its own audit tables without join keys.
         return
@@ -28,10 +28,11 @@ def rebalance_evidence(ui, result, run_id):
         frame = result.scan_table(table)
         if "rebalance_id" in frame.collect_schema():
             frame = frame.filter(pl.col("rebalance_id") == selected)
-        paged_table(ui, frame, key=f"{run_id}-{selected}-{title}", label=title, empty_caption="No records.")
+        paged_table(ui, frame, key=f"{run_id}-{selected}-{title}", label=title,
+                    empty_caption="No records.", transform=transform)
 
 
-def order_evidence(ui, orders, *, key, number=None):
+def order_evidence(ui, orders, *, key, number=None, transform=None):
     if "signal_evidence" not in orders.collect_schema():
         return
     if number is None:
@@ -39,7 +40,8 @@ def order_evidence(ui, orders, *, key, number=None):
         if not height:
             return
         number = ui.number_input("Inspect order number", min_value=1, max_value=height, step=1, key=key)
-    order = table_slice(orders, number - 1, 1).row(0, named=True)
+    row = table_slice(orders, number - 1, 1)
+    order = (transform(row) if transform else row).row(0, named=True)
     ui.caption(" · ".join(str(order[k]) for k in ("symbol", "side", "timestamp", "position_action",
                                                    "exit_reason", "status", "reason") if order.get(k)))
     if not order["signal_evidence"]:

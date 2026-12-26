@@ -1,0 +1,23 @@
+{
+  "sessions": 6831717,
+  "with_quotes": 6385800,
+  "complete_sessions": 3213854,
+  "unquoted_sessions": 445917,
+  "available_15m": 124433523,
+  "scheduled_15m": 176904510,
+  "unobserved_15m": 52470987,
+  "one_hour_bars": 39182905,
+  "one_hour_partial": 10842532,
+  "one_hour_first_slot_absent": 5254251,
+  "one_hour_last_slot_absent": 5386910,
+  "one_hour_empty": 8459081,
+  "four_hour_bars": 12270031,
+  "four_hour_partial": 5355557,
+  "four_hour_first_slot_absent": 2180763,
+  "four_hour_last_slot_absent": 2196786,
+  "four_hour_empty": 1333392,
+  "one_hour_outside_history": 22909002,
+  "four_hour_outside_history": 6541294,
+  "outside_history_15m": 85065768,
+  "securities": 8087
+}

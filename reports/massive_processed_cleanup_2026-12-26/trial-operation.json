@@ -1,0 +1,13 @@
+{
+  "bytes": 4276375153,
+  "deleted_files_hash": "aed97547c2e80b862bfc1320d20b45666c2713ef88dcdbcd3f01f073a5f806ec",
+  "files": 32351,
+  "finished_utc": "2026-12-26T08:22:14.409396+00:00",
+  "layer": "processed",
+  "operation_id": "674b8d49d50b4d05a065ea0bf0b3ea1c",
+  "pipelines": 4,
+  "preview_sha256": "1c8263ccf6d26b965b7a0e0d0ca58ef371cb5b9f1005fda9bf12c08788893316",
+  "provider": "massive",
+  "rows": 212437592,
+  "status": "completed"
+}

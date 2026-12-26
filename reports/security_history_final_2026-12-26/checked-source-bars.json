@@ -1,0 +1,19 @@
+{
+  "counts": {
+    "1d": 6460254,
+    "overlap": 1326,
+    "15m": 154524403,
+    "quarantined": 17387
+  },
+  "fields": [
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume"
+  ],
+  "checked_native_files": 23196,
+  "exact": true,
+  "individual_bar_tolerance": 0,
+  "mismatches": 0
+}

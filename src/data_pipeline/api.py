@@ -153,6 +153,7 @@ class DataPipeline:
         """
         from .exceptions import RequestDataMismatchError
         from .processing_batch import pin_actions, with_massive_actions
+        from .massive_identities import verify_security_inputs
 
         pipeline = _pipeline(processors)
         parents, frame = self.store.read_raw_inputs(raw_id)
@@ -163,7 +164,8 @@ class DataPipeline:
             if len(parents) != 1:
                 raise RequestDataMismatchError("An empty processor pipeline requires a single raw input.")
             return parents[0]
-        pin_actions(self.store.data_dir, specs, provider=parents[0].request.provider)
+        snapshot = pin_actions(self.store.data_dir, specs, provider=parents[0].request.provider)
+        verify_security_inputs(parents, snapshot)
         return self._process_loaded(parents, frame, pipeline)
 
     def _process_loaded(self, parents, frame, pipeline):
@@ -198,12 +200,28 @@ class DataPipeline:
         old = self.store.get_metadata(raw_id)
         if old.layer != "raw" or not old.active:
             raise RequestDataMismatchError("Replacement requires an active raw dataset ID.")
+        from .massive_identities import require_vendor_tickers
+        require_vendor_tickers([old])
         fetched = self.providers.get(old.request.provider).fetch_result(old.request)
         return self.store.replace_raw(raw_id, fetched.frame, confirm=confirm, quality=fetched.quality)
 
     def read_session(self):
         """Reuse catalog access and validation receipts within a bounded batch."""
         return self.store.read_session()
+
+    def security_master(self, pipeline_id: str):
+        """Load a verified master for a Massive processing pipeline, if it uses permanent IDs."""
+        from .exceptions import DataIntegrityError
+        from .security_master import adjustment_master_id, load_master
+
+        query = DataQuery(layer="processed", provider="massive", pipeline_id=pipeline_id)
+        if not query.pipeline_id:
+            return None
+        keys = {adjustment_master_id(record) for record in self.store.massive_adjustments(query.pipeline_id)}
+        if len(keys) > 1:
+            raise DataIntegrityError("Multiple security masters for one pipeline.")
+        key = next(iter(keys), None)
+        return load_master(self.store.data_dir, key) if key else None
 
     def list_datasets(self, query: DataQuery | None = None) -> list[StoredDataset]:
         return self.store.list_datasets(query)

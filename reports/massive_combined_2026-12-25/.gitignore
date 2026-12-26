@@ -1,0 +1,5 @@
+# Local progress and intermediate selections
+/rebuild/run.log
+/rebuild/status.json
+/rebuild/*.tmp
+/aliases/*-planned.txt

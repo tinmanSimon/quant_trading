@@ -14,6 +14,7 @@ from research.analysis import indicators
 from research.analysis.core.base import BaseChartLogic, LogicResult
 from research.analysis.core.input import completed_prefix
 from data_pipeline.processing.configuration import validated_config
+from research.analysis.indicators.windows import WINDOW_POLICY
 
 
 def _schema(properties):
@@ -234,6 +235,7 @@ class _IndicatorLogic(BaseChartLogic):
 
 
 class MovingAverageLogic(_IndicatorLogic):
+    implementation_fingerprint = WINDOW_POLICY
     name = "moving_average"
     label = "Moving average"
     description = "Simple, exponential, or weighted average; all moving averages share one panel."
@@ -305,6 +307,7 @@ class ATRLogic(_IndicatorLogic):
 
 
 class BollingerBandsLogic(_IndicatorLogic):
+    implementation_fingerprint = WINDOW_POLICY
     name = "bollinger_bands"
     label = "Bollinger Bands"
     description = "Simple moving average with independently configurable upper and lower deviations."

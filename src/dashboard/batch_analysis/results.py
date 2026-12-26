@@ -2,16 +2,84 @@
 
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime
 import json
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import polars as pl
 import streamlit as st
 
+from dashboard.components.security_histories import (
+    master_for_items, master_periods, period_labels, ticker_label, ticker_text,
+)
 from dashboard.components.simulation_results import simulation_snapshot_caption
+from data_pipeline import DataPipelineError
+from data_pipeline.security_master import is_security_id
+from research.errors import ResearchError
 from research.analysis.batch.aggregation import (
     AGGREGATIONS, REDUCERS, MetricSpec, aggregate_metrics, extract_metrics, merge_summaries, rank_metrics,
 )
 from .filters import render_pattern_filters
+
+
+def _report_labels(manifest, pipeline):
+    """Use only the frozen source metadata, independently of the current analysis draft."""
+    request = manifest["request"]
+    symbols = request["tickers"]
+    ids = {s for s in symbols if is_security_id(s)}
+    if not ids:
+        return {}
+    periods = {}
+    if (pipeline is None or request.get("provider") != "massive"
+            or manifest.get("data_directory") != str(pipeline.store.data_dir)):
+        return period_labels(symbols, periods)
+    sources = manifest.get("sources", {})
+    ids = {s for s in ids if sources.get(s)}
+    try:
+        if simulation := manifest.get("historic_simulation"):
+            # The same account can now be further along than this saved report.
+            if simulation["run_id"] and simulation["run_id"] == getattr(pipeline, "run_id", None):
+                cutoff = datetime.fromisoformat(simulation["cutoff"])
+                if cutoff.tzinfo is None:
+                    return period_labels(symbols, {})
+                day = cutoff.astimezone(ZoneInfo("America/New_York")).date()
+                periods = {s: tuple((a, min(b, day), name) for a, b, name in path if a <= day)
+                           for s, path in pipeline.ticker_periods(ids).items()}
+        elif not hasattr(pipeline, "cutoff"):
+            items = []
+            for symbol in ids:
+                for source in sources[symbol]:
+                    origin = source["request"]
+                    if (origin["symbol"] != symbol or origin["provider"] != request["provider"]
+                            or source["layer"] != request["layer"]
+                            or (source.get("pipeline_id") or None) != request.get("pipeline_id")):
+                        return period_labels(symbols, {})
+                    # Read only provenance. The serialized recipe can be many megabytes.
+                    items.append(SimpleNamespace(
+                        request=SimpleNamespace(**origin), layer=source["layer"],
+                        adjustment_json=source.get("adjustment_json"),
+                        quality=SimpleNamespace(**(source.get("quality") or {})),
+                    ))
+            if master := master_for_items(pipeline, items):
+                periods = master_periods(master, ids)
+    except (DataPipelineError, ResearchError, KeyError, TypeError, ValueError, OSError):
+        # A missing or damaged master must not make saved calculations unreadable.
+        pass
+    return period_labels(symbols, periods)
+
+
+def _display(value, labels):
+    """Format saved JSON for presentation only, retaining the native values for calculations."""
+    if not labels:
+        return value
+    if isinstance(value, str):
+        return ticker_text(value, labels)
+    if isinstance(value, list):
+        return [_display(item, labels) for item in value]
+    if isinstance(value, dict):
+        return {key: _display(item, labels) for key, item in value.items()}
+    return value
 
 
 def inferred_specs(manifest, instance_id):
@@ -111,13 +179,14 @@ def _load_detail(store, manifest, ticker):
     return cache[key]
 
 
-def _custom_metric(store, manifest, instance_id, specs, prefix):
+def _custom_metric(store, manifest, instance_id, specs, prefix, labels):
     tickers = [name for name, value in manifest["tickers"].items()
                if value.get("detail_file") and value.get("analysis_status", {}).get(instance_id) == "completed"]
     if not tickers:
         st.caption("Complete a ticker before selecting a result table.")
         return None
-    sample = st.selectbox("Example ticker for table selection", tickers, key=prefix + "-sample")
+    sample = st.selectbox("Example ticker for table selection", tickers, key=prefix + "-sample",
+                          format_func=lambda s: ticker_label(s, labels))
     try:
         detail = _load_detail(store, manifest, sample)
     except (OSError, ValueError) as error:
@@ -128,7 +197,8 @@ def _custom_metric(store, manifest, instance_id, specs, prefix):
         st.info("This ticker's analysis has no result tables to summarize.")
         return None
     by_name = {table["name"]: table for table in tables}
-    chosen = st.selectbox("Source table", list(by_name), key=prefix + "-table")
+    chosen = st.selectbox("Source table", list(by_name), key=prefix + "-table",
+                          format_func=lambda value: ticker_text(value, labels))
     table = by_name[chosen]
     columns = list(dict.fromkeys([*table.get("columns", []),
                                  *(name for row in table.get("rows", []) for name in row)]))
@@ -145,7 +215,8 @@ def _custom_metric(store, manifest, instance_id, specs, prefix):
         if not categories:
             st.info("This column has no category values.")
             return None
-        category_value = st.selectbox("Category value", categories, key=prefix + "-category-value")
+        category_value = st.selectbox("Category value", categories, key=prefix + "-category-value",
+                                      format_func=lambda value: ticker_text(value, labels))
     with st.form(prefix + "-add-metric-form"):
         name = st.text_input("Metric name", value=column, key=prefix + "-metric-name")
         reducer = st.selectbox("Calculation within each ticker", REDUCERS, key=prefix + "-reducer",
@@ -162,7 +233,7 @@ def _custom_metric(store, manifest, instance_id, specs, prefix):
     return None
 
 
-def _summary_settings(store, manifest, instance_id, specs, memory, prefix):
+def _summary_settings(store, manifest, instance_id, specs, memory, prefix, labels):
     previous = [spec.to_dict() for spec in specs]
     edited = []
     removed = set()
@@ -185,7 +256,7 @@ def _summary_settings(store, manifest, instance_id, specs, memory, prefix):
                 )
                 edited.append(replace(spec, aggregation=aggregation))
         if st.checkbox("Add a metric from a result table", key=prefix + "-custom"):
-            added = _custom_metric(store, manifest, instance_id, edited, prefix)
+            added = _custom_metric(store, manifest, instance_id, edited, prefix, labels)
             if added is not None:
                 edited.append(added)
         base = [spec.name for spec in edited if not spec.is_ratio]
@@ -222,15 +293,16 @@ def _summary_settings(store, manifest, instance_id, specs, memory, prefix):
     return edited
 
 
-def _details(store, manifest, instance_id, spec, tickers, prefix):
+def _details(store, manifest, instance_id, spec, tickers, prefix, labels):
     if not tickers:
         return
     st.subheader("Individual results")
-    ticker = st.selectbox("Ticker details", tickers, key=prefix + "-detail-ticker")
+    ticker = st.selectbox("Ticker details", tickers, key=prefix + "-detail-ticker",
+                          format_func=lambda s: ticker_label(s, labels))
     status = manifest["tickers"][ticker]
-    st.caption(f"{ticker}: {status['status']}")
+    st.caption(f"{ticker_label(ticker, labels)} · {status['status']}")
     if status.get("error"):
-        st.error(status["error"])
+        st.error(ticker_text(status["error"], labels))
     if not status.get("detail_file"):
         st.info("No completed result is saved for this ticker.")
         return
@@ -240,39 +312,41 @@ def _details(store, manifest, instance_id, spec, tickers, prefix):
         st.error(f"Could not load this ticker's results: {error}")
         return
     if instance_id in detail.get("errors", {}):
-        st.error(detail["errors"][instance_id])
+        st.error(ticker_text(detail["errors"][instance_id], labels))
     result = detail.get("results", {}).get(instance_id)
     if result is None:
         return
     integrity = result.get("data", {}).get("data_integrity", {})
     warnings = integrity.get("messages", [])
     for message in warnings:
-        st.warning(message)
+        st.warning(ticker_text(message, labels))
     for message in result.get("messages", []):
         if message not in warnings:
-            st.caption(message)
+            st.caption(ticker_text(message, labels))
     if integrity.get("validation", {}).get("status") == "passed":
         st.caption("Strict data validation passed for the saved input revisions and checked session range.")
     for text in result.get("data", {}).get("analysis", {}).get("text", []):
-        st.markdown(text)
+        st.markdown(ticker_text(text, labels))
     for index, table in enumerate(result.get("tables", [])):
-        st.markdown(f"**{table['name']}**")
+        name = ticker_text(table["name"], labels)
+        st.markdown(f"**{name}**")
         rows = table.get("rows", [])
         if not rows:
             st.caption("No rows.")
             continue
         if len(rows) > 500:
-            page = st.number_input(f"{table['name']} page", min_value=1, max_value=(len(rows) + 499) // 500,
+            page = st.number_input(f"{name} page", min_value=1, max_value=(len(rows) + 499) // 500,
                                    value=1, step=1, key=f"{prefix}-{ticker}-table-{index}-page")
             st.caption(f"{len(rows):,} rows; showing up to 500 per page.")
             rows = rows[(page - 1) * 500:page * 500]
+        rows = _display(rows, labels)
         try:
             st.dataframe(pl.DataFrame(rows, infer_schema_length=None, strict=False), hide_index=True,
                          width="stretch", column_config={"_event_id": None})
         except (pl.exceptions.PolarsError, TypeError, ValueError):
             st.json(rows)
     with st.expander("Applied analysis settings"):
-        st.json(spec)
+        st.json(_display(spec, labels))
 
 
 def screening_rows(manifest, instance_id):
@@ -285,8 +359,9 @@ def screening_rows(manifest, instance_id):
     return rows
 
 
-def render_run_results(store, manifest, memory, *, active=False):
+def render_run_results(store, manifest, memory, *, active=False, pipeline=None):
     simulation_snapshot_caption(manifest)
+    labels = _report_labels(manifest, pipeline)
     counts = manifest["counts"]
     completed = sum(counts.get(key, 0) for key in ("completed", "partial", "failed", "no_data", "cancelled"))
     label = manifest['status'].capitalize()
@@ -306,7 +381,7 @@ def render_run_results(store, manifest, memory, *, active=False):
         st.caption("Screening run: exchange-calendar completeness was not validated. "
                    "An absence of recorded omissions does not establish complete data.")
     with st.expander("Run settings"):
-        st.json(manifest["request"])
+        st.json(_display(manifest["request"], labels))
     specifications = {spec["instance_id"]: spec for spec in manifest["specs"]}
     if not specifications:
         return
@@ -323,7 +398,7 @@ def render_run_results(store, manifest, memory, *, active=False):
         st.subheader("Matching tickers")
         st.caption(f"{len(rows):,} matches, in the original ticker order.")
         if rows:
-            st.dataframe(pl.DataFrame(rows, infer_schema_length=None), hide_index=True, width="stretch")
+            st.dataframe(pl.DataFrame(_display(rows, labels), infer_schema_length=None), hide_index=True, width="stretch")
         else:
             st.info("No matching tickers in the completed results.")
         issues = {ticker: entry.get("error") or "Analysis failed."
@@ -332,9 +407,9 @@ def render_run_results(store, manifest, memory, *, active=False):
         if issues:
             with st.expander(f"Analysis errors ({len(issues)})"):
                 for ticker, error in issues.items():
-                    st.error(f"{ticker}: {error}")
+                    st.error(ticker_text(f"{ticker}: {error}", labels))
         _details(store, manifest, instance_id, specifications[instance_id],
-                 [row["ticker"] for row in rows], prefix)
+                 [row["ticker"] for row in rows], prefix, labels)
         memory.save()
         return
     saved = manifest.get("aggregation", {}).get("instances", {}).get(instance_id)
@@ -342,7 +417,7 @@ def render_run_results(store, manifest, memory, *, active=False):
     try:
         inferred = inferred_specs(manifest, instance_id)
         specs = [MetricSpec.from_dict(item) for item in saved] if saved is not None else inferred
-        specs = _summary_settings(store, manifest, instance_id, specs, memory, prefix)
+        specs = _summary_settings(store, manifest, instance_id, specs, memory, prefix, labels)
         values, errors = _cached_values(store, manifest, instance_id, specs, memory)
         overall = aggregate_metrics(values, specs)
     except (ValueError, TypeError, OSError) as error:
@@ -367,7 +442,7 @@ def render_run_results(store, manifest, memory, *, active=False):
     if errors:
         with st.expander(f"Summary extraction issues ({len(errors)})"):
             for ticker, error in errors.items():
-                st.warning(f"{ticker}: {error}")
+                st.warning(ticker_text(f"{ticker}: {error}", labels))
     st.subheader("Ticker summaries")
     search = memory.widget(st.text_input, "Filter tickers", key=prefix + "-search")
     analysis_statuses = {ticker: item.get("analysis_status", {}).get(instance_id, item["status"])
@@ -379,8 +454,9 @@ def render_run_results(store, manifest, memory, *, active=False):
     ranking = memory.widget(st.selectbox, "Rank by", options=[None, *[spec.name for spec in specs]],
                             format_func=lambda value: "Ticker" if value is None else value, key=prefix + "-rank")
     descending = memory.widget(st.checkbox, "Highest first", value=True, key=prefix + "-descending")
-    tickers = (rank_metrics(values, ranking, descending=descending) if ranking else sorted(values))
-    tickers = [ticker for ticker in tickers if search.upper() in ticker.upper()
+    tickers = (rank_metrics(values, ranking, descending=descending) if ranking
+               else sorted(values, key=lambda s: ticker_label(s, labels)))
+    tickers = [ticker for ticker in tickers if search.upper() in ticker_label(ticker, labels).upper()
                and (selected_status is None or analysis_statuses[ticker] == selected_status)]
     display_names, used = {}, {"ticker", "status", "analysis_status", "data_validation", "data_warnings"}
     for spec in specs:
@@ -389,7 +465,7 @@ def render_run_results(store, manifest, memory, *, active=False):
             name = "metric: " + name
         display_names[spec.name] = name
         used.add(name)
-    rows = [{"ticker": ticker, "status": manifest["tickers"][ticker]["status"],
+    rows = [{"ticker": ticker_label(ticker, labels), "status": manifest["tickers"][ticker]["status"],
              "analysis_status": analysis_statuses[ticker],
              "data_validation": manifest["tickers"][ticker].get("data_validation", {}).get("status", "not_checked"),
              "data_warnings": len(manifest["tickers"][ticker].get("data_warnings", [])),
@@ -399,6 +475,6 @@ def render_run_results(store, manifest, memory, *, active=False):
         st.dataframe(pl.DataFrame(rows, infer_schema_length=None), hide_index=True, width="stretch")
     else:
         st.info("No tickers match the current filters.")
-    render_pattern_filters(store, manifest, instance_id, values, specs, memory, prefix)
-    _details(store, manifest, instance_id, specifications[instance_id], tickers, prefix)
+    render_pattern_filters(store, manifest, instance_id, values, specs, memory, prefix, labels=labels)
+    _details(store, manifest, instance_id, specifications[instance_id], tickers, prefix, labels)
     memory.save()

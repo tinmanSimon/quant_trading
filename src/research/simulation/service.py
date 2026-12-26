@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from data_pipeline import DataQuery
 from data_pipeline.exceptions import DataPipelineError
+from data_pipeline.security_master import adjustment_master_id, is_security_id, load_master, raw_master_id
 from data_pipeline.storage.models import DatasetRef
 from research.api import Research
 
@@ -198,11 +199,32 @@ class Simulator:
                 if ref.pipeline_id in labels:
                     continue
                 try:
-                    label = recipe_name(self._pipeline.get_metadata(ref.dataset_id).processors_json)
+                    item = self._pipeline.get_metadata(ref.dataset_id)
+                    label = recipe_name(item.processors_json)
+                    if adjustment_master_id(item.adjustment_json):
+                        checksum = json.loads(item.adjustment_json)["snapshot_checksum"]
+                        label = f"Permanent IDs · {label} · snapshot {checksum[:12]}"
                 except (SimulationError, DataPipelineError):
                     label = "Unavailable for simulation"
                 labels[ref.pipeline_id] = f"{label} · {ref.pipeline_id[:12]}"
         return labels
+
+    def setup_labels(self, refs):
+        """Only for account setup. In-progress research uses a clock-limited view."""
+        examples = {ref.pipeline_id: ref for ref in refs if is_security_id(ref.symbol)}
+        if not examples:
+            return {}
+        keys = set()
+        with self._pipeline.read_session():
+            for ref in examples.values():
+                item = self._pipeline.get_metadata(ref.dataset_id)
+                keys.add(adjustment_master_id(item.adjustment_json) if ref.pipeline_id else raw_master_id(item))
+        if len(keys) != 1 or None in keys:
+            raise SimulationError("Choose pipelines from one permanent security snapshot.")
+        master = load_master(self._pipeline.store.data_dir, keys.pop())
+        if any(ref.symbol not in master.by_id for ref in refs):
+            raise SimulationError("Choose one set of permanent-ID histories.")
+        return {s: master.describe(s) for s in {ref.symbol for ref in refs}}
 
     def _select(self, layer, provider, tickers, pipelines):
         if isinstance(tickers, (str, bytes)):
@@ -214,6 +236,8 @@ class Simulator:
                      and (r.timeframe not in pipelines or pipelines[r.timeframe] == r.pipeline_id))
         if not refs or selected is not None and selected != {r.symbol for r in refs}:
             raise SimulationError("Select one or more available tickers for this provider and layer.")
+        if provider == "massive" and len({is_security_id(r.symbol) for r in refs}) > 1:
+            raise SimulationError("Select permanent IDs or original ticker histories separately.")
         recipes = {}
         for ref in refs:
             key = ref.symbol, ref.timeframe

@@ -1,0 +1,56 @@
+{
+  "all_paths": 8107,
+  "all_windows": 10037,
+  "bars": 154479833,
+  "cash": 45974,
+  "changes": {
+    "listed_to_otc": 825,
+    "otc_to_listed": 243,
+    "ticker_change": 1332
+  },
+  "daily_days": 6456349,
+  "download_paths": 2850,
+  "inputs": 2940,
+  "invalid_minutes": 17372,
+  "linked_downloaded": 1340,
+  "multi_ticker_paths": 1484,
+  "no_daily": 5092,
+  "no_minutes": 73443,
+  "otc_days": 242871,
+  "otc_paths": 998,
+  "records": {
+    "adjust": 48626,
+    "boundary": 26,
+    "disclose": 70,
+    "duplicate": 5,
+    "grouped": 453,
+    "outside": 277
+  },
+  "reused_across_all": 222,
+  "reused_downloaded": 144,
+  "sha256": {
+    "actions.csv": "8d2b7d88d82fc536c73f98d87326acb069af03dea0c269bf512dc8e8a4982771",
+    "audited-events.csv": "0ca28545a0014b02985a712a0f753954300574e48d17a313440a5d281fe41644",
+    "day-counts.csv": "95bcbaa1eb52c466e07b500943486a8b45023433bc0299b143ff0f09724f159b",
+    "ecb.csv": "ac0af174f5b504cde654059bdb748b661161befda74c375f3768d7c59a6ece61",
+    "history-audit.csv": "3c0fd6e464bea9cbf6a089f408786f04612ca2c6b145b33516db24be24f0a84b",
+    "invalid-intraday.csv": "52c5c4647b6a9f8f1871e19dbce5c4d13fe05311adbdfa4e4356b62836a32965",
+    "link-decisions.csv": "992f253c5665839ba2db43151ec7b1eaaac18e6432ea95e66ae6feb2538aac4f",
+    "markets.csv": "3d6d9ca075ea6d038c9da1cffb56aeeca8ae565255a42982ee20b7076330400a",
+    "missing-daily.csv": "5a4f29d170f3634cdf772bd21e9bfc2bba65c9a16c283889e8945300275d03c6",
+    "native.csv": "0559813e5a5bb8f75efb5e978f35eff603d88afc91a5917ee3b61137a6af0060",
+    "overlaps.csv": "fbafc01ed9d9e3b187377837ee0455dc01cf843f589d45db675b1bf3c6b06708",
+    "remaining.csv": "fe3df9d233eabca4290cf377ba5e8ee9f7891eae287e8f0ef100a6980e8109b6",
+    "sources.json": "7acd1f865f8ec29d7fc3aeb98f8aa32e15193650d2b0a27e16264d0dc290ee33",
+    "sparse-dates.csv": "00ce16324d8702b3422ca15b2f933062e45be19d203e8f49ec41152712e421bb",
+    "tickers-2940.csv": "046195c2c8febdbfe3f83bae8201780608c58368e412aed224724686885b8ac9",
+    "timeline.csv": "17a141268a969ba0f8498df1a5ff7a90397264c58a29287b7ccfb503abefcf86"
+  },
+  "shares": 2651,
+  "symbols": 9682,
+  "unavailable_15m": [
+    "AEBIV",
+    "WSML@1",
+    "WSTN@1"
+  ]
+}

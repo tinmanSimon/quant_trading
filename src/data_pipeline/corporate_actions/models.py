@@ -11,9 +11,14 @@ import math
 from zoneinfo import ZoneInfo
 from collections.abc import Mapping
 
+from ..security_master import HISTORY_METHOD, is_security_id
+
 SPLIT_TYPES = frozenset({'forward_split', 'reverse_split', 'stock_dividend'})
 CASH_DIVIDEND_TYPES = frozenset({'cash_dividend', 'special_cash_dividend'})
-SUPPORTED_TYPES = SPLIT_TYPES | CASH_DIVIDEND_TYPES
+# An independently valued distribution of another security reduces the
+# continuing security's price basis. It does not create more parent shares.
+IN_KIND_DISTRIBUTION = 'priced_in_kind_distribution'
+SUPPORTED_TYPES = SPLIT_TYPES | CASH_DIVIDEND_TYPES | {IN_KIND_DISTRIBUTION}
 
 
 def _text(value, name):
@@ -54,6 +59,9 @@ class CorporateAction:
     status: str = 'apply'
     details: str = ''
     source_ref: str = ''
+    # Value of the surviving stake per pre-event share at the ex-session
+    # close. Only used for a documented liquidation with continuing shares.
+    residual_value: float | None = None
 
     def __post_init__(self):
         for name in ('event_id', 'symbol', 'event_type', 'currency'):
@@ -69,12 +77,26 @@ class CorporateAction:
                 raise ValueError('Supported event effective_at must be midnight America/New_York on its ex-date.')
         if self.status not in {'apply', 'pending', 'cancelled'}:
             raise ValueError('Unknown event status.')
-        for name in ('price_factor', 'share_ratio', 'cash_amount', 'reference_close'):
+        for name in ('price_factor', 'share_ratio', 'cash_amount', 'reference_close', 'residual_value'):
             value = getattr(self, name)
             if value is not None:
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
                     raise ValueError(f'{name} must be finite and positive.')
                 object.__setattr__(self, name, float(value))
+        if self.residual_value is not None:
+            if (self.event_type != 'special_cash_dividend' or self.currency != 'USD'
+                    or self.cash_amount is None or self.reference_close is None
+                    or self.share_ratio is not None or not self.source_ref.strip() or not self.details.strip()
+                    or self.price_factor is None or self.price_factor >= 1
+                    or not math.isclose(self.price_factor, self.residual_value / (
+                        self.residual_value + self.cash_amount), rel_tol=1e-13)):
+                raise ValueError('A liquidation adjustment requires verified cash and residual value per old share.')
+        if self.event_type == IN_KIND_DISTRIBUTION:
+            if (self.currency != 'USD' or self.price_factor is None or self.price_factor >= 1
+                    or self.reference_close is None or self.cash_amount is not None
+                    or self.share_ratio is not None or not self.source_ref.strip() or not self.details.strip()):
+                raise ValueError('A priced in-kind distribution needs a documented price-only factor '
+                                 'between zero and one and a USD reference close.')
 
 
 @dataclass(frozen=True)
@@ -120,6 +142,7 @@ class ActionSnapshot:
     coverage: tuple[ActionCoverage, ...]
     events: tuple[CorporateAction, ...]
     methodology_version: str = '1'
+    security_master: str | None = None
 
     def __post_init__(self):
         _text(self.source, 'source')
@@ -134,6 +157,26 @@ class ActionSnapshot:
         object.__setattr__(self, 'events', tuple(sorted(self.events, key=lambda e: (e.symbol, e.effective_at, e.event_id))))
         if len({c.symbol for c in self.coverage}) != len(self.coverage):
             raise ValueError('Duplicate coverage symbol.')
+        if self.methodology_version == HISTORY_METHOD:
+            if (self.source != 'massive' or not isinstance(self.security_master, str)
+                    or len(self.security_master) != 64 or set(self.security_master) - set('0123456789abcdef')):
+                raise ValueError('A security history snapshot requires a pinned Massive security master.')
+            if not self.coverage or any(not is_security_id(c.symbol) or c.symbol != c.security_id
+                                        for c in self.coverage):
+                raise ValueError('Each history must use its permanent ID as the coverage key.')
+            keys = {c.symbol for c in self.coverage}
+            if any(e.symbol != e.security_id or e.symbol not in keys for e in self.events):
+                raise ValueError('A security action refers to the wrong permanent ID.')
+        elif self.security_master is not None:
+            raise ValueError('A security master requires a security history methodology.')
+        if self.methodology_version != HISTORY_METHOD and any(e.residual_value is not None for e in self.events):
+            raise ValueError('Liquidation adjustments require a reviewed security history.')
+        distributions = [(e.symbol, e.effective_at) for e in self.events
+                         if e.event_type == IN_KIND_DISTRIBUTION and e.status != 'cancelled']
+        if distributions and self.methodology_version != HISTORY_METHOD:
+            raise ValueError('Priced in-kind distributions require a reviewed security history.')
+        if len(set(distributions)) != len(distributions):
+            raise ValueError('Combine same-day in-kind distributions into a single price-only factor.')
         identities = [(e.symbol, e.event_id) for e in self.events]
         if len(set(identities)) != len(identities):
             raise ValueError('Duplicate event identity; resolve revisions/options first.')
@@ -148,6 +191,11 @@ class ActionSnapshot:
                 return [encode(item) for item in value]
             return value
         fields = asdict(self)
+        if self.security_master is None:
+            del fields['security_master']
+        for event in fields['events']:
+            if event['residual_value'] is None:
+                del event['residual_value']
         # Persisted snapshots are content-addressed. Preserve their original
         # canonical representation when this optional scope was not supplied.
         for coverage in fields['coverage']:

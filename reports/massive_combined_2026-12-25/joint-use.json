@@ -1,0 +1,51 @@
+{
+  "snapshot": "d708fcbe2e34ee1cb32223e5f1070d9de3cb0fa6c14ec42c344fd1ddd08183b7",
+  "reference_date": "2026-12-24",
+  "start": "2024-06-04T00:00:00+00:00",
+  "end_exclusive": "2024-06-08T00:00:00+00:00",
+  "daily": {
+    "pipelines": {
+      "1d": "4519d75bea17772a56c585c61b69763a225ebdc9a987bd4447ed27b4f8f329be"
+    },
+    "datasets": {
+      "1d": {
+        "AAPL": "0a22f5aca763485899bac232b1beabac",
+        "AAGR": "671acd6eeb0142dfae5a07bc72b8378b"
+      }
+    },
+    "trades": {
+      "AAGR": 1,
+      "AAPL": 1
+    }
+  },
+  "multi": {
+    "pipelines": {
+      "1d": "4519d75bea17772a56c585c61b69763a225ebdc9a987bd4447ed27b4f8f329be",
+      "4h": "f6aee32539fa6e04ed419a15b4840cfe367d8ccb15e1bc3d7b9f0a1c0acc1597",
+      "1h": "2bb55dc213f50a46744ca3b46e4dbde1098d89a55ae3890433c5aa354bc2f6ef",
+      "15m": "4519d75bea17772a56c585c61b69763a225ebdc9a987bd4447ed27b4f8f329be"
+    },
+    "datasets": {
+      "15m": {
+        "AAPL": "cb295f0bdc5e45d1890949a1c1eee6de",
+        "DFS": "59fd2d3b36e040579a7f3c6aa8edd0b3"
+      },
+      "1h": {
+        "AAPL": "00052de4273c4bb19891abeda6a1e89d",
+        "DFS": "db2691f8664046dfbf7b16895bface67"
+      },
+      "4h": {
+        "AAPL": "5ae046ce025e4ec98b9ec25200bd7935",
+        "DFS": "9c49a27934e24e5ea8de6599400b927c"
+      },
+      "1d": {
+        "AAPL": "0a22f5aca763485899bac232b1beabac",
+        "DFS": "1b38b3e5abb54c609c489bb365760a82"
+      }
+    },
+    "trades": {
+      "AAPL": 1,
+      "DFS": 1
+    }
+  }
+}

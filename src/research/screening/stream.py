@@ -9,10 +9,12 @@ from ..strategies.rules import FactorCalculator
 
 
 def _sma(prices, period, state):
+    from ..analysis.indicators.windows import repair_average
+
     # TA-Lib adds the incoming close, emits the mean, then removes the
     # outgoing close. Summing just the last N prices changes rounding at
     # exact crossover thresholds. Accumulate in the original operation order.
-    carry, tail = state if state is not None else (0., np.empty(0))
+    carry, tail, peak = state if state is not None else (0., np.empty(0), 0.)
     warmup = min(len(prices), period - 1 - len(tail))
     window = np.concatenate((tail, prices))
     updates = np.empty(1 + 2 * len(prices) - warmup)
@@ -23,7 +25,8 @@ def _sma(prices, period, state):
     np.cumsum(updates, out=updates)
     result = np.full(len(prices), np.nan)
     result[warmup:] = updates[warmup + 1::2] / period
-    return result, (updates[-1], window[1 - period:].copy())
+    peak = repair_average(window, period, result, prefix=len(tail), peak=peak)
+    return result, (updates[-1], window[1 - period:].copy(), peak)
 
 
 def _wilder(prices, period, state):

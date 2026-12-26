@@ -17,6 +17,50 @@ def _button(app, label):
     return next(item for item in app.button if item.label == label)
 
 
+def test_snapshot_picker_loads_the_exact_resampled_pipeline_without_fetching(tmp_path, monkeypatch):
+    import dashboard.app as dashboard
+    from data_pipeline.corporate_actions.providers import MassiveActionProvider
+    from data_pipeline.processing import ResampleRegularHours4h
+
+    start = datetime(2024, 1, 2, tzinfo=UTC)
+    stamps = [start + timedelta(hours=14, minutes=30 + 15 * i) for i in range(26)]
+    frame = pl.DataFrame({"timestamp": stamps, "symbol": "AAPL", "open": 100., "high": 102.,
+                          "low": 99., "close": 101., "volume": 10.})
+    research = Research(tmp_path / "data", tmp_path / "runs")
+    raw = research.pipeline.ingest_frame(DataRequest(
+        "AAPL", start, start + timedelta(days=1), provider="massive", timeframe="15m"), frame).raw
+    day = start.date()
+    resampler = ResampleRegularHours4h.for_dates(day, day, incomplete="aggregate_available")
+    for offset in (0, 1):
+        end = day + timedelta(days=offset)
+        coverage = ActionCoverage("AAPL", day, end, source_basis="unadjusted", security_id="security-AAPL")
+        snapshot = ActionSnapshot("massive", end, start + timedelta(days=2), (coverage,), ())
+        adjusted = AdjustCorporateActions(snapshot)
+        native = research.pipeline.process(raw.dataset_id, processors=[adjusted])
+    four_hour = research.pipeline.process(raw.dataset_id, processors=[adjusted, resampler])
+    monkeypatch.setattr(dashboard, "Research", lambda **kwargs: research)
+    monkeypatch.setattr(MassiveActionProvider, "fetch", lambda *a, **k: pytest.fail("Unexpected fetch"))
+    app = AppTest.from_string("from dashboard.app import main\nmain()", default_timeout=15).run()
+    app.sidebar.radio[0].set_value("Process data").run()
+    assert not app.checkbox(key="process-include-outputs").value
+    picker = app.selectbox(key="process-snapshot")
+    assert picker.value == snapshot.checksum and len(picker.options) == 2
+    assert snapshot.checksum[:12] in picker.options[0]
+    assert app.selectbox(key="process-snapshot-pipeline").value == native.pipeline_id
+    app.selectbox(key="process-snapshot-pipeline").set_value(four_hour.pipeline_id).run()
+    app.button(key="process-load-snapshot").click().run()
+    assert not app.exception and not app.error
+    assert any("Snapshot: " + snapshot.checksum[:12] in c.value for c in app.caption)
+    assert any(four_hour.pipeline_id in c.value for c in app.caption)
+    assert not any(b.label == "Adjust splits and cash dividends with Massive" for b in app.checkbox)
+    app.selectbox(key="process-snapshot-pipeline").set_value(native.pipeline_id).run()
+    assert any(four_hour.pipeline_id in c.value for c in app.caption)
+    app.button(key="process-load-snapshot").click().run()
+    assert not app.exception and not app.error
+    assert any(native.pipeline_id in c.value for c in app.caption)
+    assert len(research.pipeline.list_datasets(DataQuery(layer="processed"))) == 3
+
+
 @pytest.mark.parametrize("adjusted", [False, True])
 def test_massive_15m_saves_both_intervals_from_one_raw_batch(monkeypatch, tmp_path, adjusted):
     import dashboard.app as dashboard

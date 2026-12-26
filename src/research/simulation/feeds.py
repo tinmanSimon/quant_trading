@@ -7,7 +7,7 @@ from decimal import Decimal
 from functools import lru_cache
 from hashlib import sha256
 import heapq
-from itertools import chain
+from itertools import batched, chain
 import json
 
 import polars as pl
@@ -16,8 +16,10 @@ from data_pipeline.corporate_actions.models import ActionSnapshot
 from data_pipeline.exceptions import DataPipelineError, DatasetNotFoundError, RequestDataMismatchError
 from data_pipeline.processing import discover_processors
 from data_pipeline.processing.processors.price_adjustment.factors import build_schedule
-from data_pipeline.processing.processors.price_adjustment.validation import EXCHANGE_ZONE
+from data_pipeline.processing.processors.suspensions import ExcludeTradingSuspensions
+from data_pipeline.processing.processors.price_adjustment.validation import EXCHANGE_ZONE, event_boundary
 from data_pipeline.schemas import OHLCV_SCHEMA
+from data_pipeline.security_master import adjustment_master_id, is_security_id, load_master, raw_master_id
 from data_pipeline.storage.models import DatasetRef
 from data_pipeline.storage.recipes import compact_metadata
 from data_pipeline.storage.store import LocalDataStore
@@ -48,7 +50,7 @@ def _recipe(text):
             snapshot = ActionSnapshot.from_dict(config["snapshot"])
         elif not registry.definition(name, version).causal:
             raise SimulationError(f"{name} has no causality guarantee. Choose a different pipeline.")
-        if name == "filter_time_window" and not sessions:
+        if name in ("filter_time_window", ExcludeTradingSuspensions.name) and not sessions:
             input_filters.append(registry.create(name, version, config))
         if name.startswith("resample_") and "sessions" in config:
             sessions = tuple(config["sessions"])
@@ -90,12 +92,14 @@ def _starting_units(frame, item, start):
     snapshot = _recipe(item.processors_json).snapshot
     if snapshot is None:
         raise SimulationError("Cannot establish starting units for this adjustment.")
+    overnight = bool(snapshot.security_master)
+    # Simulation starts at a real instant even when the feed uses date labels.
     events = [event for event in snapshot.events_for(item.request.symbol)
-              if event.status == "apply" and event.effective_at > start
+              if event.status == "apply" and event_boundary(event, "bar_start", overnight=overnight) > start
               and event.effective_at.astimezone(EXCHANGE_ZONE).date() <= snapshot.reference_date]
     if not events:
         return frame
-    factors = build_schedule(events, item.timestamp_convention)
+    factors = build_schedule(events, item.timestamp_convention, overnight=overnight)
     # Multiplication in storage followed by division here can turn an exact
     # $106 touch into $106.00000000000001. Remove floating-point residue
     # only from rebased values, well below the precision of the order ticket.
@@ -232,6 +236,49 @@ class SimulationPipeline:
         """Menus and batch preparation must not materialize every ticker's prices."""
         with self.read_session():
             return [SeriesChoice(ref) for ref in self._visible_refs(query, tickers)]
+
+    def ticker_periods(self, symbols):
+        """Return exchange tickers through this clock, without retrospective aliases or future bounds."""
+        if self.provider != "massive":
+            return {}
+        wanted = {s for s in symbols if is_security_id(s) and s in self._symbols}
+        if not wanted:
+            return {}
+        groups, recipes = {}, {}
+        with self.read_session():
+            refs = self._visible_refs(tickers=wanted, by_symbol=True)
+            for batch in batched(refs, 512):
+                # Raw provenance belongs to individual revisions. Processed
+                # feeds share a single pinned snapshot per immutable recipe.
+                if self.layer == "raw" and type(self._base.store) is LocalDataStore:
+                    self._base.store._prefetch_pins([ref.dataset_id for ref in batch])
+                for ref in batch:
+                    if self.layer == "raw":
+                        key = raw_master_id(self._item(ref.dataset_id))
+                    else:
+                        if ref.pipeline_id not in recipes:
+                            item = self._item(ref.dataset_id)
+                            snapshot = _recipe(item.processors_json).snapshot
+                            key = adjustment_master_id(item.adjustment_json)
+                            if key != (snapshot.security_master if snapshot else None):
+                                raise SimulationError("The pinned security history disagrees with its recipe.")
+                            recipes[ref.pipeline_id] = key
+                        key = recipes[ref.pipeline_id]
+                    if key:
+                        groups.setdefault(key, set()).add(ref.symbol)
+
+        day = self.cutoff.astimezone(EXCHANGE_ZONE).date()
+        periods = {}
+        for key, selected in groups.items():
+            master = load_master(self.data_dir, key)
+            for symbol in selected:
+                if symbol in periods:
+                    raise SimulationError("Conflicting security histories for a pinned ticker.")
+                rows = tuple((p.start, min(day, p.end), p.ticker)
+                             for p in master.by_id.get(symbol, ()) if p.start <= day)
+                if rows:
+                    periods[symbol] = rows
+        return periods
 
     def _screen_proof(self, query, symbols):
         """Verify visible pinned files and return only opaque revision identities.
@@ -414,7 +461,12 @@ class SimulationPipeline:
             times = self._base.read_dataset(parent.dataset_id).select("timestamp").filter(
                 pl.col("timestamp").is_between(starts[0], target))
             for step in recipe.input_filters:
-                times = times.filter(step._window_mask())
+                if isinstance(step, ExcludeTradingSuspensions):
+                    for order in step.orders:
+                        if order.security_id == item.request.symbol:
+                            times = times.filter(~pl.col("timestamp").is_between(order.start, order.end, closed="left"))
+                else:
+                    times = times.filter(step._window_mask())
             parts.append(times)
         if not parts:
             return [None] * frame.height

@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 import json
 import math
+from types import SimpleNamespace
 
 import polars as pl
 from polars.testing import assert_frame_equal
@@ -10,6 +11,7 @@ import pytest
 
 from dashboard.chart_component import viewport_request, window_payload
 from dashboard.chart_data import ChartSeries
+from dashboard.charts import component
 
 
 def _frame(stamps):
@@ -45,6 +47,37 @@ def test_bad_or_stale_client_navigation_is_ignored(value):
 def test_valid_navigation_retains_exact_bounds_and_sequence():
     request = _request(start=37.125, end=100.375, request_id=1234, width=758.5)
     assert viewport_request(request, "snapshot") == request
+
+
+def test_chart_remount_reuses_only_the_last_valid_viewport_for_this_snapshot(monkeypatch):
+    session, replies = {}, []
+    monkeypatch.setattr(component, "st", SimpleNamespace(session_state=session))
+    monkeypatch.setattr(component, "_renderer", lambda: lambda data, **kwargs: replies.append(data))
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    frame = _frame([start + timedelta(hours=index) for index in range(500)])
+    series = ChartSeries(frame, timeframe="1h")
+
+    def render(current, chart_id="snapshot"):
+        component.render_series_chart(current, chart_id=chart_id, timeframe="1h", timezone="UTC")
+        return replies[-1]
+
+    key = "market-price-chart-snapshot"
+    request = _request(start=37.125, end=100.375, request_id=5, width=758)
+    session[key] = {"viewport": {**request, "extra": ["discard"]}}
+    render(series)
+    for invalid in (_request(width=0), _request(chart_id="other"), _request(request_id=4)):
+        session[key] = SimpleNamespace(viewport=invalid)
+        assert render(series)["request_id"] == 5
+
+    # Leaving the page removes Streamlit's widget state, but no bars are saved.
+    del session[key]
+    assert session == {"market-chart-viewport": request}
+    changed = frame.with_columns(pl.col("volume") + 1)
+    restored = render(ChartSeries(changed, timeframe="1h"))
+    assert restored["view_range"] == (37.125, 100.375)
+    assert restored["width_budget"] == 758
+    assert restored["figure"]["data"][1]["y"][0] == changed["volume"][0]
+    assert render(series, "other")["view_range"] == (449.5, 499.5)
 
 
 def test_initial_payload_is_small_and_preserves_exact_latest_source_data():

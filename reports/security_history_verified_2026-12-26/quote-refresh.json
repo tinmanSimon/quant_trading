@@ -1,0 +1,24 @@
+{
+  "archive": "metadata/security_masters/corrections/d671700f172e3a0fa12f4c7b4663db2e80adc25603ec283c2fcc179e131f2b94/08f113ad2934c9b010f43195249ee6f4da989bb9b11afc5af3b760db637df269.zip",
+  "corrections": {
+    "changed_bars": {
+      "1d": 329
+    },
+    "changed_histories": {
+      "1d": 329
+    },
+    "grouped": "841dc52539510e93380b200047c59be70e3d1da0840e0dd2fa52adab7acf1c68",
+    "rechecked": {
+      "15m": 329,
+      "1d": 329
+    }
+  },
+  "date": "2026-12-21",
+  "files": 705,
+  "initial": "df1b6a4c58abd87b63576696688fb99eeb45ba3b9c3c28bc2ecf8511c92a51a4",
+  "master": "d671700f172e3a0fa12f4c7b4663db2e80adc25603ec283c2fcc179e131f2b94",
+  "published": "f2fae7f6c5deae60457a4d628b64b98057d703c8d9af3f1170c4daac53793040",
+  "reviewed_daily": "bc0cc9faf8fcfbbef7c6094356b19460f72c520d2dd7cea0176f969a728500b4",
+  "sha256": "08f113ad2934c9b010f43195249ee6f4da989bb9b11afc5af3b760db637df269",
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651"
+}

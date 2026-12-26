@@ -1,6 +1,7 @@
 """Research preflight, simulations and saved runs."""
 
 from dataclasses import dataclass
+from datetime import UTC, timedelta
 from copy import deepcopy
 from hashlib import sha256
 from importlib.metadata import version
@@ -12,6 +13,7 @@ import numpy as np
 import polars as pl
 
 from data_pipeline import DataPipeline
+from data_pipeline.security_master import load_master
 
 from .backtesting import BacktestResult, ExecutionSettings, run_portfolio_backtest
 from .backtesting.compare import strategy_labels
@@ -394,6 +396,19 @@ class Research:
                        profile=profile, execution_engine=execution_engine)
         manifest = dict(snapshot.manifest, strategies=specs, execution_settings=settings.to_dict(),
                         report_mode=report_mode, execution_engine=execution_engine, **_engine_environment())
+        # Retain human-readable dated names alongside the reproducible ID
+        # keys. Clip to the actual test. Never expose a replay's future map.
+        master_key = (manifest.get("corporate_action_adjustment") or {}).get("security_master")
+        if master_key and getattr(self, "simulation", None) is None:
+            master = load_master(self.pipeline.store.data_dir, master_key)
+            begin = start.astimezone(UTC).date()
+            last = (end.astimezone(UTC) - timedelta(microseconds=1)).date()
+            manifest["security_history"] = {
+                sid: [dict(ticker=p.ticker, market=p.market, start=max(p.start, begin).isoformat(),
+                           end=min(p.end, last).isoformat()) for p in master.by_id[sid]
+                      if p.start <= last and p.end >= begin]
+                for sid in manifest["tickers"]
+            }
 
         def saving():
             # Operational diagnostics must not affect checkpoint identities.

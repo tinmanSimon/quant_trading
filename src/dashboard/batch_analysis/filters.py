@@ -9,6 +9,7 @@ from copy import deepcopy
 import polars as pl
 import streamlit as st
 
+from dashboard.components.security_histories import ticker_label, ticker_text
 from research.analysis.batch.aggregation import aggregate_metrics
 
 
@@ -81,7 +82,7 @@ def apply_filters(classifications, choices, tickers=None):
     return selected
 
 
-def _subset_table(tickers, values, *, reasons=None):
+def _subset_table(tickers, values, *, reasons=None, labels=None):
     # Custom metrics may be named ticker/reason; avoid overwriting identity.
     names = dict.fromkeys(name for ticker in tickers for name in values.get(ticker, {}))
     used, display = {"ticker", "reason"}, {}
@@ -91,8 +92,8 @@ def _subset_table(tickers, values, *, reasons=None):
             label = "metric: " + label
         display[name] = label
         used.add(label)
-    rows = [{"ticker": ticker,
-             **({"reason": reasons[ticker]} if reasons is not None else {}),
+    rows = [{"ticker": ticker_label(ticker, labels),
+             **({"reason": ticker_text(reasons[ticker], labels)} if reasons is not None else {}),
              **{display[name]: value for name, value in values.get(ticker, {}).items()}}
             for ticker in tickers]
     return pl.DataFrame(rows, infer_schema_length=None)
@@ -106,7 +107,7 @@ def _summary(tickers, values, specs, *, key):
                               infer_schema_length=None), hide_index=True, width="stretch", key=key)
 
 
-def render_pattern_filters(store, manifest, instance_id, values, specs, memory, prefix):
+def render_pattern_filters(store, manifest, instance_id, values, specs, memory, prefix, *, labels=None):
     """Render independent cohorts and the applied intersection after stage one."""
     classifications, errors = load_classifications(store, manifest, instance_id)
     if not classifications:
@@ -124,23 +125,25 @@ def render_pattern_filters(store, manifest, instance_id, values, specs, memory, 
         unknown = [ticker for ticker, row in rows.items() if row["matched"] is None]
         with st.expander(f"{label}: {len(matches):,} matches · {len(unknown):,} unknown"):
             if matches:
-                st.dataframe(_subset_table(matches, values, reasons={ticker: rows[ticker]["reason"] for ticker in matches}),
+                st.dataframe(_subset_table(matches, values, labels=labels,
+                                          reasons={ticker: rows[ticker]["reason"] for ticker in matches}),
                              hide_index=True, width="stretch", key=f"{prefix}-pattern-{pattern}-matches")
             else:
                 st.info("No matching tickers for this pattern.")
             _summary(matches, values, specs, key=f"{prefix}-pattern-{pattern}-summary")
             if unknown:
                 st.caption("Tickers with insufficient data")
-                st.dataframe(pl.DataFrame([{"ticker": ticker, "reason": rows[ticker]["reason"]} for ticker in unknown]),
+                st.dataframe(_subset_table(unknown, {}, labels=labels,
+                                          reasons={ticker: rows[ticker]["reason"] for ticker in unknown}),
                              hide_index=True, width="stretch", key=f"{prefix}-pattern-{pattern}-unknown")
     unavailable = [ticker for ticker in manifest["request"]["tickers"] if ticker not in classifications or ticker in errors]
     if unavailable:
         with st.expander(f"Unavailable classification results ({len(unavailable):,})"):
             st.dataframe(pl.DataFrame([{
-                "ticker": ticker,
+                "ticker": ticker_label(ticker, labels),
                 "status": manifest["tickers"][ticker].get("analysis_status", {}).get(instance_id,
                            manifest["tickers"][ticker]["status"]),
-                "reason": errors.get(ticker) or manifest["tickers"][ticker].get("error") or
+                "reason": ticker_text(errors.get(ticker) or manifest["tickers"][ticker].get("error"), labels) or
                           "No saved classification table is available for this analysis.",
             } for ticker in unavailable]), hide_index=True, width="stretch", key=prefix + "-pattern-unavailable")
 
@@ -183,7 +186,8 @@ def render_pattern_filters(store, manifest, instance_id, values, specs, memory, 
     st.subheader("Combined results")
     st.caption(f"{len(selected):,} tickers satisfy all {len(active):,} active conditions, in original ticker order.")
     if selected:
-        st.dataframe(_subset_table(selected, values), hide_index=True, width="stretch", key=prefix + "-pattern-combined-tickers")
+        st.dataframe(_subset_table(selected, values, labels=labels), hide_index=True,
+                     width="stretch", key=prefix + "-pattern-combined-tickers")
     else:
         st.info("No tickers satisfy all applied pattern filters.")
     _summary(selected, values, specs, key=prefix + "-pattern-combined-summary")

@@ -1,0 +1,108 @@
+{
+  "snapshot": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+  "security_master": "d671700f172e3a0fa12f4c7b4663db2e80adc25603ec283c2fcc179e131f2b94",
+  "periods": 10579,
+  "names": 2940,
+  "downloaded_histories": 2844,
+  "histories": 8087,
+  "daily_only": [
+    "AEBIV",
+    "WSML@1",
+    "WSTN@1"
+  ],
+  "elapsed": 25.79,
+  "files": 32339,
+  "rows": 212475547,
+  "feeds": {
+    "1d": {
+      "pipeline": "2e801677a15243bfe7a1fe9842a3530f9d2e764c03a3f969c0a06973878bc203",
+      "securities": 8087,
+      "rows": 6464312,
+      "downloaded_histories": 2844,
+      "unavailable_names": [],
+      "reused_names": 143,
+      "missing_histories": [],
+      "warnings": {
+        "report_only_actions": 47,
+        "large_move_at_confirmed_ratio": 5
+      },
+      "interval_counts": {},
+      "output_index_sha256": "7f3f7187dac9c8432ec5415a3ea7cc316693db6e7fbf705ad7432f5664fb5bd4"
+    },
+    "15m": {
+      "pipeline": "ab3255419d51985f8d627f504868cbd180e4ac471bdb67a53118ee8b84c07fd7",
+      "securities": 8084,
+      "rows": 154541741,
+      "downloaded_histories": 2843,
+      "unavailable_names": [
+        "AEBIV"
+      ],
+      "reused_names": 143,
+      "missing_histories": [],
+      "warnings": {
+        "report_only_actions": 47,
+        "large_move_at_confirmed_ratio": 4,
+        "suspension_exclusions": 1
+      },
+      "interval_counts": {},
+      "output_index_sha256": "bf62452d97064341edee66bb9232cc9e22521801eb86a435c3815f1427da8750"
+    },
+    "1h": {
+      "pipeline": "551c7af7f4bf6994eeb7a6c1717593efb41b4653c04f486f0968611aad860f82",
+      "securities": 8084,
+      "rows": 39193515,
+      "downloaded_histories": 2843,
+      "unavailable_names": [
+        "AEBIV"
+      ],
+      "reused_names": 143,
+      "missing_histories": [],
+      "warnings": {
+        "extended_hours": 7970,
+        "sparse_intervals": 7340,
+        "report_only_actions": 47,
+        "large_move_at_confirmed_ratio": 4,
+        "suspension_exclusions": 1
+      },
+      "interval_counts": {
+        "partial_intervals": 10852070,
+        "empty_intervals": 31331301,
+        "missing_bars": 137422699
+      },
+      "output_index_sha256": "f21c7c1ef45fb81058fbd4b0227d2b63c4f5489911930080831ebe9ebffe5903"
+    },
+    "4h": {
+      "pipeline": "71eb686bae5aabeaf80d4d131f09ddc8bc437cd24e58310df723ef251676e70d",
+      "securities": 8084,
+      "rows": 12275979,
+      "downloaded_histories": 2843,
+      "unavailable_names": [
+        "AEBIV"
+      ],
+      "reused_names": 143,
+      "missing_histories": [],
+      "warnings": {
+        "extended_hours": 7970,
+        "sparse_intervals": 7340,
+        "report_only_actions": 47,
+        "large_move_at_confirmed_ratio": 4,
+        "suspension_exclusions": 1
+      },
+      "interval_counts": {
+        "partial_intervals": 5361433,
+        "empty_intervals": 7861265,
+        "missing_bars": 137422699
+      },
+      "output_index_sha256": "89e8b7f556e1f25f6a87e94eead722132f16a3b2a0940f731ad1d6097d285d73"
+    }
+  },
+  "adjustment": {
+    "basis": "split_and_cash_dividend_adjusted",
+    "methodology": "massive-security-v1",
+    "reference_date": "2026-12-24",
+    "security_master": "d671700f172e3a0fa12f4c7b4663db2e80adc25603ec283c2fcc179e131f2b94",
+    "snapshot_checksum": "9be574eb86032b4c2c9ba0e50ee4fec1629447db2c2f2183d1c283f168136651",
+    "source": "massive",
+    "unsupported_events": "reported_not_adjusted"
+  }
+}

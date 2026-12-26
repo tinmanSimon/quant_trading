@@ -8,7 +8,8 @@ import json
 from tempfile import SpooledTemporaryFile
 from time import perf_counter
 
-from data_pipeline import DataQuery
+from data_pipeline import DataPipelineError, DataQuery
+from data_pipeline.security_master import is_security_id, load_master, raw_master_id
 from data_pipeline.storage.verification import SourceVerification
 
 from ..errors import ResearchError
@@ -18,7 +19,7 @@ from .engine import ScreenResult, _RuleDetail, evaluate_prepared, new_stats
 from .feeds import Observations, catalog_session, market_request, schedule
 from .incremental import definition_key
 from .library import ScreenPlan
-from .market import day_grid, selection
+from .market import day_grid, local_series, selection
 from .storage import _decode, _encode, _version
 
 
@@ -27,6 +28,44 @@ _TICK = timedelta(microseconds=1)
 
 def _digest(obj):
     return sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def screen_master_id(research, source):
+    """Resolve one verified master for display without changing the screen universe."""
+    if getattr(research, "simulation", None) is not None or source.get("provider") != "massive":
+        return None
+    symbols = source.get("tickers")
+    if not symbols or not all(is_security_id(s) for s in symbols):
+        return None
+    pipeline = research.pipeline
+    try:
+        if source.get("layer") == "processed" and (pipelines := source.get("pipeline_ids")):
+            with pipeline.read_session():
+                masters = [pipeline.security_master(key) for key in set(pipelines.values())]
+            if any(m is None for m in masters) or len({m.checksum for m in masters}) != 1:
+                return None
+            master = masters[0]
+        elif source.get("layer") == "raw":
+            verification = SourceVerification({})
+            symbols = set(symbols)
+            items = local_series(pipeline, DataQuery(provider="massive"), symbols, verification)
+            keys = {raw_master_id(item) for item in items}
+            if len(keys) != 1 or None in keys or {item.request.symbol for item in items} != symbols:
+                return None
+            # Old raw histories have no pipeline fingerprint. A new generation
+            # of the same IDs must not supply names for replaced source rows.
+            if proof := source.get("source_proof"):
+                current = {row.digest for row in verification.decoded.values()}
+                if any(digest not in current for feed in proof.values() for rows in feed.values()
+                       for _, (digest, _) in rows):
+                    return None
+            master = load_master(pipeline.store.data_dir, keys.pop())
+        else:
+            return None
+        return master.checksum if all(s in master.by_id for s in symbols) else None
+    except (DataPipelineError, OSError, ValueError, TypeError, KeyError):
+        # Optional labels must not prevent inspecting an archived decision.
+        return None
 
 
 def _input_key(plan):
@@ -65,7 +104,10 @@ def _prepare(research, plans, options, start=None):
                     definition=_digest(identity), input_key=input_key, requested_start=start,
                     kind="study" if start else "recording")
     history = ScreenHistory(research, key, metadata=metadata)
-    return plans, history, history.info(), request, pipelines, source, latest
+    info = history.info()
+    if not info["generation"] and (master_id := screen_master_id(research, metadata)):
+        info["metadata"]["security_master"] = master_id
+    return plans, history, info, request, pipelines, source, latest
 
 
 def _inputs(data):
