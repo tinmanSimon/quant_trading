@@ -20,6 +20,26 @@ class Position:
     stop_price: float | None = None
 
 
+def session_indices(execution):
+    """The longest execution calendar includes all sessions, including warm-up."""
+    bars = max(execution.bars.values(), key=len)
+    return {day: i for i, day in enumerate(dict.fromkeys(bar.open.date() for bar in bars))}
+
+
+def position_views(positions, prices, stamp, sessions):
+    """Use the same completed marks for trade rules and portfolio management."""
+    views = {}
+    for ticker, held in positions.items():
+        entry = held["entry_timestamp"]
+        price = float(held["entry_price_exact"])
+        side = held["direction"]
+        change = (float(prices[ticker]) / price - 1) * (-1 if side == "short" else 1)
+        views[ticker] = Position(ticker, side, float(held["quantity"]), price, entry,
+                                 sessions[stamp.date()] - sessions[entry.date()] + 1, change,
+                                 stop_price=held.get("stop_price"))
+    return MappingProxyType(views)
+
+
 @dataclass(frozen=True, slots=True)
 class ScreenContext:
     timestamp: datetime

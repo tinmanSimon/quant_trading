@@ -1,6 +1,7 @@
 """Screen checkpoints must detect changes even when no new bars are due."""
 
 from dataclasses import replace
+from datetime import timedelta
 import mmap
 import os
 
@@ -275,6 +276,38 @@ def test_simulation_without_catalog_prefetch_still_checks_pinned_bytes(research,
     assert _compare(view, plan).frame["matched"].item()
     _damage(store.data_dir / raw.relative_path)
     assert "Checksum mismatch" in _compare(view, plan).frame["reason"].item()
+
+
+def test_pinned_step_batches_follow_completed_bars_and_still_verify_each_file(research, tmp_path, monkeypatch):
+    from research.screening import feeds
+
+    monkeypatch.setattr(feeds, "_BATCH_SIZE", 2)
+    tickers = tuple(f"T{i}" for i in range(9))
+    start = _at(3, 14, 30)
+    stamps = [start + timedelta(minutes=15 * i) for i in range(26)]
+    for symbol in tickers:
+        _save(research, symbol, list(range(10, 36)), stamps=stamps, timeframe="15m")
+    plan = _plan(tmp_path, 's.filter(Alpha("price") > 0)', timeframe="15m",
+                 alphas='alphas.add("price", "close", "15m")')
+    views = _views(research, True, [_at(3, 15), _at(3, 15, 14), _at(3, 15, 15), _at(3, 16), _at(3, 21)])
+    _, first, _ = next(views)
+    initial = first.screen(plan, tickers=tickers)
+    for (_, view, _), added in zip(views, (0, 1, 3, 20), strict=True):
+        sizes, events = [], []
+        sources = view.pipeline._screen_sources
+
+        def observe(query, symbols, **kwargs):
+            sizes.append(len(symbols))
+            return sources(query, symbols, **kwargs)
+
+        monkeypatch.setattr(view.pipeline, "_screen_sources", observe)
+        result = view.screen(plan, tickers=tickers, progress=events.append)
+        assert sizes == ([8, 1] if added == 20 else [9])
+        assert result.stats["verified_files"] == len(tickers)
+        assert [event.completed for event in events] == [0, 2, 4, 6, 8, 9]
+        assert result.stats["loaded_bars"] == added * len(tickers)
+        if not added:
+            _check(result, initial)
 
 
 @pytest.mark.parametrize("simulation", [False, True])

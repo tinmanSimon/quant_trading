@@ -1,7 +1,7 @@
 """Restart-safe calculation and dashboard records, independent of market execution."""
 
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 import sqlite3
 from types import MappingProxyType, SimpleNamespace
 
@@ -48,6 +48,13 @@ def test_binary_round_trip_and_changed_entries_only(workspace):
         np.testing.assert_array_equal(restored[key], payload[key], strict=True)
     for key in ("proof", "items", "view", "numbers", "data"):
         assert restored[key] == payload[key] and type(restored[key]) is type(payload[key])
+
+
+def test_cached_close_encodings_preserve_distinct_offsets_at_the_same_instant():
+    local = T0.astimezone(timezone(timedelta(hours=-5)))
+    times = (T0, local, T0, local)
+    encoded = storage._encode(times)
+    assert [t.isoformat() for t in storage._decode(encoded)] == [t.isoformat() for t in times]
 
 
 def test_cutoffs_and_scope_keep_future_and_other_runs_hidden(workspace, tmp_path):

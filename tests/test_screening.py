@@ -353,3 +353,9 @@ def test_rank_and_progress_cover_the_entire_universe_across_batches(research, tm
     assert events[0].completed == 0 and events[-1].completed == events[-1].total == 4
     assert all(e.stage == "screening" for e in events)
     assert all(a.completed <= b.completed for a, b in zip(events, events[1:]))
+
+    events.clear()
+    repeated = research.screen(plan, tickers=["Z", "C", "B", "A"], progress=events.append)
+    assert repeated.frame.equals(result.frame)
+    assert repeated.stats["loaded_bars"] == 0
+    assert [e.completed for e in events] == [0, 2, 4]

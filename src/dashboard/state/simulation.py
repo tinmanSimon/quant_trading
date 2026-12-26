@@ -15,8 +15,7 @@ def refresh_if_changed(*, clock=None):
     if not scope:
         return
     if clock is not None:
-        active = scope[0].active()
-        if active is None or (active.run_id, active.now) != (scope[1], clock):
+        if scope[0].active_clock() != (scope[1], clock):
             st.rerun()
     elif scope[0].active_id() != scope[1]:
         st.rerun()

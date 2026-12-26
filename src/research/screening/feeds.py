@@ -27,6 +27,7 @@ from .market import day_grid, local_series
 
 
 _BATCH_SIZE = 128
+_SHORT_ADVANCE_BARS = 16
 
 
 @dataclass
@@ -231,6 +232,27 @@ def prepare_observations(research, plan, *, progress, refresh, stats, **options)
     return data
 
 
+def _verification_batch_size(refresh, data, tf, end):
+    if not refresh or not refresh.before:
+        return _BATCH_SIZE
+    # Amortize catalog queries for short advances over pinned inputs. Size
+    # by completed native bars, independent of the simulation's step unit.
+    # Keep shorter lock spans for large jumps or substantial backfills.
+    regular = 4 * _BATCH_SIZE
+    if data.simulation_id is None or len(data.symbols) <= regular:
+        return regular
+    closes = [bar.close for bar in day_grid(tf, end.date()) if bar.close <= end]
+    recent = set(closes[-(_SHORT_ADVANCE_BARS + 1):])
+    rebuilds = 0
+    for symbol in data.symbols:
+        old = refresh.before.histories.get((symbol, tf))
+        if old is None or old.closes[-1] not in recent or old.missing(refresh.plan):
+            rebuilds += 1
+            if rebuilds > _BATCH_SIZE:
+                return regular
+    return 16 * _BATCH_SIZE
+
+
 def _load(research, plan, data, bounds, needs, counts, selections, progress, refresh, stats,
           *, calculator_factory=FactorCalculator, **source):
     """Bound peak memory to one batch of a single timeframe, then rank globally."""
@@ -302,8 +324,8 @@ def _load(research, plan, data, bounds, needs, counts, selections, progress, ref
 
     # Amortize catalog setup for verified advances. Keep the price and
     # alpha batches bounded, including when a correction needs preflight.
-    lock_size = 4 * _BATCH_SIZE if refresh and refresh.before else _BATCH_SIZE
     for number, tf in enumerate(bounds):
+        lock_size = _verification_batch_size(refresh, data, tf, bounds[tf][1])
         completed = number * size
         for group in batched(data.symbols, lock_size):
             with research.pipeline.read_session() if refresh and size > _BATCH_SIZE else nullcontext():
@@ -315,6 +337,11 @@ def _load(research, plan, data, bounds, needs, counts, selections, progress, ref
                         # Reverify smaller groups to isolate a broken source.
                         verified = None
                 for batch in batched(group, _BATCH_SIZE):
+                    # Projection and delta reads bypass prepare_snapshot's
+                    # per-ticker progress notifications.
+                    if progress and refresh and refresh.before:
+                        report_progress(progress, "screening", total=len(plan.lookbacks) * size,
+                                        completed=completed, unit="ticker intervals")
                     load_batch(tf, batch, completed, verified)
                     completed += len(batch)
     stats["batched_windows"] += work.batched

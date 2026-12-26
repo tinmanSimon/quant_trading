@@ -100,16 +100,8 @@ def _rolling(frame, name, period, state):
 def _continue(frame, available, spec, state):
     """Restart a numerical accumulator at each unavailable observation."""
     name, period = spec.name, spec.lookback
-    values = np.full(frame.height, np.nan)
-    if available.all():
-        stretches = ((0, frame.height),)
-    else:
-        edges = np.flatnonzero(np.diff(available, prepend=False, append=False))
-        stretches = edges.reshape(-1, 2)
-    for first, last in stretches:
-        if first:
-            state = None
-        part = frame.slice(int(first), int(last - first))
+
+    def update(part, state):
         if name in {"sma", "sma_distance", "wilder_rsi"}:
             close = part["close"].to_numpy().astype(float, copy=False)
             fn = _wilder if name == "wilder_rsi" else _sma
@@ -118,9 +110,16 @@ def _continue(frame, available, spec, state):
                 raise ValueError(f"{name} produced non-finite values.")
             if name == "sma_distance":
                 segment = close / segment - 1
-        else:
-            segment, state = _rolling(part, name, period, state)
-        values[first:last] = segment
+            return segment, state
+        return _rolling(part, name, period, state)
+
+    if available.all():
+        return update(frame, state)
+    values = np.full(frame.height, np.nan)
+    edges = np.flatnonzero(np.diff(available, prepend=False, append=False))
+    for first, last in edges.reshape(-1, 2):
+        part = frame.slice(int(first), int(last - first))
+        values[first:last], state = update(part, None if first else state)
     return values, state if available[-1] else None
 
 
@@ -225,7 +224,7 @@ class AlphaStream:
             window += age % spec.lookback
         return min(age, window)
 
-    def _calculate(self, frame, available, alias, values, fallbacks):
+    def _calculate(self, frame, available, alias, values, fallbacks, combined):
         spec = self.calculator.strategy.factor_specs[alias]
         inputs = {k: values[k] for k in self.calculator.execution[alias].dependencies}
         prefix = self._retained.get(alias, 0) if available[0] else 0
@@ -238,7 +237,8 @@ class AlphaStream:
             return np.full(frame.height, np.nan)
         if prefix:
             # Keep each callback window contiguous across an append boundary.
-            frame = self._tail.tail(prefix).vstack(frame).rechunk()
+            frame = (combined.tail(prefix + frame.height) if combined is not None
+                     else self._tail.tail(prefix).vstack(frame).rechunk())
             available = np.concatenate((np.ones(prefix, bool), available))
             inputs = {key: np.concatenate((self._past[key][-prefix:], v)) for key, v in inputs.items()}
         output = self.calculator.values(frame, alias, available, inputs)
@@ -247,7 +247,7 @@ class AlphaStream:
             self.replayed_outputs += self.replays[alias]
         return output[prefix:].copy() if prefix else output
 
-    def _retain(self, frame, available, values):
+    def _retain(self, frame, available, values, combined):
         """Keep exactly the prior input rows needed for the next new bar."""
         gaps = np.flatnonzero(~available)
         age = frame.height + self._age if not len(gaps) else frame.height - int(gaps[-1]) - 1
@@ -272,7 +272,8 @@ class AlphaStream:
         keep = max(retained.values(), default=0)
         tail, past = None, {}
         if keep > frame.height:
-            tail = self._tail.tail(keep - frame.height).vstack(frame).rechunk()
+            tail = (combined.tail(keep) if combined is not None
+                    else self._tail.tail(keep - frame.height).vstack(frame).rechunk())
         elif keep:
             tail = frame.gather(np.arange(frame.height - keep, frame.height))
         for key, count in lengths.items():
@@ -297,13 +298,20 @@ class AlphaStream:
             self._check_conventions()
         for alias, spec in self._stateful.items():
             values[alias], states[alias] = _continue(frame, available, spec, self._states.get(alias))
+        # Combine bounded tails once for all callbacks and the next checkpoint.
+        # Never pin a large history through a slice after dropping a series,
+        # or build an opaque series' history when its inputs can reset it.
+        combined = None
+        if (self._tail is not None and available[0] and None not in self._windows.values()
+                and self._tail.height == max(self._retained.values(), default=0)):
+            combined = self._tail.vstack(frame).rechunk()
         for alias in self._windows:
             try:
-                values[alias] = self._calculate(frame, available, alias, values, fallbacks)
+                values[alias] = self._calculate(frame, available, alias, values, fallbacks, combined)
             except Exception as exc:
                 raise ValueError(f"{alias}: {exc}") from exc
         if self._windows:
-            self._retain(frame, available, values)
+            self._retain(frame, available, values, combined)
         else:
             # A dropped window may have shared a parent with a live accumulator.
             self._tail, self._past, self._retained, self._age = None, {}, {}, 0

@@ -2,6 +2,7 @@
 
 import ctypes as ct
 from decimal import Decimal
+from math import isfinite
 from struct import Struct
 
 import numpy as np
@@ -15,6 +16,7 @@ from .execution import Fill, SHARE_QUANTUM, ZERO, fee
 
 ENGINE_CHOICES = ("auto", "python", "native")
 _MAX_COPY_BYTES = 64 << 20
+_MAX_RANK_BYTES = 64 << 20
 
 
 class _UnsupportedGrid(Exception):
@@ -54,8 +56,60 @@ class _Result(ct.Structure):
     _fields_ = [(name, ct.c_void_p) for name in ("orders", "ends", "capacity", "owner")]
 
 
+class _Scores(ct.Structure):
+    _fields_ = [("values", ct.c_void_p), ("count", ct.c_int32), ("cursor", ct.c_int32)]
+
+
+class _Candidate(ct.Structure):
+    _fields_ = [("symbol", ct.c_int32), ("index", ct.c_int32), ("score", ct.c_double)]
+
+
+class _Ranking(ct.Structure):
+    """Keep per-account sparse scores and the replay buffer out of the shared grid."""
+
+    _fields_ = [("scores", ct.POINTER(_Scores)), ("candidates", ct.POINTER(_Candidate)),
+                ("capacity", ct.c_int32), ("higher", ct.c_int32),
+                ("top_n", ct.c_int32), ("max_fills", ct.c_int32)]
+
+    def __init__(self, schedule, ranking, scores):
+        super().__init__()
+        n = len(schedule.symbols)
+        bits = schedule.entries
+        tail = len(schedule.steps) % 8
+        if tail and (bits[-1] >> tail).any():
+            raise ValueError("Invalid padding in packed entry grid.")
+        # Count before requesting scores. Cap temporary byte counts on wide,
+        # long grids and reserve at most one replay row per raw signal bit.
+        counts = np.zeros(n, dtype=np.int64)
+        chunk = max(1, (1 << 20) // n)
+        for start in range(0, len(bits), chunk):
+            counts += np.bitwise_count(bits[start:start + chunk]).sum(axis=0, dtype=np.int64)
+        total = int(counts.sum())
+        if total * (8 + ct.sizeof(_Candidate)) + n * ct.sizeof(_Scores) > _MAX_RANK_BYTES:
+            raise _UnsupportedGrid("The native ranking scores and candidates exceed the memory limit.")
+        self.owners = []
+        self.scores = (_Scores * n)()
+        for j, values in enumerate(scores(schedule)):
+            if j >= n:
+                raise ValueError("Too many native ranking score vectors.")
+            if (not isinstance(values, np.ndarray) or values.dtype != np.float64
+                    or values.shape != (counts[j],) or not values.flags.c_contiguous or not values.flags.aligned):
+                raise ValueError(f"Invalid native ranking scores for {schedule.symbols[j]}.")
+            self.owners.append(values)
+            self.scores[j] = _Scores(values.ctypes.data, len(values), 0)
+        if len(self.owners) != n:
+            raise ValueError("Missing native ranking score vectors.")
+        self.rows = (_Candidate * total)()
+        self.candidates = self.rows
+        self.capacity = total
+        self.higher = ranking.prefer == "higher"
+        self.top_n = min(n, ranking.top_n or n)
+        self.max_fills = min(n, ranking.max_fills or n)
+
+
 _ORDER = Struct("=iiiiqq")
 _ENDS = Struct("=iiii")
+_CANDIDATE = Struct("=iid")
 _REJECTIONS = ("", "no_reported_volume", "sale_proceeds_cannot_cover_fees",
                "below_minimum_trade_budget", "insufficient_cash")
 
@@ -136,14 +190,18 @@ def _clock(schedule):
 class Plan:
     """A sparse order stream. Copy before releasing the C++ owner, including on errors."""
 
-    def __init__(self, result, schedule, grid):
+    def __init__(self, result, schedule, grid, ranked=None):
         self.schedule, self.grid = schedule, grid
         self.reasons = (None, None, "stop_loss", "trailing_stop", "take_profit",
                         schedule.end_reason, "screen_failure", "signal")
         self.ends = ct.string_at(result.ends, len(schedule.steps) * _ENDS.size)
-        _, _, orders, capacity = _ENDS.unpack_from(self.ends, -_ENDS.size)
+        _, _, orders, end = _ENDS.unpack_from(self.ends, -_ENDS.size)
         self.orders = memoryview(ct.string_at(result.orders, orders * _ORDER.size)) if orders else memoryview(b"")
-        self.blocked = memoryview(ct.string_at(result.capacity, capacity * 4) if capacity else b"").cast("i")
+        # The ranked buffer is Python-owned. Keep only its view, so all input
+        # score columns can be released before replaying the account.
+        self.ranked = memoryview(ranked).cast("B") if ranked is not None else None
+        self.blocked = memoryview(ct.string_at(result.capacity, end * 4)
+                                  if ranked is None and end else b"").cast("i")
 
     def events(self):
         symbols = self.schedule.symbols
@@ -153,6 +211,8 @@ class Plan:
             start, finish = self.schedule.steps[step]
             self.exits = _ORDER.iter_unpack(self.orders[previous * _ORDER.size:opened * _ORDER.size])
             self.capacity = self.blocked[blocked:end]
+            if self.ranked is not None:
+                self._candidates = self.ranked[blocked * _CANDIDATE.size:end * _CANDIDATE.size]
             items = [(symbols[j], i, action < 0, reject, requested, filled)
                      for j, i, action, reject, requested, filled in
                      _ORDER.iter_unpack(self.orders[opened * _ORDER.size:entries * _ORDER.size])]
@@ -160,6 +220,12 @@ class Plan:
             self.exits = _ORDER.iter_unpack(self.orders[entries * _ORDER.size:closed * _ORDER.size])
             yield (finish, 0, "close"), ()
             previous, blocked = closed, end
+
+    def ranked_candidates(self):
+        """Include non-attempted choices and missing scores even on a full account."""
+        symbols = self.schedule.symbols
+        for j, index, score in _CANDIDATE.iter_unpack(self._candidates):
+            yield symbols[j], abs(index), "short" if index < 0 else "long", score if isfinite(score) else None
 
     def triggers(self, positions, phase):
         for j, i, action, rejection, _, _ in self.exits:
@@ -228,7 +294,7 @@ def entry_fill(item, cash, budget, opened, settings, price_factor, fixed_fee):
 
 
 def prepare(engine, diagnostics, schedule, signals, settings, allocation, slots, stop, target, trail,
-            trailing_initial, readiness, observed):
+            trailing_initial, readiness, observed, *, ranking=None, scores=None):
     def fallback(reason):
         return python_only(engine, diagnostics, reason)
 
@@ -244,6 +310,8 @@ def prepare(engine, diagnostics, schedule, signals, settings, allocation, slots,
         return fallback(native_build.load_error())
     if not hasattr(library, "qt_run") or not hasattr(library, "qt_free"):
         return fallback("The native library is missing its execution functions.")
+    if ranking is not None and not hasattr(library, "qt_run_ranked"):
+        return fallback("The native library does not support ranked entries.")
     with measure("native_inputs"):
         clock = _clock(schedule)
         if clock is None:
@@ -260,21 +328,32 @@ def prepare(engine, diagnostics, schedule, signals, settings, allocation, slots,
         if (bits.dtype != np.uint8 or not bits.flags.c_contiguous
                 or bits.shape != ((len(clock) + 7) // 8, len(schedule.symbols))):
             raise ValueError("Invalid packed entry grid.")
+        rank = None
+        if ranking is not None:
+            try:
+                rank = _Ranking(schedule, ranking, scores)
+            except _UnsupportedGrid as error:
+                return fallback(str(error))
+            except MemoryError:
+                return fallback("Insufficient memory for native ranking scores and candidates.")
         values = (settings.initial_cash, settings.commission_fixed, settings.commission_bps / 10000,
                   settings.slippage_bps / 10000, settings.minimum_trade_budget, stop, target, trail)
         config = _Config(len(schedule.symbols), len(clock), slots, 8 if settings.fractional_shares else 0,
                          schedule.max_days or 0, trailing_initial, bool(readiness),
                          *(None if v is None else str(v).encode("ascii") for v in values))
     with measure("native_execution"):
-        library.qt_run.argtypes = [ct.POINTER(_Config), ct.POINTER(_Series), ct.c_void_p,
-                                   ct.c_void_p, ct.POINTER(_Result)]
-        library.qt_run.restype = ct.c_int
+        run = library.qt_run if rank is None else library.qt_run_ranked
+        signature = [ct.POINTER(_Config), ct.POINTER(_Series), ct.c_void_p, ct.c_void_p, ct.POINTER(_Result)]
+        if rank is not None:
+            signature.append(ct.POINTER(_Ranking))
+        run.argtypes = signature
+        run.restype = ct.c_int
         library.qt_free.argtypes = [ct.c_void_p]
         library.qt_free.restype = None
         result = _Result()
         try:
-            status = library.qt_run(ct.byref(config), grid.series, clock.ctypes.data,
-                                    bits.ctypes.data, ct.byref(result))
+            args = (ct.byref(config), grid.series, clock.ctypes.data, bits.ctypes.data, ct.byref(result))
+            status = run(*args) if rank is None else run(*args, ct.byref(rank))
             if status == 1:
                 return fallback("The account exceeds native numeric or event limits.")
             if status == 2:
@@ -283,7 +362,7 @@ def prepare(engine, diagnostics, schedule, signals, settings, allocation, slots,
                 raise ValueError("Long and short entry signals cannot both be true on one bar.")
             if status:
                 raise ResearchError("Unexpected native execution failure.")
-            plan = Plan(result, schedule, grid)
+            plan = Plan(result, schedule, grid, rank.rows if rank is not None else None)
         finally:
             if result.owner:
                 library.qt_free(result.owner)

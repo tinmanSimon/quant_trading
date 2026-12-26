@@ -8,7 +8,9 @@ import numpy as np
 
 def _rows(frame, available, observed):
     # Preserve timestamp bits, OHLCV values and both kinds of missingness.
-    stamps = frame["timestamp"].to_physical().to_numpy().astype(np.int64, copy=False)
+    # NumPy exposes canonical UTC timestamps in their original unit. Viewing
+    # the bits directly avoids a Polars expression per one-bar update.
+    stamps = frame["timestamp"].to_numpy()
     prices = (frame[name].to_numpy() for name in ("open", "high", "low", "close", "volume"))
     return np.column_stack((stamps.view(np.float64), *prices, available, observed))
 

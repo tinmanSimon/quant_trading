@@ -452,6 +452,22 @@ parents to check coverage. A simulation uses its pinned revisions, bar
 completion clock and starting price units. An unchanged close needs no
 market rows.
 
+In a simulation the relevant step size is the number of completed bars
+on each feed. A one-second advance can cross a close, while several hours
+can pass without a new bar. For short steps, the screen groups up to 2,048
+tickers per catalog lookup and still checks each selected file. Price
+reads and calculations stay in batches of at most 128 tickers. Larger
+jumps and substantial backfills use smaller catalog groups to release
+the read lock more often.
+
+For a single built-in corporate-action adjustment, tickers with the same
+verified processing contract can share its calendar check within a batch.
+Each ticker must have a complete set of new bars and matching timestamps
+from its own raw parent. Gaps, mismatches and other transformations go
+through the individual coverage checks. The screen also reuses starting
+price and volume factors only when the simulation start, event details,
+timestamp convention, reference date and overnight rules agree.
+
 For example, a 15-minute crossover with a daily trend filter behaves as
 follows for 32 tickers with complete data.
 
@@ -823,11 +839,11 @@ a matching checksum can reuse its earlier Parquet schema validation. File
 size and timestamps alone never authorize reuse. Short files are checked
 inline and larger batches of long histories share four workers.
 
-Warm source selection groups up to 512 tickers per catalog session. Price
-reads and calculations stay in batches of at most 128. On a verification
-failure the screen isolates the affected ticker and uses full preflight
-to report the problem. It can still advance healthy tickers. The next
-refresh can use a restored file after verifying it again.
+In these V2.3 measurements, warm source selection grouped up to 512 tickers
+per catalog session. Price reads and calculations stayed in batches of at
+most 128. If verification fails, the screen isolates the affected ticker
+and uses full preflight to report the problem. It can still advance healthy
+tickers. The next refresh can use a restored file after verifying it again.
 
 ### End-to-end comparison
 
@@ -1179,3 +1195,34 @@ POLARS_MAX_THREADS=1 PYTHONPATH=src python scripts/benchmark_screen_strategy.py 
   --sample /path/to/raw.json --sample /path/to/adjusted.json --v4-src /path/to/v4/src \
   --rounds 1 --csv /tmp/strategies.csv
 ```
+
+## Short simulation advances
+
+The following replay used a local custom daily screen with adjusted prices
+for 5,571–5,572 tickers. It started on July 18, 2022 at 19:59 UTC and ran
+the steps in order. Each measurement covers one **Refresh screen** server
+rerun in Streamlit AppTest, including file checks and cache writes. It
+excludes moving the clock and painting the page in a browser.
+
+| Advance | New daily closes | Before | After |
+|---|---:|---:|---:|
+| 1 minute to the closing bell | 1 | 11.97 s | 3.98 s |
+| 1 hour after the bell | 0 | 2.31 s | 1.30 s |
+| 1 day | 1 | 12.71 s | 4.19 s |
+| 2 days, one ticker added | 2 | 13.12 s | 4.36 s |
+| 1 more day | 1 | 12.45 s | 4.20 s |
+
+The initial run with an empty screen cache took 53.26 s before and 40.99 s
+after. All six result tables and change lists matched exactly. Each refresh
+verified 11,142 or 11,144 files. On the first one-day step, data preparation
+fell from 8.81 s to 1.86 s, including 1.10 s and 0.60 s respectively for
+source verification. Most of the savings came from sharing work on large
+processing recipes and adjusted feeds across tickers.
+
+A separate run of the example 15-minute crossover with a daily filter used
+5,526 tickers. Starting at 14:44:59 UTC on July 19, 2022, advancing one
+second, one minute, 30 minutes and one hour added one, zero, two and four
+intraday closes respectively. These calls to `Research.screen` took 5.96 s,
+2.13 s, 6.30 s and 6.45 s, including verification of 22,104 files each time.
+These are engine timings. Workload, file sizes and machine load affect both
+sets of results.

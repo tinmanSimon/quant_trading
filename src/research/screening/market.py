@@ -10,7 +10,9 @@ import polars as pl
 from data_pipeline import DataPipeline, validate_ohlcv
 from data_pipeline.exceptions import DataPipelineError
 from data_pipeline.processing import discover_processors
+from data_pipeline.processing.processors.price_adjustment.processor import AdjustCorporateActions, AdjustmentTiming
 from data_pipeline.schemas import OHLCV_SCHEMA
+from data_pipeline.security_master import raw_master_id
 from data_pipeline.storage.store import LocalDataStore
 
 from ..datasets import _fill_gaps
@@ -88,6 +90,31 @@ class Delta:
     observed: dict = field(default_factory=dict)
 
 
+def _adjustment_contract(items, parents, frame, timestamps, receipt):
+    """Prove one-to-one native coverage on this ticker's verified window.
+
+    The built-in adjustment preserves every label. Only its contract and
+    calendar check can be shared across tickers in this batch. Both frames
+    have already been clipped to the simulation clock by the range reader.
+    """
+    if (len(items) != 1 or len(parents) != 1 or len(receipt.processors) != 1
+            or type(receipt.processors[0]) not in (AdjustCorporateActions, AdjustmentTiming)):
+        return None
+    item, parent = items[0], parents[0]
+    if (item.layer != "processed" or not item.active or parent.layer != "raw"
+            or item.pipeline_id != receipt.pipeline_id or item.processors_json != receipt.text
+            or item.parent_ids != (parent.dataset_id,)
+            or item.request.dataset != parent.request.dataset
+            or item.request.symbol != parent.request.symbol
+            or item.request.provider != parent.request.provider
+            or item.request.timeframe != parent.request.timeframe):
+        return None
+    source = timestamps.get(parent.dataset_id)
+    if source is None or not frame["timestamp"].equals(source["timestamp"]):
+        return None
+    return item.pipeline_id, item.request.provider, item.contract, parent.contract, raw_master_id(parent)
+
+
 def _coverage(pipeline, items, parents, prices, timestamps, bars, absent, registry, receipt, mode):
     """Check the same processing contracts and raw coverage as initial preflight."""
     parent_cache = {}
@@ -127,6 +154,7 @@ def prepare_delta(pipeline, tf, start, end, sources, histories, basis, receipt, 
         registry = receipt.registry or discover_processors()
 
     delta = Delta(basis)
+    validated = None
     for symbol, (revisions, raw) in sources.items():
         prior = histories[symbol, tf]
         parts = [prices[i.dataset_id] for i in revisions if i.dataset_id in prices]
@@ -142,8 +170,17 @@ def prepare_delta(pipeline, tf, start, end, sources, histories, basis, receipt, 
             raise ResearchError("Explicitly excluded bar in screen update.")
         stale = set()
         if raw:
-            stale = _coverage(pipeline, revisions, raw, prices, timestamps, bars,
-                              absent, registry, receipt, mode)
+            # Validate the first matching contract with the normal preflight.
+            # Gaps, resampling, other processors and ambiguous lineage always
+            # need the per-revision coverage and omission checks below.
+            contract = None
+            if not absent and mode == "adjusted_price":
+                contract = _adjustment_contract(revisions, raw, frame, timestamps, receipt)
+            if contract is None or contract != validated:
+                stale = _coverage(pipeline, revisions, raw, prices, timestamps, bars,
+                                  absent, registry, receipt, mode)
+                if contract is not None:
+                    validated = contract
         if absent:
             frame = _fill_gaps(frame, sorted(absent), previous=(symbol, prior.price))
         if frame.height != len(bars) or frame["symbol"][0] != symbol:

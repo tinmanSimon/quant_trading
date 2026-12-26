@@ -3,8 +3,10 @@
 import polars as pl
 import streamlit as st
 
+from dashboard.components.entry_decisions import policy_caption, policy_fields
 from research import discover_screens, load_screens
 from research.files import discover_files, load_files, sources_changed
+from research.files.library import entry_policy_for
 from research.strategies import PortfolioStrategy, StrategyTemplate, UnifiedStrategy
 from research.timeframes import BACKTEST_TIMEFRAMES
 
@@ -45,6 +47,8 @@ def _signal_summary(worker):
     if worker.exit_on_screen_failure:
         settings.append(f"Exit when {worker.exit_on_screen_failure} fails")
     st.caption(" · ".join(settings))
+    if entry_policy_for(worker) is not None:
+        st.caption(policy_caption(worker.config["entry_policy"]))
     if worker.trailing_stop is not None:
         extremes = "highs for longs and lows for shorts" if worker.enable_shorts else "highs"
         fixed = " The tighter of the fixed and trailing stops applies." if worker.stop_loss else ""
@@ -217,6 +221,8 @@ def _batch_summary(selections, timeframe):
                      "History": " · ".join(f"{tf} × {count}" for tf, count in history.items())})
         if "screen_id" in config:
             rows[-1]["Universe screen"] = f"{config['screen_file']} · {config['screen_id']}"
+        if entry_policy_for(worker) is not None:
+            rows[-1].update(policy_fields(worker.config["entry_policy"]))
         if show_trailing:
             amount = worker.trailing_stop if isinstance(worker, UnifiedStrategy) else None
             rows[-1]["Trailing stop"] = f"{amount:.2%}" if amount is not None else "Off"

@@ -1,5 +1,167 @@
 # Backtest benchmarks
 
+## Entry policy development benchmark
+
+### Entry policy stabilization
+
+The Python engine now reads signals directly when there is no entry policy.
+It only builds the complete candidate list for strategies that request one.
+The [Cycle 1 fixture](#cycle-1-entry-priority) used 128 securities, 15 sessions,
+12 strategies and three workers. The measured engine fingerprint starts with
+`41ed69b968`. As in Cycle 3, the timed copy excluded unrelated screening and
+storage changes.
+
+For the no-policy controls we alternated the original pre-Cycle 1 code and
+the stabilized code, reversing the order on successive pairs. Each engine
+and version had one warm-up and six timed runs with Standard reports.
+
+| No policy | Original median | Stabilized warm runs (seconds) | Stabilized median | Change |
+|---|---:|---|---:|---:|
+| Auto (native) | 1.6349 s | 1.6330, 1.6981, 1.6429, 1.6530, 1.6638, 1.6401 | 1.6480 s | +0.8% |
+| Python | 1.7767 s | 1.7796, 1.7796, 1.7859, 1.7942, 1.7934, 1.7766 | 1.7828 s | +0.3% |
+
+The policy runs used the original one warm-up and three timed repeats.
+Their [Cycle 3 medians](#cycle-3-native-entry-ranking) were recorded earlier,
+so small differences can reflect machine load.
+
+| Momentum policy | Cycle 3 median | Stabilized warm runs (seconds) | Stabilized median | Change |
+|---|---:|---|---:|---:|
+| Auto, callback (Python) | 1.8872 s | 1.8436, 1.8117, 1.8285 | 1.8285 s | −3.1% |
+| Auto, built-in (native) | 1.7090 s | 1.6524, 1.6358, 1.6402 | 1.6402 s | −4.0% |
+| Python, built-in | 1.8732 s | 1.7830, 1.8036, 1.8042 | 1.8036 s | −3.7% |
+
+Every repeat matched its Cycle 3 comparison table and Parquet checksums.
+The controls matched the original 60 files, with 23,533 orders and 18,832
+fills. Each momentum case matched all 72 files, including 14,132 entry
+decisions with 8,822 fills and 5,310 skips. Native and Python built-in
+ranking also matched each other. All cases shared 12 alpha calculations
+and 24 market rules, and the timed repeats hit both snapshot caches.
+
+#### One-slot stress test
+
+The Python account engine ran 128 synthetic tickers with buy signals on
+every bar, one holding slot and no policy. The 15 sessions each had 26
+15-minute bars. Inputs and signals were prepared before timing. Each run
+produced 47,626 attempts with 47,625 rejections. We rotated the three builds
+and discarded two warm-ups per build and report mode.
+
+| Report | Timed runs per build | Original median | Cycle 3 median | Stabilized median | vs. Cycle 3 | vs. original |
+|---|---:|---:|---:|---:|---:|---:|
+| Research | 48 | 17.660 ms | 18.854 ms | 17.181 ms | −8.9% | −2.7% |
+| Standard | 24 | 57.190 ms | 58.751 ms | 56.571 ms | −3.7% | −1.1% |
+
+Both modes matched the original metrics, metadata, equity, orders, trades,
+completed trades and open positions exactly.
+
+### Cycle 3 native entry ranking
+
+The [built-in ranking](factor_backtesting.md#rank-by-one-alpha) ran the
+momentum rule on all 12 native accounts in **1.7090 s**. That is 9.4%
+faster than the unchanged Python callback in Cycle 3 and 7.1% faster than
+the Cycle 2 callback. The ranking used the same previous-session momentum
+and five-fill limit in every case.
+
+| Standard report, 128 securities | Cycle 1 median | Cycle 2 median | Cycle 3 warm runs (seconds) | Cycle 3 median | vs. Cycle 2 |
+|---|---:|---:|---|---:|---:|
+| Auto, no policy (native) | 1.6585 s | 1.7207 s | 1.6930, 1.7025, 1.7767 | 1.7025 s | −1.1% |
+| Python, no policy | 1.8105 s | 1.8239 s | 1.8268, 1.9164, 1.9089 | 1.9089 s | +4.7% |
+| Auto, momentum callback (Python) | 1.7984 s | 1.8393 s | 1.9674, 1.8850, 1.8872 | 1.8872 s | +2.6% |
+| Auto, built-in momentum (native) | — | — | 1.6942, 1.7090, 1.7285 | 1.7090 s | — |
+| Python, built-in momentum | — | — | 1.9101, 1.8732, 1.8711 | 1.8732 s | — |
+
+This used the original [Cycle 1 fixture](#cycle-1-entry-priority) and
+warm-up protocol. An isolated copy of the portfolio changes on the original
+base excluded concurrent screening and storage edits. The measured engine
+fingerprint starts with `980ba69e40`. Auto and Python alternated for the
+controls and the built-in policy. Auto selected Python for the callback.
+All cases shared 12 alpha calculations and 24 market rules, and both
+market snapshots were cache hits on the timed repeats. These are short
+development runs. The Python control ranged from 1.8268 to 1.9164 s.
+
+- Across every repeat, all 60 original account and trading files matched
+  their Cycle 1 and Cycle 2 counterparts byte for byte. The controls
+  produced 23,533 orders and 18,832 fills. All momentum cases produced
+  17,622 orders and 17,622 fills, including 8,822 entries.
+- All 72 Parquet files matched byte for byte between the native and
+  Python implementations of built-in ranking. All 14,132 candidate decisions,
+  including 5,310 skips, agreed with the callback on every field except
+  `score`. The built-in policy recorded the raw momentum score automatically.
+  The original callback left it blank. This increased the total decision
+  file size from 159,754 to 235,465 bytes.
+- Separate warm profiles measured peak worker RSS of 323 MiB for the
+  Python control, 300 MiB for the callback and 300 MiB for native ranking.
+  Use [the benchmark script](backtest_performance.md#reproducing-the-benchmark)
+  with `--rank-entries` to repeat the built-in case.
+
+### Cycle 2 entry decisions
+
+The [decision report](factor_backtesting.md#inspect-entry-decisions) added
+**14,132 candidate rows** across 12 accounts. Of these, 8,822 became filled
+entries, 2,740 had no free slot and 2,570 hit the policy's
+five-fill limit. All 5,310 skipped signals expired. The 12 new Standard
+Parquet tables used 159,754 bytes in total.
+
+| Standard report, 128 securities | Cycle 1 median | Cycle 2 warm runs (seconds) | Cycle 2 median | Change |
+|---|---:|---|---:|---:|
+| Auto, 12 native accounts | 1.6585 s | 1.7510, 1.7207, 1.6553 | 1.7207 s | +3.8% |
+| Python, no policy | 1.8105 s | 1.9067, 1.8070, 1.8239 | 1.8239 s | +0.7% |
+| Auto with momentum policy, 12 Python accounts | 1.7984 s | 1.8517, 1.8318, 1.8393 | 1.8393 s | +2.3% |
+
+This repeated the exact [Cycle 1 fixture and timing protocol](#cycle-1-entry-priority).
+The saved engine fingerprints start with `551ab8bd33` for Cycle 1 and
+`886f288f18` for Cycle 2. Each case kept its Cycle 1 rankings and results.
+All 60 original ledger files
+matched byte for byte on every repeat. The 12 decision files also matched
+across repeats. Reopening the runs confirmed the same input revisions,
+strategy definitions, metrics, and exact ledger values. The managed
+comparison excluded only the new `entry_summary` from the metadata check.
+Every filled candidate matched a trade by time, security and record ID.
+All cases continued to share 12 alpha calculations and 24 market rules.
+
+The final managed median increased by 41 ms. An earlier development pass
+measured 1.9517 s (+8.5%) before reusing the equity ledger's cash and equity
+values. These short runs vary enough that the timing difference cannot be
+attributed to that change alone. Separate Python profiles measured warm
+peak worker RSS of 338 MiB without a policy and 330 MiB with the policy.
+The [benchmark script](backtest_performance.md#reproducing-the-benchmark)
+now supports the same ranking rule through `--entry-policy`.
+
+### Cycle 1 entry priority
+
+The control was commit `3d7eddb`, measured before adding
+[entry policies](factor_backtesting.md#prioritize-entries). The same 12 SMA
+accounts produced **23,533 orders and 18,832 fills** before and after the
+change. All 60 Parquet ledgers matched byte for byte across both engines.
+
+| Standard report, 128 securities | Three warm runs (seconds) | Median | Change |
+|---|---|---:|---:|
+| Auto (12 native), before | 1.6329, 1.6440, 1.6350 | 1.6350 s | |
+| Auto (12 native), after | 1.6510, 1.7154, 1.6585 | 1.6585 s | +1.4% |
+| Python, before | 1.7950, 1.8294, 1.8105 | 1.8105 s | |
+| Python, after | 1.8105, 1.8123, 1.7845 | 1.8105 s | 0.0% |
+| Auto with momentum policy (12 Python) | 1.8362, 1.7984, 1.7871 | 1.7984 s | |
+
+The last row orders candidates by descending daily momentum and allows five
+successful entries per decision. That changes the trades (17,622 fills) and
+skips unfunded candidates, so its timing cannot isolate callback overhead.
+All cases shared 12 alpha calculations and 24 market rules across accounts.
+Separate Python profiles measured peak worker RSS of 347 MiB for the warm
+control and 329 MiB with the policy. These are small development samples.
+
+The benchmark used the [structured grid](../scripts/benchmark_backtest.py)
+with three workers, 20 holding slots, $10,000, fractional shares, no costs,
+valid stretches and no checkpoint recovery. It timed `Research.backtest`
+from November 2 through November 20, 2026, including validation and saving.
+Auto and Python runs alternated within each revision. The first run of
+each case was excluded. Both feeds hit the snapshot cache on all timed runs.
+
+The main store was busy. An isolated fixture contained local adjusted Massive
+15-minute and daily bars from August 1 through November 20, including warm-up,
+ingested as raw inputs for this execution comparison. The selection used the
+first 128 IDs in the December 26 verified holdings report with at least 1,250
+full regular sessions and a last trade on December 24. This exercises the
+account engine without measuring production adjustment and lineage checks.
+
 ## Strict custom alpha windows
 
 The [new custom alpha API](factor_backtesting.md#strict-custom-windows)

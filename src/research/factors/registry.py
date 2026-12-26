@@ -147,6 +147,13 @@ class _WindowFactor:
         self.batch_from = batch_from if not spec.config else None
 
     def calculate(self, frame, *, inputs=None, work=None):
+        values = self.window_values(frame, inputs, work)
+        if isinstance(values, pl.Series):
+            return values
+        return pl.Series(self.spec.name, values, dtype=pl.Float64)
+
+    def window_values(self, frame, inputs, work):
+        """Return a batched Series or an already validated list of scalar outputs."""
         # A Polars reduction can add partial sums in a different order for
         # each physical chunk. Filtering a feed and appending a cached tail
         # can give identical rows different chunks. Give both the batch and
@@ -168,7 +175,7 @@ class _WindowFactor:
             work.individual += ready
         values = [None] * min(frame.height, n - 1)
         for i in range(n, frame.height + 1):
-            window = frame.slice(i - n, n).clone()
+            window = frame.clone() if n == frame.height else frame.slice(i - n, n).clone()
             if inputs:
                 result = self.callback(window, {key: series.slice(i - n, n) for key, series in inputs.items()})
             else:
@@ -176,7 +183,7 @@ class _WindowFactor:
             if result is not None and not isinstance(result, (Real, np.bool_)):
                 raise ValueError(f"{self.spec.name} must return a numeric value, boolean or None.")
             values.append(None if result is None else float(result))
-        return pl.Series(self.spec.name, values, dtype=pl.Float64)
+        return values
 
 
 @dataclass(frozen=True)

@@ -168,6 +168,18 @@ class Simulator:
                              (self._workspace,)).fetchone()
             return row[0] if row else None
 
+    def active_clock(self):
+        """Check a completed screen against the run and clock without reloading every pin."""
+        if not self.path.is_file():
+            return None
+        with self._database() as db:
+            row = db.execute("SELECT run_id, summary FROM simulations WHERE workspace=? AND ended=0",
+                             (self._workspace,)).fetchone()
+            if row:
+                # _save writes the current clock as the summary's end time.
+                return row["run_id"], json.loads(row["summary"], object_hook=_decode)["end"]
+        return None
+
     def history(self):
         if not self.path.is_file():
             return []

@@ -7,6 +7,7 @@ from time import monotonic
 import streamlit as st
 
 from data_pipeline.exceptions import DataPipelineError
+from data_pipeline.storage.recipes import recipe_session
 from dashboard.backtest_tables import _stamp, local_datasets
 from dashboard.components.research_mode import RESEARCH_MODE_LABELS, research_mode_control
 from dashboard.components.screen_cache import activate, cache_controls, resume_controls
@@ -421,7 +422,10 @@ def screening_page(research):
         st.caption("Changes here take effect when you click Update active screens.")
     saved = monitor.settings if monitor else resume_controls(research, memory)
     try:
-        selection = _selection(research, memory, simulation, saved)
+        # Share large processing recipes across the feed menu, labels and
+        # ticker choices. The subsequent screen opens its own verification session.
+        with recipe_session():
+            selection = _selection(research, memory, simulation, saved)
     except Exception as error:
         st.error(f"Could not prepare this screen. {error}")
         selection = None

@@ -12,6 +12,7 @@ import streamlit as st
 from dashboard.backtest_tables import local_datasets, paged_table
 from dashboard.charts import CHART_CONFIG, line_chart
 from dashboard.components.decision_audit import order_evidence, rebalance_evidence
+from dashboard.components.entry_decisions import ENTRY_REPORT_HELP, entry_policy, show_entry_decisions
 from dashboard.components.listing_status import listing_dates
 from dashboard.components.security_histories import (
     catalog_labels, dated_names, master_labels, period_labels, raw_universe, selected_master, show_periods,
@@ -30,7 +31,7 @@ from research.backtesting import ExecutionSettings
 from research.backtesting.compare import strategy_name
 from research.backtesting.native_backend import ENGINE_CHOICES
 from research.backtesting.reporting import REPORT_MODES
-from research.strategies import PortfolioStrategy, strategy_spec
+from research.strategies import PortfolioStrategy, UnifiedStrategy, strategy_spec
 from research.simulation.clock import completed_end
 from dashboard.backtest_progress import BacktestProgressDisplay
 from dashboard.return_columns import account_returns, completed_trade_returns, summary_returns
@@ -227,7 +228,7 @@ def _named_columns(frame, labels):
     """Translate display rows after portfolio grouping and pagination."""
     if not labels:
         return frame
-    fields = {"ticker", "symbol", "message", "reason", "signal_evidence"}
+    fields = {"ticker", "symbol", "message", "reason", "policy_reason", "signal_evidence"}
     return frame.with_columns(pl.Series(name, [ticker_text(value, labels) for value in frame[name]], dtype=pl.String)
                               for name in fields.intersection(frame.columns) if frame.schema[name] == pl.String)
 
@@ -402,17 +403,24 @@ def _show_result(run, *, ui=st):
         st.caption(result.metadata.get("allocation_summary") or
                    "Position sizing and execution are controlled by this portfolio strategy.")
     if "wins" in result.metrics:
+        policy = entry_policy(result.strategy_spec)
+        if policy and policy.get("kind") == "rank_by_alpha":
+            priority = "Entries follow alpha rank, with ties broken by ticker."
+        elif policy or result.metadata.get("simultaneous_entry_priority") == "entry_policy":
+            priority = "The strategy sets entry priority."
+        else:
+            priority = "Simultaneous entries use ticker order."
         if result.metadata.get("strategy_owned_execution"):
             pass
         elif manifest.get("allocation_mode") == "fixed_tenth":
-            st.caption(f"Each entry budgets {manifest.get('entry_percentage', '10')}% of initial capital, including costs. Unfunded signals are skipped; "
-                       "later signals can trade after exits replenish cash. Simultaneous entries use ticker order.")
+            st.caption(f"Each entry budgets {manifest.get('entry_percentage', '10')}% of initial capital, including costs. "
+                       f"Unfunded signals are skipped. Later signals can trade after exits replenish cash. {priority}")
         elif manifest.get("allocation_mode") == "holding_slots":
             st.caption(f"Entry budget = current available cash ÷ available holdings ({manifest.get('initial_available_holdings', 25)} initially). "
-                       "Filled entries consume one slot; closed positions release one. Simultaneous entries use ticker order.")
+                       f"Filled entries consume one slot. Closed positions release one. {priority}")
         else:
             st.caption("Entry budget = available cash ÷ eligible tickers not currently held. "
-                       "Same-open entries use the same cash snapshot; existing holdings are not rebalanced.")
+                       f"Same-open entries use the same cash snapshot. Entry sizing leaves existing holdings unchanged. {priority}")
         counts = [("Wins", "wins"), ("Losses", "losses"), ("Inconclusive stops", "inconclusive")]
         if "breakeven" in result.metrics:
             counts.append(("Breakeven", "breakeven"))
@@ -438,6 +446,7 @@ def _show_result(run, *, ui=st):
     reporting = result.metadata.get("report_mode", "full")
     if reporting != "full":
         st.caption(f"Saved report · {_REPORT_LABELS[reporting]} · {_REPORT_HELP[reporting]}")
+    show_entry_decisions(st, result, key=f"{run.run_id}-{selected}", histories=histories, transform=label_trades)
     orders = result.scan_table("orders")
     schema = orders.collect_schema()
     if "status" in schema or "signal_evidence" in schema:
@@ -598,6 +607,18 @@ def _snapshot_conflict(items):
     return None
 
 
+def _native_entry_error(strategies, policies, allocation):
+    if any(p.get("kind") != "rank_by_alpha" for p in policies):
+        return "Custom entry policies require Python execution."
+    if allocation != "holding_slots":
+        return "Native execution requires the available holdings (slots) allocation."
+    for strategy in strategies:
+        worker = getattr(strategy, "worker", strategy)
+        if not isinstance(worker, UnifiedStrategy) or worker.mode != "signals" or hasattr(worker, "functions"):
+            return "Native execution requires structured signal rules for every selected strategy."
+    return None
+
+
 def _execution(memory, mode):
     st.subheader("Execution and costs")
     allocation_mode = "per_entry"
@@ -631,13 +652,13 @@ def _execution(memory, mode):
                    "at each open. A large universe may reduce individual budgets below the minimum order size.")
     elif allocation_mode == "fixed_tenth":
         st.caption(f"Each entry budgets {entry_percentage:g}% of initial capital, including fees and slippage. "
-                   "Skip signals when cash cannot cover the full allocation; later signals can use cash released by exits. "
-                   "Simultaneous signals are considered in ticker order. Shared cash runs sequentially.")
+                   "Skip signals when cash cannot cover the full allocation. Later signals can use cash released by exits. "
+                   "Simultaneous signals use ticker order unless the strategy sets entry priority.")
     elif allocation_mode == "holding_slots":
         st.caption(f"Start with {initial_available_holdings} available holdings. Each filled entry budgets current cash divided by remaining slots, "
                    "including costs, and consumes one slot. Each closed position releases a slot. "
                    "Full capacity or rejected orders skip the entry without consuming a slot. "
-                   "Simultaneous entries run in ticker order.")
+                   "Simultaneous entries use ticker order unless the strategy sets entry priority.")
     fractional_shares = memory.widget(st.checkbox, "Allow fractional shares", value=True,
                                       key="backtest-fractional-shares",
                                       help="New entries need at least a $5 budget, including fees. No $5 cash reserve is required.")
@@ -885,6 +906,15 @@ def _render_backtest_page(research: Research, memory):
     profile = memory.widget(timings.checkbox, "Profile performance", value=False, key="backtest-profile",
                             help="Record stage timings and peak process memory. Adds some overhead.")
     st.caption(_REPORT_HELP[report_mode] + " Every mode counts all order attempts.")
+    policies = [policy for item in specs if (policy := entry_policy(item))]
+    native_error = None
+    if policies:
+        st.caption("Entry policies rank signals at the close. The selected allocation sizes orders after "
+                   "next-open exits. " + ENTRY_REPORT_HELP[report_mode])
+        if execution_engine == "native":
+            native_error = _native_entry_error(strategies, policies, options["allocation_mode"])
+            if native_error:
+                st.warning(native_error + " Choose Auto or Python to run these strategies.")
     if report_mode != "full":
         options["report_mode"] = report_mode
     if profile:
@@ -900,7 +930,7 @@ def _render_backtest_page(research: Research, memory):
     signature = sha256(json.dumps([source_identity, spec, {
         **options, "settings": options["settings"].to_dict(),
     }], sort_keys=True, default=str).encode()).hexdigest()
-    blocked = bool(required - available or snapshot_conflict or invalid_name)
+    blocked = bool(required - available or snapshot_conflict or invalid_name or native_error)
     submitted = st.button("Validate all data and run", type="primary", key="backtest-submit", disabled=blocked)
     if signature != memory.values.get("last_run_signature") or submitted:
         st.session_state.pop("backtest-run", None)

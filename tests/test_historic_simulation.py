@@ -64,6 +64,20 @@ def sell(sim, run, limit, quantity=10, **kwargs):
     return sim.place(run, symbol="ABC", side="sell", quantity=quantity, limit=limit, **kwargs)
 
 
+def test_screen_clock_check_tracks_advances_and_replacement_without_loading_pins(exchange, monkeypatch):
+    assert exchange.active_clock() is None
+    run = begin(exchange)
+    with monkeypatch.context() as patch:
+        patch.setattr(exchange, "_current", lambda *_: pytest.fail("Reloaded simulation universe"))
+        assert exchange.active_clock() == (run.run_id, OPEN)
+    run = exchange.advance(run, 1, "minute")
+    assert exchange.active_clock() == (run.run_id, OPEN + MINUTE)
+    replacement = begin(exchange, start=run.now)
+    assert exchange.active_clock() == (replacement.run_id, run.now)
+    exchange.finish(replacement)
+    assert exchange.active_clock() is None
+
+
 def test_strict_next_open_first_touch_and_mark_to_market(exchange):
     sim = exchange
     run = begin(sim)

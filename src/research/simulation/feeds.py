@@ -80,6 +80,20 @@ def recipe_name(text):
     return " → ".join(labels)
 
 
+@lru_cache(maxsize=16_384)
+def _starting_factors(events, start, convention, reference_date, overnight):
+    # The simulation clock moves, but the starting share units do not. Key
+    # the two multipliers by the exact immutable events of this symbol,
+    # never by its name or by the entire universe's action snapshot.
+    applicable = [event for event in events
+                  if event.status == "apply" and event_boundary(event, "bar_start", overnight=overnight) > start
+                  and event.effective_at.astimezone(EXCHANGE_ZONE).date() <= reference_date]
+    if not applicable:
+        return None
+    factors = build_schedule(applicable, convention, overnight=overnight)
+    return factors.initial_price, factors.initial_volume
+
+
 def _starting_units(frame, item, start):
     """Cancel every backward adjustment effective *after* the starting instant.
 
@@ -92,20 +106,17 @@ def _starting_units(frame, item, start):
     snapshot = _recipe(item.processors_json).snapshot
     if snapshot is None:
         raise SimulationError("Cannot establish starting units for this adjustment.")
-    overnight = bool(snapshot.security_master)
-    # Simulation starts at a real instant even when the feed uses date labels.
-    events = [event for event in snapshot.events_for(item.request.symbol)
-              if event.status == "apply" and event_boundary(event, "bar_start", overnight=overnight) > start
-              and event.effective_at.astimezone(EXCHANGE_ZONE).date() <= snapshot.reference_date]
-    if not events:
+    factors = _starting_factors(snapshot.events_for(item.request.symbol), start, item.timestamp_convention,
+                                snapshot.reference_date, bool(snapshot.security_master))
+    if factors is None:
         return frame
-    factors = build_schedule(events, item.timestamp_convention, overnight=overnight)
+    price, volume = factors
     # Multiplication in storage followed by division here can turn an exact
     # $106 touch into $106.00000000000001. Remove floating-point residue
     # only from rebased values, well below the precision of the order ticket.
     return frame.with_columns(
-        (pl.col("open", "high", "low", "close") / factors.initial_price).round_sig_figs(14),
-        (pl.col("volume") / factors.initial_volume).round_sig_figs(14),
+        (pl.col("open", "high", "low", "close") / price).round_sig_figs(14),
+        (pl.col("volume") / volume).round_sig_figs(14),
     )
 
 
@@ -330,7 +341,9 @@ class SimulationPipeline:
             frame = frames.get(item.dataset_id)
             if frame is None:
                 continue
-            frame = frame.head(self._clock(item).prefix(frame["timestamp"], self.cutoff))
+            count = self._clock(item).prefix(frame["timestamp"], self.cutoff)
+            if count < frame.height:
+                frame = frame.head(count)
             frames[item.dataset_id] = frame if timestamps_only else _starting_units(frame, item, self.start)
         return frames
 

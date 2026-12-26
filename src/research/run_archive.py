@@ -16,6 +16,7 @@ import polars as pl
 
 from . import runs
 from .backtesting.compare import strategy_name
+from .backtesting.entry_audit import DECISION_SCHEMA, ENTRY_COUNTS, FULL_DECISION_SCHEMA, entry_summary
 from .errors import ResearchError
 from .runs import ResearchRun
 
@@ -38,6 +39,19 @@ def _csv_cell(value):
     return value
 
 
+def _entry_column(field, existing):
+    """Keep user metrics under their original names in mixed comparisons."""
+    name = f"entry_{field}"
+    if name not in existing:
+        return name
+    name = f"entry_summary_{field}"
+    suffix = 2
+    while name in existing:
+        name = f"entry_summary_{field}_{suffix}"
+        suffix += 1
+    return name
+
+
 def summary_csv(run: ResearchRun) -> bytes:
     """Keep the dashboard ranking first, followed by every metric and the strategy configuration."""
     data = run.comparison
@@ -51,6 +65,13 @@ def summary_csv(run: ResearchRun) -> bytes:
         pl.lit(run.run_id).alias("run_id"),
         *(pl.lit(run.manifest.get(key)).alias(key) for key in ("start", "end")),
     ]
+    summaries = [entry_summary(run.results[i].metadata) for i in indices]
+    if any(summaries):
+        existing = set(data.columns)
+        for field in ENTRY_COUNTS:
+            columns.append(pl.Series(_entry_column(field, existing), [s[field] if s else None for s in summaries]))
+        columns.append(pl.Series(_entry_column("skip_reasons", existing), [
+            json.dumps(s["skip_reasons"], sort_keys=True) if s else None for s in summaries]))
     for metric in ("total_return", "max_drawdown", "order_rejection_rate",
                    "entry_rejection_rate", "exit_rejection_rate"):
         if metric in data.columns:
@@ -108,6 +129,10 @@ def _check_table(path):
     if (path.name.endswith("-orders.parquet") and "signal_evidence" in schema
             and not {"symbol", "side", "timestamp"} <= schema.keys()):
         raise ResearchError("Invalid order evidence in research archive.")
+    if path.name.endswith("-entry_decisions.parquet"):
+        expected = FULL_DECISION_SCHEMA if "alpha_values" in schema else DECISION_SCHEMA
+        if any(schema.get(name) != dtype for name, dtype in expected.items()):
+            raise ResearchError("Invalid entry decisions in research archive.")
 
 
 def _copy(source, target, name, expected):

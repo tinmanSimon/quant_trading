@@ -22,7 +22,8 @@ from .errors import ResearchError
 
 
 _REQUIRED_TABLES = ("equity", "trades", "orders")
-_OPTIONAL_TABLES = ("completed_trades", "open_positions", "factor_values", "rebalances", "targets", "positions")
+_OPTIONAL_TABLES = ("completed_trades", "open_positions", "factor_values", "rebalances", "targets", "positions",
+                    "entry_decisions")
 
 
 @dataclass(frozen=True)

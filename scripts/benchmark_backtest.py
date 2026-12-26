@@ -59,15 +59,26 @@ s.buy_when(Alpha("close_15m").cross_above(Alpha(fast)), id="enter")
 s.sell_when(Alpha("close_15m") < Alpha(fast), id="exit_position")
 '''
 
+_ENTRY_POLICY = '''
+@s.portfolio_management(alphas=["momentum"])
+def rank(ctx):
+    return ctx.prioritize(sorted(ctx.candidates, key=lambda c: -c.alpha("momentum")), max_fills=5)
+'''
 
-def grid(root, accounts, callbacks):
+
+def grid(root, accounts, callbacks, *, entry_policy=False, rank_entries=False):
     folder = root / "examples"
     folder.mkdir()
     source = Path(__file__).resolve().parents[1] / "examples" / "alphas.py"
     (folder / "alphas.py").write_bytes(source.read_bytes())
     risk = "(None,), (None,)" if accounts == 12 else "(None, .02, .05), (None, .03, .06, .09)"
     suffix = "''" if accounts == 12 else 'f"_sl{stop}_tp{target}"'
-    code = _GRID.replace("SUFFIX", suffix) + indent(_CALLBACKS if callbacks else _STRUCTURED, "    ")
+    rules = _CALLBACKS if callbacks else _STRUCTURED
+    if rank_entries:
+        rules += '\ns.prioritize_entries("momentum", max_fills=5)\n'
+    elif entry_policy:
+        rules += _ENTRY_POLICY
+    code = _GRID.replace("SUFFIX", suffix) + indent(rules, "    ")
     code += f"\nfor params in product((20, 50), (10, 20, 50), (3, 5), {risk}):\n    variant(*params)\n"
     (folder / "strategies.py").write_text(code, encoding="utf-8")
     library = load_files("examples/alphas.py", "examples/strategies.py", project_dir=root)
@@ -111,8 +122,15 @@ def verify(reference, candidate):
             if (reference.manifest["strategy_runs"][i].get(field)
                     != candidate.manifest["strategy_runs"][i].get(field)):
                 raise AssertionError(f"Account {i} differs in {field}.")
-        for name in ("orders", "trades", "equity", "completed_trades", "open_positions"):
+        tables = ["orders", "trades", "equity", "completed_trades", "open_positions"]
+        if a.metadata.get("entry_summary") != b.metadata.get("entry_summary"):
+            raise AssertionError(f"Account {i} differs in entry policy totals.")
+        if "entry_summary" in a.metadata and mode != "research":
+            tables.append("entry_decisions")
+        for name in tables:
             x, y = a.scan_table(name), b.scan_table(name)
+            if name == "entry_decisions" and source_mode == "full" and mode == "standard":
+                x = x.drop("alpha_values", "cash_before", "equity_before", "available_slots")
             if name == "orders" and mode == "research":
                 x = x.filter(pl.col("status") != "rejected")
             # Callback and expression traces describe different rule types.
@@ -161,6 +179,11 @@ def main(argv=None):
     parser.add_argument("--accounts", type=int, choices=(12, 144), default=12)
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--execution-engine", choices=("auto", "native", "python"), default="auto")
+    entry = parser.add_mutually_exclusive_group()
+    entry.add_argument("--entry-policy", action="store_true",
+                       help="Use a Python callback to rank daily momentum with up to five fills per decision.")
+    entry.add_argument("--rank-entries", action="store_true",
+                       help="Use the built-in momentum ranking with up to five fills per decision.")
     parser.add_argument("--case", choices=("callbacks", "unshared", "structured", "standard", "research"),
                         default="structured")
     parser.add_argument("--profile", action="store_true", help="Collect additional worker diagnostics.")
@@ -199,7 +222,8 @@ def main(argv=None):
             print(f"{markers[event.stage]:9.3f}s  {event.stage}", flush=True)
 
     with TemporaryDirectory(prefix="sma-grid-") as root:
-        strategies = grid(Path(root), args.accounts, args.case == "callbacks")
+        strategies = grid(Path(root), args.accounts, args.case == "callbacks",
+                          entry_policy=args.entry_policy, rank_entries=args.rank_entries)
         started = perf_counter()
         run = app.backtest(tickers, strategies=strategies, workers=args.workers, resume=False, progress=progress,
                            settings=ExecutionSettings(fractional_shares=True), allocation_mode="holding_slots",
@@ -221,6 +245,12 @@ def main(argv=None):
                  rejected_by_reason=dict(rejected_by_reason),
                  fills=sum(result.metrics["trade_count"] for result in run.results),
                  bytes=sum(p.stat().st_size for p in run.path.iterdir() if p.is_file()))
+    if args.entry_policy or args.rank_entries:
+        summaries = [r.metadata["entry_summary"] for r in run.results]
+        stats.update(entry_policy="rank_by_alpha" if args.rank_entries else "callback",
+                     entry_candidates=sum(s["candidates"] for s in summaries),
+                     skipped_entries=sum(s["skipped"] for s in summaries),
+                     entry_decision_bytes=sum(p.stat().st_size for p in run.path.glob("*-entry_decisions.parquet")))
     if "snapshot_cache" in run.manifest:
         stats["snapshot_cache"] = run.manifest["snapshot_cache"]
     if "execution_engine" in run.manifest:

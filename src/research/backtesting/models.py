@@ -82,6 +82,8 @@ class BacktestResult:
     rebalances: pl.DataFrame = field(default_factory=pl.DataFrame)
     targets: pl.DataFrame = field(default_factory=pl.DataFrame)
     positions: pl.DataFrame = field(default_factory=pl.DataFrame)
+    # Signal strategies with an entry policy can audit candidates that never became orders.
+    entry_decisions: pl.DataFrame = field(default_factory=pl.DataFrame)
 
     def __post_init__(self):
         # Built-in engines count orders before spilling them to disk. Older

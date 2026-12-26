@@ -68,7 +68,8 @@ def _discover_pair(project_dir, kind, *extra_examples):
 
 def discover_files(project_dir=None) -> tuple[list[str], list[str]]:
     """Return selectable alpha and strategy paths relative to the project."""
-    return _discover_pair(project_dir, "strategies", "generated_strategies.py", "structured_strategies.py")
+    return _discover_pair(project_dir, "strategies", "generated_strategies.py", "structured_strategies.py",
+                          "prioritized_strategies.py")
 
 
 def discover_screens(project_dir=None) -> tuple[list[str], list[str]]:

@@ -73,6 +73,31 @@ def test_single_account_csv_keeps_nested_metrics_and_escapes_spreadsheet_formula
     assert saved.comparison["strategy"][0] == "=1+1"
 
 
+def test_entry_totals_do_not_replace_custom_metrics_in_ranked_csv(tmp_path):
+    custom = _result("legacy", 99)
+    custom.metadata["entry_summary"] = {"bought": 2}
+    custom.metrics.update(entry_filled=17, entry_summary_filled=18, entry_skip_reasons="legacy metric")
+    legacy = save_run(tmp_path, [custom], manifest())
+    row, = csv.DictReader(summary_csv(legacy).decode().splitlines())
+    assert row["entry_filled"] == "17" and "entry_candidates" not in row
+
+    managed = _result("ranked", 110)
+    managed.metadata.update(simultaneous_entry_priority="entry_policy", report_mode="research",
+                            entry_summary=dict(candidates=3, selected=2, attempted=2, filled=1,
+                                               rejected=1, skipped=1, skip_reasons={"policy_excluded": 1}))
+    saved = save_run(tmp_path, [custom, managed], dict(manifest(), report_mode="research"))
+    archive = export_run(tmp_path, saved.run_id, tmp_path / "mixed.zip")
+    with ZipFile(archive) as source:
+        rows = csv.DictReader(source.read("strategy_summary.csv").decode().splitlines())
+        ranked, old = rows
+    assert (ranked["strategy"], old["strategy"]) == ("ranked", "legacy")
+    assert (old["entry_filled"], old["entry_summary_filled"]) == ("17", "18")
+    assert old["entry_skip_reasons"] == "legacy metric"
+    assert old["entry_candidates"] == old["entry_summary_filled_2"] == old["entry_summary_skip_reasons"] == ""
+    assert (ranked["entry_candidates"], ranked["entry_summary_filled_2"], ranked["entry_filled"]) == ("3", "1", "")
+    assert json.loads(ranked["entry_summary_skip_reasons"]) == {"policy_excluded": 1}
+
+
 @pytest.fixture
 def snapshot(tmp_path):
     saved = save_run(tmp_path / "source", [result()], manifest())

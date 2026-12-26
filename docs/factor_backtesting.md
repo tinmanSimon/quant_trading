@@ -263,8 +263,8 @@ one numeric series per ticker. All definitions must be valid Python.
 - A filter receives `ctx.timestamp` and `ctx.universe`, a read-only mapping
   of eligible ticker to declared alpha values. Return a collection of unique
   eligible ticker strings. `ctx.top_n("risk", 20, prefer="lower")` is an
-  optional ranking helper. Order selects membership. Simultaneous entries
-  still use ticker order for funding.
+  optional ranking helper. Filters determine membership. Simultaneous entries
+  use ticker order unless you [prioritize entries](#prioritize-entries).
 - For a Polars screen, use `@strategy.filter(..., vectorized=True)` and
   `ctx.frame`. Its columns are `ticker` and the declared IDs with one row per
   eligible ticker at this completed close. This differs from a vectorized
@@ -455,6 +455,138 @@ Position fields include `ticker`, `direction`, `entry_price`, `entry_timestamp`,
 (signed price return from the fill, before fees). Keep callbacks deterministic.
 The runner supplies bounded historical values to them, and filters see only
 eligible data, independent of the order ledger.
+
+### Prioritize entries
+
+When simultaneous signals compete for cash, a signal strategy can choose
+which entries to fund first. Without a policy, ticker order still applies.
+Choose one policy per strategy, either a built-in ranking or a Python callback.
+
+#### Rank by one alpha
+
+For example, to consider only the ten strongest signals and fund at most
+three new positions per decision, add this line to the daily leaders strategy.
+
+```python
+strategy.prioritize_entries("momentum_20", prefer="higher", top_n=10, max_fills=3)
+```
+
+With 50 eligible signals and 50 finite scores, 40 expire immediately.
+If the first order is rejected, the engine can still try the next nine
+in order until three fill or funding runs out. Exits can free slots and
+cash at the open. The strategy's sizing and exit rules stay in force.
+
+- Use `prefer="lower"` to put smaller values first, for example when
+  prioritizing low volatility. The default is `"higher"`. Ties use
+  ascending ticker order, and missing or nonfinite scores are skipped.
+- Omit `top_n` to allow every ranked candidate as a backup. Omit
+  `max_fills` to allow as many fills as the shortlist and account permit.
+  Both limits are positive integers when supplied.
+- The engine reads the latest eligible alpha at the decision close.
+  Intraday strategies use the previous completed session for daily scores.
+  Standard and Full audit save the raw score even for names below the cutoff.
+- Structured rules with `holding_slots` can run this ranking in C++.
+  Auto selects the engine separately for each strategy. Other allocations
+  and live trading callbacks use the Python implementation.
+
+#### Write a custom policy
+
+Use a callback to combine multiple scores, inspect current holdings, or
+explain exclusions. This example allows unlimited backups and up to three
+successful entries per decision.
+
+```python
+@strategy.portfolio_management(alphas=["momentum_20"], parameters={"max_fills": 3})
+def leaders_first(ctx):
+    scores = {c.ticker: c.alpha("momentum_20") for c in ctx.candidates}
+    ranked = sorted(ctx.candidates, key=lambda c: (-scores[c.ticker], c.ticker))
+    return ctx.prioritize(ranked, max_fills=ctx.parameters["max_fills"], scores=scores)
+```
+
+In the dashboard, pair [alphas.py](../examples/alphas.py) with
+[prioritized_strategies.py](../examples/prioritized_strategies.py).
+Select `ranked_momentum` for the built-in version with a positive momentum
+filter or `momentum_priority` for a callback that explains those exclusions
+in the candidate table.
+
+The policy runs once when there are eligible entry signals with finite values
+for every declared alpha. Each candidate has a `ticker`, a `direction` (`long`
+or `short`) and completed alpha values. The read-only snapshot includes
+`ctx.timestamp`, `ctx.positions`, `ctx.cash`, `ctx.equity` and
+`ctx.available_slots` (`None` outside `holding_slots`). These describe the
+decision close. At the next open the engine settles exits, then attempts the
+chosen entries in order using the existing [sizing rules](#capital-and-order-handling).
+
+- `ctx.prioritize(ranked, max_fills=3)` allows backups if a higher-ranked
+  order fails. `ctx.prioritize(ranked[:3])` tries only those three candidates.
+- Return each candidate at most once. `ctx.prioritize([])` skips all entries.
+  Omitted candidates and unattempted backups expire without rejected orders.
+  Existing holdings and exits are unaffected by the selection.
+- Under `per_entry`, the budget still uses all eligible unheld tickers.
+  The selected list does not change the divisor.
+- Use `auto` or `python` for execution. Custom policies run on the Python
+  account engine. Structured rules remain vectorized and can share signals.
+
+Use `parameters` to declare settings as named JSON scalars. The callback
+reads a frozen copy through `ctx.parameters`. The dashboard previews the
+policy ID, required alphas and parameters. These settings and the source
+fingerprints travel with the saved strategy and identify its checkpoints.
+
+When you pass the result of `Strategy.compile()` directly to
+`Research.backtest`, each account gets a fresh copy of the entry callback
+and its live trading rules. They can share state within that account.
+Use serializable state for these callbacks. A captured lock, for example,
+will fail during planning. If you need to create such objects at startup,
+define the strategy in a file and pass the resolved file strategy instead.
+Compilation also checks that all policy alphas exist and that the final
+strategy mode is `signals`.
+
+### Inspect entry decisions
+
+The order passed to `ctx.prioritize` sets the funding priority. Optional
+`scores` and `reasons` annotate the decision without sorting or selecting
+anything. Key both by ticker from `ctx.candidates`, including candidates
+you exclude. Scores must be finite numbers. Reasons must be nonempty text
+of up to 1,024 characters. For example, pass
+`reasons={c.ticker: "Below cutoff" for c in ranked[3:]}` when returning
+`ranked[:3]`. Leave either annotation out if it doesn't describe your rule.
+
+In a saved account, open **Entry decisions → Inspect entry candidates**.
+Filter by ticker, outcome, skip reason or decision date (UTC). Each row
+links a decision close to the next open. Rank starts at 1 for the first
+choice. A blank rank marks an exclusion or a missing input. The policy's
+explanation is separate from the execution outcome. Use `record_id` to
+find the corresponding trade for a filled or reduced order.
+
+| Report | Saved policy information |
+|---|---|
+| Research | Counts of candidates, selections, attempts, fills, rejections and skips, with totals by skip reason |
+| Standard | The same totals plus one row per candidate with rank, optional score and explanation, fill limit and outcome |
+| Full audit | Standard plus cash, equity and available slots at the decision close and the alpha values read for each candidate. Input lookup stops at the first missing value. |
+
+```python
+import polars as pl
+
+result = run.results[0]  # An account with a policy, Standard or Full audit
+print(result.metadata["entry_summary"])
+skipped = (result.scan_table("entry_decisions")
+           .filter(pl.col("status") == "skipped")
+           .select("decision_timestamp", "symbol", "rank", "score", "policy_reason", "reason")
+           .head(20).collect())
+```
+
+Each candidate counts as either an order attempt or a skip.
+A reduced fill counts as a fill. Skips include `missing_alpha`,
+`policy_excluded`, `max_fills`, `no_available_holdings`,
+`insufficient_cash_for_fixed_allocation` and `insufficient_cash`.
+When multiple limits apply, the fill limit takes precedence, then the
+slot limit, then funding. A submitted order can still be rejected, for
+example if the opening bar has no volume. Only attempts count toward
+order rejection rates. The summary CSV includes the policy totals, and
+the ZIP contains the available decision rows. A custom metric such as
+`entry_filled` keeps its column name. In that case the policy count uses
+`entry_summary_filled`, with a numeric suffix if needed. Older runs
+remain readable with their original detail.
 
 ## Portfolio strategies
 

@@ -154,3 +154,30 @@ def test_command_replays_a_local_universe_and_checks_all_report_modes(tmp_path, 
         benchmark["verify"](original, candidate)
     with pytest.raises(SystemExit):
         main([*args, "--limit", "0"])
+
+    prior = set(output.glob("*/manifest.json"))
+    main([*args, "--entry-policy", "--case", "structured"])
+    managed, = set(output.glob("*/manifest.json")) - prior
+    capsys.readouterr()
+    for mode in ("standard", "research"):
+        main([*args, "--entry-policy", "--case", mode, "--check", str(managed.parent)])
+        text = capsys.readouterr().out
+        stats, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+        assert "Verified all 12 accounts" in text
+        assert stats["entry_policy"] == "callback"
+        assert stats["entry_candidates"] > 0
+        assert (stats["entry_decision_bytes"] > 0) == (mode == "standard")
+
+    prior = set(output.glob("*/manifest.json"))
+    main([*args, "--rank-entries", "--case", "standard", "--execution-engine", "python"])
+    ranked, = set(output.glob("*/manifest.json")) - prior
+    capsys.readouterr()
+    main([*args, "--rank-entries", "--case", "standard", "--check", str(ranked.parent)])
+    text = capsys.readouterr().out
+    ranked_stats, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+    assert "Matching Parquet checksums 72/72." in text
+    assert ranked_stats["entry_policy"] == "rank_by_alpha"
+    assert ranked_stats["entry_candidates"] == stats["entry_candidates"]
+    assert ranked_stats["skipped_entries"] == stats["skipped_entries"]
+    with pytest.raises(SystemExit):
+        main([*args, "--rank-entries", "--entry-policy"])

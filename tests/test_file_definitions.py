@@ -236,6 +236,160 @@ def test_portfolio_includes_filter_scoring_and_sizing_alphas(tmp_path):
     assert [w["factor"] for w in active.worker.weights] == ["trend"]
 
 
+def test_entry_policy_declares_inputs_without_changing_market_rule_type(tmp_path):
+    pair = catalog(tmp_path, """
+        alphas = AlphaLibrary()
+        alphas.add("price", "close", "15m")
+        alphas.add("trend", "momentum", "1d", 10)
+        alphas.add("unused", "sma", "5m", 100)
+
+        @alphas.custom("strength", "1d", 3, depends_on=["trend"])
+        def strength(bars, inputs):
+            return inputs["trend"].mean()
+    """, """
+        from research import Alpha
+        strategies = StrategyLibrary()
+        structured = strategies.create("structured", timeframe="15m")
+        callback = strategies.create("callback", timeframe="15m")
+        plain = strategies.create("plain", timeframe="15m")
+
+        @structured.portfolio_management(alphas=["strength", "price"])
+        @callback.portfolio_management(id="custom", alphas=["strength", "price"])
+        def prioritize(ctx):
+            raise AssertionError("Policy ran while resolving the strategy")
+
+        structured.buy_when(Alpha("price") > 0)
+        plain.buy_when(Alpha("price") > 0)
+
+        @callback.buy(alphas=["price"])
+        def enter(ctx):
+            return ctx.alpha("price") > 0
+    """)
+    plain = pair.resolve("plain")
+    assert "entry_policy" not in plain.worker.config
+    assert plain.lookbacks == {"15m": 1}
+    for key, name in (("structured", "prioritize"), ("callback", "custom")):
+        active = pair.resolve(key)
+        worker = active.worker
+        assert hasattr(worker, "functions") == (key == "callback")
+        assert active.lookbacks == {"15m": 1, "1d": 13}
+        assert set(worker.factor_specs) == {"price", "trend", "strength"}
+        assert worker.entry_policy_alphas == ("strength", "price")
+        assert worker.entry_policy_id == name
+        assert worker.entry_policy.__name__ == "prioritize"
+        assert active.config["worker"]["config"]["entry_policy"] == {
+            "id": name, "alphas": ["strength", "price"]}
+        fresh = active.fresh()
+        assert fresh.config == active.config and fresh.worker.entry_policy is not worker.entry_policy
+    assert pair.resolve("structured").rules == plain.rules
+
+
+def test_entry_policy_rejects_invalid_callbacks_and_incompatible_workers():
+    library = StrategyLibrary()
+    strategy = library.create("test", timeframe="1d")
+    for invalid in (library.create("targets", timeframe="1d", mode="portfolio"),
+                    library.bind("bound", "Bound", "1d", worker=object())):
+        with pytest.raises(ValueError, match="signal strategy"):
+            invalid.portfolio_management()
+        with pytest.raises(ValueError, match="signal strategy"):
+            invalid.prioritize_entries("price")
+    with pytest.raises(ValueError, match="Duplicate alpha reference"):
+        strategy.portfolio_management(alphas=["price", "price"])
+    with pytest.raises(ValueError, match="single context argument"):
+        strategy.portfolio_management()(lambda one, two: [])
+    with pytest.raises(ValueError, match="Entry policy ID"):
+        strategy.portfolio_management(id=" ")(lambda ctx: [])
+
+    def deferred(ctx):
+        yield "A"
+
+    async def asynchronous(ctx):
+        return []
+
+    with pytest.raises(ValueError, match="cannot yield"):
+        strategy.portfolio_management()(deferred)
+    with pytest.raises(ValueError, match="synchronous"):
+        strategy.portfolio_management()(asynchronous)
+    strategy.portfolio_management()(lambda ctx: [])
+    with pytest.raises(ValueError, match="only one"):
+        strategy.portfolio_management()(lambda ctx: [])
+    with pytest.raises(ValueError, match="only one"):
+        strategy.prioritize_entries("price")
+    ranked = library.create("ranked", timeframe="1d")
+    ranked.prioritize_entries("price")
+    with pytest.raises(ValueError, match="only one"):
+        ranked.prioritize_entries("other")
+    with pytest.raises(ValueError, match="only one"):
+        ranked.portfolio_management()(lambda ctx: [])
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_entry_policy_validates_final_execution_mode_and_direct_compilation_inputs(custom):
+    from research import Alpha
+
+    alphas = AlphaLibrary()
+    alphas.add("price", "close", "1d")
+    strategy = StrategyLibrary().create("test", timeframe="1d")
+    if custom:
+        strategy.portfolio_management(alphas=["priority"])(lambda ctx: ctx.prioritize([]))
+        strategy.buy()(lambda ctx: True)
+    else:
+        strategy.prioritize_entries("priority")
+        strategy.buy_when(Alpha("price") > 0)
+    with pytest.raises(ValueError, match="Missing alpha IDs.*priority"):
+        strategy.compile(alphas.definitions, alphas.registry)
+
+    alphas.add("priority", "volume", "1d")
+    strategy.position_management(mode="portfolio", weights=[{"factor": "price"}])
+    with pytest.raises(ValueError, match="entry policy requires a signal strategy"):
+        strategy.compile(alphas.definitions, alphas.registry)
+
+
+def test_entry_ranking_resolves_inputs_and_distinguishes_a_same_named_callback(tmp_path):
+    from research.portfolio.entries import EntryRanking
+
+    pair = catalog(tmp_path, """
+        alphas = AlphaLibrary()
+        alphas.add("price", "close", "15m")
+        alphas.add("risk", "volatility", "1d", 20)
+    """, """
+        from research import Alpha
+        strategies = StrategyLibrary()
+        ranked = strategies.create("ranked", timeframe="15m")
+        ranked.prioritize_entries("risk", prefer="lower", top_n=5, max_fills=2)
+        custom = strategies.create("custom", timeframe="15m")
+        for s in (ranked, custom):
+            s.buy_when(Alpha("price") > 0)
+
+        @custom.portfolio_management(alphas=["risk"], parameters={"prefer": "lower", "top_n": 5, "max_fills": 2})
+        def rank_by_alpha(ctx):
+            return ctx.prioritize([])
+
+        live = strategies.create("live", timeframe="15m")
+        live.buy()(lambda ctx: True)
+        live.prioritize_entries("risk")
+    """)
+    ranked, custom, live = (pair.resolve(key) for key in ("ranked", "custom", "live"))
+    worker = ranked.worker
+    assert not hasattr(worker, "functions") and worker.lookbacks == {"1d": 21, "15m": 1}
+    assert worker.entry_policy == EntryRanking("risk", prefer="lower", top_n=5, max_fills=2)
+    assert worker.entry_policy_id == "rank_by_alpha" and worker.entry_policy_alphas == ("risk",)
+    assert worker.entry_policy_parameters == {"prefer": "lower", "top_n": 5, "max_fills": 2}
+    assert worker.config["entry_policy"] == {**custom.worker.config["entry_policy"], "kind": "rank_by_alpha"}
+    assert "kind" not in custom.worker.config["entry_policy"]
+    assert ranked.fresh().config == ranked.config
+    assert hasattr(live.worker, "functions") and live.worker.entry_policy_parameters == {"prefer": "higher"}
+
+
+@pytest.mark.parametrize("options", [
+    {"alpha": ""}, {"alpha": " price"}, {"alpha": "price", "prefer": "sideways"},
+    {"alpha": "price", "top_n": 0}, {"alpha": "price", "max_fills": True},
+])
+def test_invalid_entry_rankings_fail_at_registration(options):
+    with pytest.raises(ValueError):
+        StrategyLibrary().create("test", timeframe="1d").prioritize_entries(**options)
+
+
 @pytest.mark.parametrize(("definition", "reason"), [
     ('s.buy(alphas=["intraday"], timeframe="1d")(buy)', "entry and exit"),
     ('s.buy(requires=["missing"])(buy)', "Unknown rule dependencies"),
@@ -245,6 +399,8 @@ def test_portfolio_includes_filter_scoring_and_sizing_alphas(tmp_path):
     ('s.filter()(check)\ns.buy()(buy)', "no dependent rule"),
     ('s.short()(buy)', "enable_shorts"),
     ('s.sell()(sell)', "at least one entry"),
+    ('s.buy()(buy)\ns.portfolio_management(alphas=["missing"])(check)', "Missing alpha IDs"),
+    ('s.buy()(buy)\ns.prioritize_entries("missing")', "Missing alpha IDs"),
 ])
 def test_bad_definition_rejected_before_callbacks_or_data_reads(tmp_path, definition, reason):
     pair = catalog(tmp_path, """

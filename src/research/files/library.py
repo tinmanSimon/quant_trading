@@ -6,6 +6,7 @@ from graphlib import CycleError, TopologicalSorter
 from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction, signature
 
 from ..factors import FactorRegistry
+from ..factors.models import json_config
 from ..strategies.base import positive_integer
 from ..strategies.unified import UnifiedStrategy, _DURATIONS, _check_clock, _factor, _name
 from .expressions import compile_condition
@@ -109,6 +110,14 @@ class _VectorCalculation:
         return self.function(frame, inputs) if inputs else self.function(frame)
 
 
+@dataclass(frozen=True)
+class _EntryPolicy:
+    id: str
+    alphas: tuple[str, ...]
+    implementation: object
+    parameters: dict
+
+
 def _rule_id(rule):
     if callable(rule):
         return getattr(rule, "_strategy_rule_id", rule.__name__)
@@ -199,6 +208,7 @@ class Strategy(_RuleBuilder):
         self.mode = mode
         self._rules = []
         self._required_filters = {}
+        self._entry_policy = None
         self.functions = {}
         self.screen_id = self.screen_file = None
         self.screen_exit_on_failure = False
@@ -290,12 +300,51 @@ class Strategy(_RuleBuilder):
     def position_management(self, **options):
         self.options.update(options)
 
+    def _require_signal_strategy(self):
+        if self.mode != "signals" or isinstance(self, _Bound):
+            raise ValueError("An entry policy requires a signal strategy with built-in execution.")
+
+    def _set_entry_policy(self, policy):
+        if self._entry_policy is not None:
+            raise ValueError(f"{self.id}: only one entry policy is allowed. "
+                             "Choose prioritize_entries or portfolio_management.")
+        self._entry_policy = policy
+
+    def prioritize_entries(self, alpha, *, prefer="higher", top_n=None, max_fills=None):
+        """Rank entries by a completed alpha. Limit the shortlist or successful fills separately."""
+        from ..portfolio.entries import EntryRanking
+
+        self._require_signal_strategy()
+        ranking = EntryRanking(alpha=alpha, prefer=prefer, top_n=top_n, max_fills=max_fills)
+        self._set_entry_policy(_EntryPolicy("rank_by_alpha", (alpha,), ranking, ranking.parameters))
+
+    def portfolio_management(self, *, alphas=(), id=None, parameters=None):
+        """Choose simultaneous entries with optional, saved scalar settings in ctx.parameters."""
+        self._require_signal_strategy()
+        inputs = tuple(_unique(alphas, "alpha reference"))
+        settings = json_config({} if parameters is None else parameters)
+        for key, value in settings.items():
+            _name(key, "Entry policy parameter")
+            if isinstance(value, (list, dict)):
+                raise ValueError("Entry policy parameters must be JSON scalars.")
+
+        def decorate(fn):
+            _callback(fn)
+            if isgeneratorfunction(fn) or isasyncgenfunction(fn):
+                raise ValueError("A portfolio_management callback must return its selection and cannot yield.")
+            name = _name(fn.__name__ if id is None else id, "Entry policy ID")
+            self._set_entry_policy(_EntryPolicy(name, inputs, fn, settings))
+            return fn
+        return decorate
+
     def allocation(self, *, weights, selection=None, **settings):
         """Set portfolio scoring, optional final universe filter and policy settings."""
         self.options.update(weights=weights, selection=_rule_id(selection), portfolio=settings)
 
     def dependencies(self):
         names = {a for rule in self._rules for a in rule["condition"]["alphas"]}
+        if self._entry_policy is not None:
+            names.update(self._entry_policy.alphas)
         weights = self.options["weights"]
         if self.mode == "portfolio" and not weights:
             raise ValueError(f"{self.id}: portfolio strategies require explicit alpha weights.")
@@ -309,6 +358,9 @@ class Strategy(_RuleBuilder):
     def compile(self, definitions, registry, *, screen=None, exit_on_failure=False):
         factors = [{k: v for k, v in d.items() if k != "description"} for d in definitions.values()]
         options = dict(self.options)
+        if self._entry_policy is not None:
+            # Keep account policies separate so structured market signals remain shareable.
+            options["entry_policy"] = self._entry_policy
         for key in ("selection", "exit_on_screen_failure"):
             if key in options:
                 options[key] = _rule_id(options[key])
@@ -372,14 +424,39 @@ class StructuredProgram(_FileRules, UnifiedStrategy):
     name = "structured_rules"
     action_evidence = True
     freeze_membership = True
+    entry_policy = entry_policy_id = None
+    entry_policy_alphas = ()
 
-    def __init__(self, **kwargs):
+    def __init__(self, *, entry_policy=None, **kwargs):
+        if entry_policy is not None and kwargs.get("mode", "signals") != "signals":
+            raise ValueError("An entry policy requires a signal strategy with built-in execution.")
         super().__init__(**kwargs)
+        if entry_policy is not None:
+            missing = set(entry_policy.alphas) - self.factor_specs.keys()
+            if missing:
+                raise ValueError(f"Missing alpha IDs for entry policy {entry_policy.id!r}: {sorted(missing)}.")
+            self.entry_policy = entry_policy.implementation
+            self.entry_policy_id = entry_policy.id
+            self.entry_policy_alphas = entry_policy.alphas
+            self.entry_policy_parameters = entry_policy.parameters.copy()
         roles = {r["name"]: r["role"] for r in self.rules}
         for rule in self.rules:
             for dep in rule["depends_on"]:
                 if roles[dep] != "filter":
                     raise ValueError(f"{rule['name']}: {dep} must be a filter.")
+
+    @property
+    def config(self):
+        config = super().config
+        if self.entry_policy is not None:
+            from ..portfolio.entries import EntryRanking
+
+            config["entry_policy"] = {"id": self.entry_policy_id, "alphas": list(self.entry_policy_alphas)}
+            if isinstance(self.entry_policy, EntryRanking):
+                config["entry_policy"]["kind"] = "rank_by_alpha"
+            if self.entry_policy_parameters:
+                config["entry_policy"]["parameters"] = self.entry_policy_parameters.copy()
+        return config
 
 
 class Program(StructuredProgram):
@@ -390,6 +467,11 @@ class Program(StructuredProgram):
     def __init__(self, functions, **kwargs):
         self.functions = dict(functions)
         super().__init__(**kwargs)
+
+
+def entry_policy_for(worker):
+    """Only compiled file programs opt in. Other strategies may use this name privately."""
+    return worker.entry_policy if isinstance(worker, StructuredProgram) else None
 
 
 class _Bound(Strategy):

@@ -15,6 +15,7 @@ from research.profiling import measure, timed
 
 from . import native_backend
 from .engine import TIMESTAMP, _bound, _display_number, _execution_frame, quantity_fields, result_schemas
+from .entry_audit import EntryAudit
 from .execution import MAX_SHARES, SHARE_QUANTUM, ZERO, Fill, affordable_units, fee, rebalance
 from .metrics import OrderTotals, TradeTotals, calculate_metrics
 from .reporting import validate_report_mode
@@ -296,8 +297,11 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     Intrabar exits are recognized at bar close because OHLC cannot establish
     their exact time. Proceeds cannot finance earlier or same-bar open entries.
     With prepared multi-timeframe signals, next-open exits settle before new
-    entries and protective orders remain active across sessions.
+    entries and protective orders remain active across sessions. An optional
+    entry policy ranks candidates at the preceding close, before those exits.
     """
+    from research.files.library import entry_policy_for
+
     validate_report_mode(report_mode)
     native_backend.validate_engine(execution_engine)
     destination = claim_tables()
@@ -317,6 +321,13 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     position_fields = ({"quantity": pl.Float64, "quantity_exact": pl.String}
                        if settings.fractional_shares else {})
     spec = strategy_spec(strategy)
+    entry_manager = None
+    if entry_policy_for(strategy) is not None:
+        from research.portfolio.entries import ManagedSignals
+
+        if not isinstance(signals, ManagedSignals) or signals.entry_manager.factors.strategy is not strategy:
+            raise ValueError("An entry policy requires managed signals prepared for this strategy.")
+        entry_manager, signals = signals.entry_manager, signals.signals
     schedule = None
     trail = None
     initial_stop_type = "stop_loss"
@@ -350,10 +361,16 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     # inputs can safely use the reference path without replaying partial output.
     with localcontext() as context:
         context.prec = 800
-        native = native_backend.prepare(
-            execution_engine, engine_diagnostics, schedule, signals, settings, allocation_mode,
-            initial_available_holdings, stop, win, trail, initial_stop_type == "trailing_stop",
-            entry_readiness, observed)
+        if entry_manager is not None and entry_manager.ranking is None:
+            native = native_backend.python_only(execution_engine, engine_diagnostics,
+                                                "Custom entry policies require Python execution.")
+        else:
+            ranking = (dict(ranking=entry_manager.ranking, scores=entry_manager.native_scores)
+                       if entry_manager is not None else {})
+            native = native_backend.prepare(
+                execution_engine, engine_diagnostics, schedule, signals, settings, allocation_mode,
+                initial_available_holdings, stop, win, trail, initial_stop_type == "trailing_stop",
+                entry_readiness, observed, **ranking)
     eligible_from = {symbol: times[symbol][warmup[symbol]][0] for symbol in data}
     eligibility = sorted(eligible_from.values())
     counts = _ready_counts(entry_readiness, warmup) if entry_readiness and allocation_mode == "per_entry" else None
@@ -363,6 +380,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     trades = LedgerTable(destination, "trades", {**trade_schema, **fill_extra})
     orders = OrderLedger(destination, {**order_schema, **fill_extra})
     completed = LedgerTable(destination, "completed_trades", {**completed_schema, **position_fields})
+    entry_audit = EntryAudit(destination, report_mode) if entry_manager is not None else None
     fills, outcomes, directions = TradeTotals(), Counter(), Counter()
     order_totals = OrderTotals(by_action=True)
     realized = Decimal(0)
@@ -420,6 +438,75 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                                    records[-1]["equity"])
         return decisions.keys()
 
+    def policy_candidates(items):
+        # A policy needs the entire eligible set before opening exits settle.
+        # Only signal strategies can opt in, so no bracket rules run here.
+        for symbol, index in items:
+            if symbol in positions or symbol in closed_now:
+                continue
+            if entry_readiness and not entry_readiness[symbol][index - 1]:
+                continue
+            if live:
+                signal, short_signal = decisions[symbol].buy, decisions[symbol].short
+            else:
+                source = signals[symbol]
+                signal, short_signal = source.long_entry[index - 1], source.short_entry[index - 1]
+            if signal and short_signal:
+                raise ValueError("Long and short entry signals cannot both be true on one bar.")
+            if signal or short_signal:
+                yield symbol, index, "short" if short_signal else "long"
+
+    def funded_entries(plan, native_orders=None):
+        # Iteration starts after open exits settle. Only fills increase the
+        # position count, so a failed attempt leaves room for the next choice.
+        starting_count = len(positions)
+        for item in plan.ordered:
+            if plan.max_fills is not None and len(positions) - starting_count >= plan.max_fills:
+                reason = "max_fills"
+                break
+            if allocation_mode == "holding_slots" and len(positions) >= initial_available_holdings:
+                reason = "no_available_holdings"
+                break
+            if allocation_mode == "fixed_tenth" and cash < budget:
+                reason = "insufficient_cash_for_fixed_allocation"
+                break
+            if cash <= 0:
+                reason = "insufficient_cash"
+                break
+            if native_orders is not None:
+                # The native account decides the attempted prefix. Verify its
+                # identity and funding against the ledger before publishing.
+                order = next(native_orders, None)
+                if order is None or order[:3] != (item[0], item[1], item[2] == "short"):
+                    raise ArithmeticError("Native entry order differs from the ranked selection.")
+                yield order
+            else:
+                yield item
+        else:
+            reason = None
+        if native_orders is not None and next(native_orders, None) is not None:
+            raise ArithmeticError("Native execution exceeded the ranked selection.")
+        entry_audit.end(reason)
+
+    def managed_entries(items, opened):
+        if native is None:
+            candidates = tuple(policy_candidates(items))
+        else:
+            candidates, plan = entry_manager.replay(native.ranked_candidates(), include_alphas=entry_audit.full)
+        if not candidates:
+            if native is not None and items:
+                raise ArithmeticError("Native entry order without a ranked candidate.")
+            return ()
+        symbol, index, _ = candidates[0]
+        closed = times[symbol][index - 1][1]
+        snapshot = records[-1]
+        if native is None:
+            with localcontext():
+                plan = entry_manager.select(candidates, closed=closed, positions=positions, prices=prices,
+                                            snapshot=snapshot, include_alphas=entry_audit.full)
+        entry_audit.begin(candidates, plan, closed, opened, snapshot)
+        return funded_entries(plan, iter(items) if native is not None else None)
+
     def label(symbol, index):
         # SignalSchedule already verified every label against the calendar.
         # Avoid materializing another OHLCV row per order just for the label.
@@ -460,6 +547,8 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                     direction="long", position_action="entry", exit_reason=None, entry_stop=None):
         rejected = fill.status == "rejected"
         order_totals.add(fill.status, fill.reason, position_action)
+        if entry_audit is not None and position_action == "entry":
+            entry_audit.attempt(fill, record_id)
         # A zero-volume signal exit can still fill later. Keep its original
         # decision in memory for that fill, even with no rejected-order audit.
         retry = (entry_readiness and fill.reason == "no_reported_volume"
@@ -602,7 +691,9 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
     record_fill = timed("order_records", record_fill)
     record_capacity = timed("order_records", record_capacity)
     compact_capacity = report_mode == "standard" and schedule is not None
+    count_capacity = allocation_mode == "holding_slots" and (compact_capacity or report_mode == "research")
     on_decision = timed("callbacks", on_decision)
+    managed_entries = timed("callbacks", managed_entries)
     with localcontext() as context:
         context.prec = 800
         allocation_context = context.copy()
@@ -624,6 +715,9 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
             if stamp != last_stamp:
                 last_stamp = stamp
                 closed_now.clear()
+            if phase == "open":
+                # Native replay can have skipped candidates even with no orders.
+                entries = items if entry_manager is None else managed_entries(items, stamp)
             if phase == "close" or schedule is not None or stale:
                 triggers = (native.triggers(positions, phase) if native is not None
                             else python_triggers(items, phase, stamp))
@@ -709,7 +803,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                                     _advance_trailing_stop(position, row, trail, stamp)
                     record_equity(stamp, "close")
 
-            if phase == "open" and items:
+            if phase == "open" and entries:
                 capacity_row = None
                 capacity_count = 0
                 # per_entry uses a single pre-entry snapshot. holding_slots
@@ -719,33 +813,40 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                                  if counts is not None else
                                  bisect_right(eligibility, stamp) - len(positions) - len(closed_now))
                     budget = allocation_context.divide(max(cash, ZERO), available) if available else ZERO
-                for item in items:
+                for item in entries:
                     if native is not None:
                         symbol, index, short_signal = item[:3]
+                    elif entry_manager is not None:
+                        symbol, index, direction = item
+                        short_signal = direction == "short"
                     else:
+                        # The default path consumes the original schedule in place.
+                        # Avoid allocating and yielding a candidate per signal,
+                        # especially when most entries will hit the slot limit.
                         symbol, index = item
                         if symbol in positions or symbol in closed_now:
                             continue
                         if entry_readiness and not entry_readiness[symbol][index - 1]:
                             continue
                         if live:
-                            signal, short_signal = decisions[symbol].buy, decisions[symbol].short
+                            decision = decisions[symbol]
+                            signal, short_signal = decision.buy, decision.short
                         elif signals is not None:
-                            signal = bool(signals[symbol].long_entry[index - 1])
-                            short_signal = bool(signals[symbol].short_entry[index - 1])
+                            source = signals[symbol]
+                            signal = source.long_entry[index - 1]
+                            short_signal = bool(source.short_entry[index - 1])
                         else:
                             signal, short_signal = _bracket_signals(prepared[symbol], data[symbol], index, spec)
                         if signal and short_signal:
                             raise ValueError("Long and short entry signals cannot both be true on one bar.")
                         if not signal and not short_signal:
                             continue
-                    direction = "short" if short_signal else "long"
                     has_shorts = has_shorts or short_signal
+                    direction = "short" if short_signal else "long"
                     # Once the last slot is filled, no remaining entry can
                     # change cash or release a slot at this open. Research
                     # needs the count alone. Standard retains every quote.
-                    if ((compact_capacity or report_mode == "research") and allocation_mode == "holding_slots"
-                            and len(positions) == initial_available_holdings):
+                    if count_capacity and len(positions) == initial_available_holdings:
                         if compact_capacity:
                             capacity_row = record_capacity(capacity_row, symbol, index, stamp, direction)
                         capacity_count += 1
@@ -882,8 +983,10 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
         symbol="PORTFOLIO", strategy_spec=spec, settings=settings, equity=equity_frame,
         trades=trades.finish(), orders=orders.finish(), metrics=metrics, completed_trades=completed.finish(),
         open_positions=pl.DataFrame(open_records, schema={**OPEN_SCHEMA, **position_fields}),
+        entry_decisions=entry_audit.finish() if entry_audit is not None else pl.DataFrame(),
         metadata={"start": start.isoformat(), "end": end.isoformat(), "tickers": sorted(data),
                   "order_rejections": rejections, "report_mode": report_mode,
+                  **({"entry_summary": entry_audit.summary()} if entry_audit is not None else {}),
                   "warmup_bars": warmup, "account_model": ("shared_cash_long_short" if has_shorts else "shared_cash_long_only")
                                                         + ("_fractional_shares" if settings.fractional_shares else "_whole_shares"),
                   "short_accounting": "reserve_raw_entry_notional_and_lock_sale_proceeds_until_cover",
@@ -899,7 +1002,7 @@ def run_portfolio_backtest(frames, strategy, *, start, end, settings=None, bar_t
                   "allocation": ("fixed_percentage_initial_capital_per_entry_skip_if_unfunded" if allocation_mode == "fixed_tenth"
                                  else "current_cash_divided_by_available_holdings" if allocation_mode == "holding_slots"
                                  else "cash_divided_by_eligible_nonheld_tickers_at_open"),
-                  "simultaneous_entry_priority": "ticker_ascending",
+                  "simultaneous_entry_priority": "entry_policy" if entry_manager is not None else "ticker_ascending",
                   "execution": "next_bar_open_entry_strict_intrabar_threshold_exit",
                   "exit_price_model": ("recovery_open_if_crossed_else_intrabar_threshold" if observed
                                        else "stop_or_target_threshold_with_adverse_slippage_including_gaps"),

@@ -24,8 +24,10 @@ from .backtesting.reporting import apply_custom_report, validate_report_mode
 from .batch import run_accounts
 from .checkpoints import account_writer, finish_account, publish, resume_key, workspace
 from .errors import PreflightError, ResearchError
+from .files.library import entry_policy_for
 from .instruments import Instrument
 from .multi_timeframe import combined_inputs, prepare_multi_snapshot
+from .portfolio.entries import EntryRanking
 from .runs import ResearchRun, _open_run, comparison_identity, list_runs, load_run, save_run
 from .strategies import StrategyRegistry, UnifiedStrategy, load_registry, load_strategy, strategy_spec
 from .strategies.bracket import BracketStrategy
@@ -247,9 +249,9 @@ class Research:
         if isinstance(request, dict):
             request = load_strategy(request, registry=self.strategy_registry)
         # File callbacks may share module globals even across distinct IDs.
-        # Declarative graph state is created inside each simulation. Bracket
-        # workers and portfolio hooks are copied by their respective engines.
-        if isinstance(request, FileStrategy) and (isolate or request.has_screen):
+        # A stateful entry policy also needs fresh globals on repeated single runs.
+        if isinstance(request, FileStrategy) and (
+                isolate or request.has_screen or entry_policy_for(request.worker) is not None):
             request = request.fresh()
         original = strategy_spec(request)
         worker = request
@@ -264,6 +266,11 @@ class Research:
             worker = request.build(normalize_timeframe(timeframe or "1d"))
             if not isinstance(worker, UnifiedStrategy):
                 raise TypeError("A strategy template must build a UnifiedStrategy.")
+        if not isinstance(request, FileStrategy):
+            policy = entry_policy_for(worker)
+            if policy is not None and not isinstance(policy, EntryRanking):
+                from .files.isolation import isolate_callbacks
+                worker = isolate_callbacks(worker)
         allocation = None
         if isinstance(worker, UnifiedStrategy):
             execution = worker.execution_timeframe
@@ -359,6 +366,10 @@ class Research:
         modes = {p.inputs.mode for p in plans}
         if allocation_mode not in ("per_entry", "fixed_tenth", "holding_slots"):
             raise ResearchError("Choose a shared allocation mode: per_entry, fixed_tenth or holding_slots.")
+        if execution_engine == "native" and any(
+                (policy := entry_policy_for(p.worker)) is not None
+                and not isinstance(policy, EntryRanking) for p in plans):
+            raise ResearchError("Native execution does not support custom entry policies. Choose auto or python.")
         if execution_engine == "native" and (
                 allocation_mode != "holding_slots" or modes != {"signals"} or
                 any(not isinstance(p.worker, UnifiedStrategy) or hasattr(p.worker, "functions") for p in plans)):

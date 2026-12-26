@@ -30,6 +30,13 @@ def _version():
     return (1, market_version(), talib.__version__, str(talib.__ta_version__))
 
 
+@lru_cache(maxsize=1024)
+def _utc_time(value):
+    # Thousands of histories share the same close times. JSON writes
+    # tuples as arrays, preserving the existing on-disk representation.
+    return ("time", value.isoformat())
+
+
 def _encode(value):
     """JSON structure followed by raw buffers, in traversal order. Never pickle."""
     buffers = bytearray()
@@ -42,6 +49,9 @@ def _encode(value):
         kind = type(item)
         if item is None or kind in (str, bool, int, float):
             return item
+        # Equal datetimes can have different offsets and ISO strings.
+        if kind is datetime and item.tzinfo is UTC:
+            return _utc_time(item)
         if kind is dict or kind is MappingProxyType:
             if not all(isinstance(k, str) for k in item):
                 raise TypeError("Screen cache mappings need string keys.")

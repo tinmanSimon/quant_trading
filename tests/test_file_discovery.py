@@ -1,5 +1,6 @@
 """Source isolation and reload tests for file-based backtesting."""
 
+from datetime import UTC, datetime
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -7,7 +8,9 @@ import sys
 
 import pytest
 
+from research import load_files
 from research.files.discovery import discover_files, import_pair, sources_changed
+from research.portfolio import EntryCandidate, PortfolioContext
 
 
 ALPHA = "private_strategies/alphas/technical.py"
@@ -130,3 +133,22 @@ def test_examples_and_namespace_packages_with_explicit_root(tmp_path):
     assert alpha.Count is strategy.Count
     assert alpha.Count(42).n == 42
     assert sorted(hashes) == ["examples/alphas.py", "examples/helper.py", "examples/strategies.py"]
+
+
+def test_prioritized_example_loads_with_structured_rules_and_ranked_backups():
+    path = "examples/prioritized_strategies.py"
+    assert path in discover_files()[1]
+    pair = load_files("examples/alphas.py", path)
+    ranked = pair.resolve("ranked_momentum").worker
+    assert ranked.config["entry_policy"] == {
+        "id": "rank_by_alpha", "kind": "rank_by_alpha", "alphas": ["momentum"],
+        "parameters": {"prefer": "higher", "max_fills": 3},
+    }
+    worker = pair.resolve("momentum_priority").worker
+    assert not hasattr(worker, "functions") and worker.lookbacks == {"1d": 21, "15m": 21}
+    scores = {"B": 0.1, "A": 0.1, "C": 0.3, "D": 0., "E": 0.02}
+    candidates = tuple(EntryCandidate(s, "long", {"momentum": score}) for s, score in scores.items())
+    plan = worker.entry_policy(PortfolioContext(datetime(2024, 1, 2, 15, tzinfo=UTC), candidates, {},
+                                                100, 100, 5, worker.entry_policy_parameters))
+    assert [c.ticker for c in plan.candidates] == ["C", "A", "B", "E"]
+    assert plan.max_fills == 3 and plan.scores == scores and set(plan.reasons) == {"D"}

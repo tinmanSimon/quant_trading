@@ -1,6 +1,7 @@
 # Backtest performance
 
-See the [custom alpha comparison](backtest_benchmark_results.md#strict-custom-alpha-windows),
+See the [entry policy benchmarks and one-slot stress test](backtest_benchmark_results.md#entry-policy-stabilization),
+[custom alpha comparison](backtest_benchmark_results.md#strict-custom-alpha-windows),
 [V2.4 ledger comparison](backtest_benchmark_results.md#v24-ledger-performance),
 [V2.3 native comparison](backtest_benchmark_results.md#v23-native-account-execution),
 [V2.2 Standard comparison](backtest_benchmark_results.md#v22-standard-order-reporting),
@@ -73,9 +74,17 @@ use the same three choices.
 | `python` | Always run the Python reference loop. Skip native loading and compilation. |
 | `native` | Require C++ for every account. Stop with an error if any account cannot run natively. |
 
-Use **holding slots** and structured market signals to enable C++. The
-allocation setting changes position sizing, so preserve your intended
-trading rules when choosing an engine. Live Python callbacks, legacy bracket
+Use **holding slots** and structured market signals to enable C++. This
+includes [ranking by one alpha](factor_backtesting.md#rank-by-one-alpha).
+The ranked path reads scores for the packed entry signals on the existing
+market clock. The account filters out held and blocked names, sorts by
+score and ticker, then applies the shortlist and fill limits. Only this
+path allocates score and decision buffers. If the combined sparse buffers
+would exceed 64 MiB per account, Auto uses Python before placing any orders.
+The native engine limit also applies to Research mode.
+
+The allocation setting changes position sizing, so preserve your intended
+trading rules when choosing an engine. Custom entry policies, live Python callbacks, legacy bracket
 hooks, custom portfolios, factor targets, `per_entry` and `fixed_tenth`
 continue to run in Python under Auto. The initial portfolio, cash,
 positions, risk policy and pending orders are private to each strategy.
@@ -243,6 +252,13 @@ source revisions. Keep the same strategy set when validating parity because
 removing a variant can change the common eligible universe. See also
 [inspecting rejected orders](factor_backtesting.md#inspect-rejected-orders).
 
+For [entry policies](factor_backtesting.md#inspect-entry-decisions), every
+mode counts candidates that were skipped before submission. Only Standard
+and Full audit stream a separate `entry_decisions` table. Full audit also
+records the account snapshot and alpha inputs at the decision close.
+The dashboard opens that table on demand and projects out the input
+columns until you select **Show decision inputs**.
+
 ### Standard reports with holding slots
 
 Since V2.2 the engine batches capacity rejections for signal strategies using
@@ -358,6 +374,26 @@ directory using the repository's example alphas. It does not import the
 source run's strategy files or fetch data. The local catalog needs both 15m
 and 1d data. The script revalidates the current market data and checks active
 revision identities when `--check` is supplied.
+
+For the [entry policy benchmark](backtest_benchmark_results.md#entry-policy-stabilization),
+add `--entry-policy` for a Python callback or `--rank-entries` for built-in
+ranking. Both use descending daily momentum and allow up to five successful
+entries per decision. For built-in ranking, compare `--execution-engine python`
+with `--execution-engine native` using the same structured rules. The output includes candidate
+and skip counts and bytes used for decision tables. For a parity check,
+use a reference created with the same policy. The script compares the
+summary in every mode and the retained decision columns in Standard and
+Full audit.
+
+To repeat the [one-slot stress test](backtest_benchmark_results.md#one-slot-stress-test)
+without market files, run the following command once per revision. Point
+`PYTHONPATH` at that revision's source directory. The script prepares the
+same 128 synthetic tickers outside the timed loop and checks order and
+rejection counts on every run.
+
+```bash
+POLARS_MAX_THREADS=1 PYTHONPATH=src ./venv/bin/python scripts/benchmark_entry_contention.py
+```
 
 Use a new interpreter for each case. In the following Bash commands set
 `SOURCE_RUN` to a saved run ID and replace the example dates as appropriate.

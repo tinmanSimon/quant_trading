@@ -44,13 +44,21 @@ def _directory(connection) -> Path:
     return Path(path).resolve().parent / "pipelines"
 
 
+@lru_cache(maxsize=4)
+def _shared_text(text: str) -> str:
+    # A processing recipe can be tens of MB. Give separate read sessions
+    # the same immutable string so per-ticker lookups in the simulation's
+    # recipe cache don't compare every byte on every hit.
+    return text
+
+
 def _load(path, signature) -> str:
     # The file signature is part of the cache key so replacements invalidate
     # a verified copy even when the path, size and mtime stay the same.
     payload = path.read_bytes()
     if sha256(payload).hexdigest() != path.stem:
         raise DataIntegrityError(f"Pipeline recipe checksum mismatch: {path}")
-    return payload.decode("utf-8")
+    return _shared_text(payload.decode("utf-8"))
 
 
 class _RecipeCache:

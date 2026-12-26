@@ -10,7 +10,7 @@ from types import MappingProxyType
 import numpy as np
 
 from ..strategies.rules import FactorStore, _Clock, _stamp, evaluate_expression
-from .context import Position, TradeContext, screen_context
+from .context import TradeContext, position_views, screen_context, session_indices
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,25 +336,12 @@ class LiveSignals(Evaluator):
     def __init__(self, strategy, feeds, *, alpha_cache=None):
         super().__init__(strategy, feeds, alpha_cache=alpha_cache)
         self.actions = [r for r in self.rules.values() if r["role"] != "filter"]
-        self.sessions = {day: i for i, day in enumerate(sorted(
-            {datetime.fromtimestamp(t, UTC).date() for t in self.opens}))}
-
-    def _positions(self, positions, prices, stamp):
-        views = {}
-        for ticker, held in positions.items():
-            entry = held["entry_timestamp"]
-            price = float(held["entry_price_exact"])
-            side = held["direction"]
-            change = (float(prices[ticker]) / price - 1) * (-1 if side == "short" else 1)
-            views[ticker] = Position(ticker, side, float(held["quantity"]), price, entry,
-                                     self.sessions[stamp.date()] - self.sessions[entry.date()] + 1, change,
-                                     stop_price=held.get("stop_price"))
-        return MappingProxyType(views)
+        self.sessions = session_indices(self.execution)
 
     def decide(self, closed, opened, positions, prices, cash, equity):
         self.begin(int(opened.timestamp()))
         stamp = int(closed.timestamp())
-        account = self._positions(positions, prices, closed)
+        account = position_views(positions, prices, closed, self.sessions)
         available_cash = float(cash)
         decisions = {s: Decision(self, s) for s in positions}
         for rule in self.actions:

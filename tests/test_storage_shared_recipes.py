@@ -42,7 +42,8 @@ def test_one_file_and_object_per_recipe_across_tickers_and_multiple_connections(
         monkeypatch.setattr(recipes, name, count)
     with recipes.recipe_session():
         expected = [save(s) for s in ("AAA", "BBB", "CCC")]
-        assert store.get_metadata(expected[0].dataset_id) == expected[0]
+        first = store.get_metadata(expected[0].dataset_id)
+        assert first == expected[0]
         assert counts == {"_canonical": 1, "_load": 1}
     assert list(path.parent.iterdir()) == [path]
     assert path.read_text() == expected[0].processors_json
@@ -55,6 +56,9 @@ def test_one_file_and_object_per_recipe_across_tickers_and_multiple_connections(
     assert items == expected
     assert len({id(item.processors_json) for item in items}) == 1
     assert counts == {"_canonical": 1, "_load": 2}
+    # The second session read and verified the recipe again. Subsequent
+    # per-ticker lookups should hit the same string by identity.
+    assert items[0].processors_json is first.processors_json
     assert len(fresh.audit()) == 6
     assert counts["_load"] == 3
     assert all(json.loads(item.to_json())["processors_json"] == path.read_text() for item in items)

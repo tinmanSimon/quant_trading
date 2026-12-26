@@ -433,16 +433,22 @@ class FactorCalculator:
         calculation = self._resolved.get(alias) or self.strategy.factor_registry.load(spec)
         series = ({name: pl.Series(name, values[start:start + frame.height]) for name, values in inputs.items()}
                   if inputs else None)
-        if self.window_work is not None and type(calculation) is _WindowFactor:
-            values = calculation.calculate(frame.clone(), inputs=series, work=self.window_work)
+        window = self.window_work is not None and type(calculation) is _WindowFactor
+        if window:
+            values = calculation.window_values(frame, series, self.window_work)
         elif inputs:
             values = calculation.calculate(frame.clone(), inputs=series)
         else:
             values = calculation.calculate(frame.clone())
-        if (not isinstance(values, pl.Series) or len(values) != frame.height
-                or not (values.dtype.is_numeric() or values.dtype == pl.Null)):
-            raise ValueError(f"{alias} must return one numeric value per input bar.")
-        values = values.cast(pl.Float64).to_numpy()
+        if window and isinstance(values, list):
+            # Scalar callbacks already yielded one checked float or None per
+            # row. Skip constructing a Series just to convert it to NumPy.
+            values = np.asarray(values, dtype=np.float64)
+        else:
+            if (not isinstance(values, pl.Series) or len(values) != frame.height
+                    or not (values.dtype.is_numeric() or values.dtype == pl.Null)):
+                raise ValueError(f"{alias} must return one numeric value per input bar.")
+            values = values.cast(pl.Float64).to_numpy()
         warmup = required - 1
         if warmup and np.isfinite(values[:warmup]).any():
             values = values.copy()
@@ -714,14 +720,29 @@ def prepare_signals(strategy, snapshots, *, progress=None, alpha_cache=None):
         raise ValueError("Signal preparation requires signals mode.")
     if hasattr(strategy, "functions"):
         from ..files.runtime import LiveSignals
-        return LiveSignals(strategy, snapshots, alpha_cache=alpha_cache)
+        factors = signals = LiveSignals(strategy, snapshots, alpha_cache=alpha_cache)
+    else:
+        factors = None
 
-    def build():
-        graph = _Graph(strategy, snapshots, progress, alpha_cache=alpha_cache)
-        return {symbol: graph.signals(symbol) for symbol in graph.symbols}
+        def build():
+            nonlocal factors
+            factors = _Graph(strategy, snapshots, progress, alpha_cache=alpha_cache)
+            return {symbol: factors.signals(symbol) for symbol in factors.symbols}
 
-    shared = getattr(alpha_cache, "signals", None)
-    return shared.prepare(strategy, build) if shared is not None else build()
+        shared = getattr(alpha_cache, "signals", None)
+        signals = shared.prepare(strategy, build) if shared is not None else build()
+
+    from ..files.library import entry_policy_for
+
+    if entry_policy_for(strategy) is None:
+        return signals
+    from ..portfolio.entries import EntryManager, ManagedSignals
+
+    # A cached graph can serve different policies. Bind a private, lazy reader
+    # to this account's alpha definitions when the graph build was skipped.
+    if factors is None:
+        factors = FactorStore(strategy, snapshots, alpha_cache=alpha_cache)
+    return ManagedSignals(signals, EntryManager(factors))
 
 
 def prepare_portfolio(strategy, snapshots, *, progress=None, alpha_cache=None):

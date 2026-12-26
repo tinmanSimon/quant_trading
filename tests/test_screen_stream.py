@@ -31,6 +31,19 @@ def _frame(n):
     })
 
 
+def test_short_updates_keep_the_same_timestamp_bits_as_the_full_prefix():
+    from research.screening.prefix import _rows
+
+    frame = _frame(3).with_columns(pl.col("timestamp").cast(pl.Datetime("ms", "UTC")))
+    available = np.array([True, False, True])
+    observed = np.array([False, False, True])
+    stamps = frame["timestamp"].to_physical().to_numpy().view(np.float64)
+    prices = (frame[key].to_numpy() for key in ("open", "high", "low", "close", "volume"))
+    expected = np.column_stack((stamps, *prices, available, observed))
+    for sl in (slice(0, 1), slice(1, 3)):
+        assert _rows(frame[sl], available[sl], observed[sl]).tobytes() == expected[sl].tobytes()
+
+
 @pytest.mark.parametrize("period", [2, 7, 14, 20, 60])
 def test_every_builtin_matches_v1_exactly_across_gaps_and_uneven_steps(period):
     library = AlphaLibrary()
@@ -104,6 +117,37 @@ def test_fragmented_prices_have_identical_reductions_on_replay_and_append():
     last = stream.advance(fragmented.tail(1), None)["range"]
     assert np.concatenate([first[9:], last]).tobytes() == expected.tobytes()
     assert (calc.window_work.batched, calc.window_work.individual) == (13, 1)
+
+
+def test_short_advances_share_history_but_isolate_individual_callback_windows():
+    bars = _frame(33)
+    available = np.ones(bars.height, bool)
+    available[21] = False
+    library = AlphaLibrary()
+    library.add("price", "close", "1d")
+
+    @library.custom("higher", "1d", 3, depends_on=["price"])
+    def higher(window, inputs):
+        closes = window.drop_in_place("close")
+        assert len(closes) == 3
+        return None if closes[-1] < 60 else np.bool_(closes[-1] > inputs["price"][0])
+
+    @library.custom("spread", "1d", 6, depends_on=["price"])
+    def spread(window, inputs):
+        assert window.height == 6
+        return window["close"][-1] - inputs["price"][0]
+
+    reference = _calculator(library)
+    work = WindowWork(adaptive=True)
+    stream = AlphaStream(FactorCalculator(reference.strategy, window_work=work), "1d")
+    bounds = [0, 18, 19, 21, 23, 24, 26, 28, 29, 31, 33]
+    chunks = [stream.advance(bars[i:j], available[i:j]) for i, j in zip(bounds, bounds[1:])]
+    prices = reference.values(bars, "price", available, {})
+    for alias in ("higher", "spread"):
+        expected = reference.values(bars, alias, available, {"price": prices})
+        actual = np.concatenate([chunk[alias] for chunk in chunks])
+        np.testing.assert_array_equal(actual, expected)
+    assert work.individual == (21 - 2) + (21 - 5) + (11 - 2) + (11 - 5)
 
 
 def test_execution_metadata_distinguishes_history_from_batch_support():

@@ -157,6 +157,8 @@ class LedgerTable:
             # Long custom histories can make one order far larger than usual.
             if self.name in ("orders", "trades") and "signal_evidence" in self.schema:
                 self.evidence_bytes += getsizeof(item.get("signal_evidence"))
+            elif self.name == "entry_decisions":
+                self.evidence_bytes += getsizeof(item["policy_reason"]) + getsizeof(item.get("alpha_values"))
             if self.pending >= _GROUP_ROWS or self.evidence_bytes >= _EVIDENCE_LIMIT:
                 self._flush()
 

@@ -280,6 +280,13 @@ def test_future_adjustments_are_removed_and_recipe_never_discloses_events(base):
     assert after["close"][-1] == pytest.approx(108.)
     assert base.pipeline.read_dataset(output.dataset_id).equals(base_prices)
 
+    # A new run at the same clock starts after the split. It must not
+    # inherit the earlier run's pre-split units for these same files.
+    _, _, later = start(base, run.now, "processed", "verified-import")
+    restarted = later.read_dataset(output.dataset_id)
+    assert restarted["close"][-1] == pytest.approx(54.)
+    assert restarted["volume"][0] == pytest.approx(20.)
+
 
 def test_future_price_factor_cannot_turn_an_exact_limit_touch_into_a_miss(base):
     raw = save(base, stamps=[day(4), day(5)], prices=[106., 106.], provider="verified-import")
